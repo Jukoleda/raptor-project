@@ -1737,6 +1737,101 @@ suite("ráfaga", async () => {
             Math.min(...conRebotes.map((p) => +p.energy.toFixed(2)))}`);
 });
 
+suite("lo que caza", async () => {
+    const { createHunter } = await import("../salas/hunter.js");
+    const { buildWindow, spawnPoint } = await import("../salas/world.js");
+
+    const seed = 20261229;
+    const inicio = spawnPoint(seed);
+    const mundo = buildWindow({ seed, centre: { c: 0, r: 0 }, radius: 3, lamps: false });
+
+    let semilla = 31;
+    const dado = () => { semilla = (semilla * 1103515245 + 12345) % 2147483648; return semilla / 2147483648; };
+    const lejos = (p, d) => ({ x: p.x + d, y: p.y, z: p.z });
+    const plano = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
+
+    // Oye la luz y va para allá. Es toda la regla del juego, así que es la que
+    // tiene que estar comprobada antes que ninguna otra.
+    const h = createHunter({ random: dado });
+    h.place(lejos(inicio, 8));
+    const antes = plano(h.position, inicio);
+    h.hear(inicio);
+    for (let t = 0; t < 3; t += 1 / 60) h.update(1 / 60, mundo.boxes, inicio);
+    const despues = plano(h.position, inicio);
+    ok("oye la luz y camina hacia donde salió",
+        h.timesHeard === 1 && despues < antes - 1,
+        `de ${antes.toFixed(1)} m a ${despues.toFixed(1)} m en 3 s`);
+
+    // Y no oye lo que pasa al otro lado del edificio: sin un alcance, un pulso
+    // en la otra punta la trae desde donde no podías saber que estaba.
+    const sorda = createHunter({ random: dado, hearing: 10 });
+    sorda.place(lejos(inicio, 40));
+    ok("y no oye un pulso del otro lado del edificio",
+        sorda.hear(inicio) === false && sorda.target === null,
+        "a 40 m con un alcance de 10, no se entera");
+
+    // El error crece con la distancia: de cerca sabe dónde estás, de lejos
+    // sabe por dónde. Eso es lo que hace que convenga alumbrar lejos y rápido
+    // en vez de poco y a menudo, y sin ello la mecánica no tiene decisión.
+    const errorA = [];
+    const errorB = [];
+    for (let i = 0; i < 40; i++) {
+        const cerca = createHunter({ random: dado });
+        cerca.place(lejos(inicio, 3));
+        cerca.hear(inicio);
+        errorA.push(plano(cerca.target, inicio));
+
+        const lejano = createHunter({ random: dado });
+        lejano.place(lejos(inicio, 30));
+        lejano.hear(inicio);
+        errorB.push(plano(lejano.target, inicio));
+    }
+    const media = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
+    ok("y lo que oye es más vago cuanto más lejos está",
+        media(errorB) > media(errorA) * 4,
+        `${media(errorA).toFixed(2)} m de error a 3 m contra ${media(errorB).toFixed(2)} m a 30 m`);
+
+    // No atraviesa paredes. Una que camina en línea recta hacia vos a través
+    // de los tabiques no es difícil, es rota — y se nota sólo cuando aparece
+    // dentro de la sala en la que te escondiste.
+    const encerrada = createHunter({ random: dado });
+    encerrada.place(lejos(inicio, 14));
+    encerrada.hear(inicio);
+    let dentroDeUnMuro = 0;
+    for (let t = 0; t < 14; t += 1 / 60) {
+        encerrada.update(1 / 60, mundo.boxes, inicio);
+        const p = encerrada.position;
+        if (mundo.boxes.some((b) => !b.passable
+            && p.x > b.min.x && p.x < b.max.x
+            && p.y + 1 > b.min.y && p.y + 1 < b.max.y
+            && p.z > b.min.z && p.z < b.max.z)) dentroDeUnMuro++;
+    }
+    ok("y no camina a través de las paredes",
+        dentroDeUnMuro === 0,
+        "840 pasos y ninguno dentro de un tabique");
+
+    // Te alcanza. Sin esto es un adorno que camina.
+    const encima = createHunter({ random: dado });
+    encima.place(lejos(inicio, 4));
+    encima.hear(inicio);
+    let alcanzo = false;
+    for (let t = 0; t < 12 && !alcanzo; t += 1 / 60) {
+        alcanzo = encima.update(1 / 60, mundo.boxes, inicio).caught;
+    }
+    ok("y te alcanza si te quedás quieto alumbrando",
+        alcanzo, "desde 4 m, con la luz encendida, llega");
+
+    // Y se rinde. Quieta es peor que buscando: deja de darte pistas de dónde
+    // quedó, así que la próxima vez que alumbres puede estar en cualquier lado.
+    const paciente = createHunter({ random: dado, patience: 2 });
+    paciente.place(lejos(inicio, 2));
+    paciente.hear(lejos(inicio, 2.1));     // oye algo donde ya está
+    for (let t = 0; t < 4; t += 1 / 60) paciente.update(1 / 60, mundo.boxes, lejos(inicio, 60));
+    ok("y se rinde cuando llega adonde oyó algo y no hay nadie",
+        paciente.target === null,
+        "a los 2 s de paciencia suelta el objetivo y se queda quieta");
+});
+
 suite("nombre del renderer", async () => {
     const { shortRendererName } = await import("../components/raptorEngine.js");
     // Cadenas reales. La de Samsung es la que falló en un teléfono de verdad:
@@ -2546,6 +2641,81 @@ suite("salas", async () => {
         return { sin, con };
     });
     const desvio = Math.abs(ruleta.con.brillo - ruleta.sin.brillo) / ruleta.sin.brillo;
+    // Que la figura esté de verdad en la escena, y no sólo en la lógica. Va por
+    // uniformes y no por la textura de la escena ni por la rejilla, así que es
+    // justo el tipo de cosa que puede "funcionar" en el JS y no existir para
+    // el trazador — y eso, a oscuras, no se nota nunca.
+    const figura = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        const espera = (ms) => new Promise((r) => setTimeout(r, ms));
+        const antes = { hunting: api.hunting, lamps: api.lamps, hold: api.torchHold,
+            debug: api.debug, yaw: api.player.yaw, pitch: api.player.pitch };
+        api.clearFlares();
+        api.clearBurst();
+        api.lamps = true;
+        api.torchHold = true;      // sin linterna: no debe llamarla a ella
+        api.debug = 2;             // vista de albedo: el color crudo, sin luz
+
+        const albedo = async () => {
+            api.resetAccumulation();
+            await espera(900);
+            return Float32Array.from(api.readShown());
+        };
+
+        // Contar un color concreto no sirve: el suelo y el techo de este
+        // edificio ya son casi grises, y con un umbral de gris la figura es un
+        // cinco por ciento encima de un treinta y ocho que no es ella. Lo que
+        // sí es exacto es la diferencia entre la misma vista con y sin: los
+        // píxeles que cambian son los que la figura tapa, y no hay nada más
+        // en la escena que se mueva entre las dos tomas.
+        api.hunting = false;
+        const sin = await albedo();
+
+        api.hunting = true;
+        const p = api.player;
+        const ojo = { x: p.position.x, y: p.position.y + p.eyeHeight, z: p.position.z };
+        const dir = { x: p.direction.x, y: 0, z: p.direction.z };
+        const n = Math.hypot(dir.x, dir.z) || 1;
+        dir.x /= n; dir.z /= n;
+        const golpe = api.castRay(api.world.boxes, ojo, dir, 30);
+        const d = golpe ? Math.max(2.2, golpe.t * 0.6) : 4;
+        api.hunter.place({ x: p.position.x + dir.x * d, y: p.position.y, z: p.position.z + dir.z * d });
+        const con = await albedo();
+
+        let cambiados = 0;
+        const total = sin.length / 4;
+        for (let k = 0; k < sin.length; k += 4) {
+            if (Math.abs(sin[k] - con[k]) > 0.02
+                || Math.abs(sin[k + 1] - con[k + 1]) > 0.02
+                || Math.abs(sin[k + 2] - con[k + 2]) > 0.02) cambiados++;
+        }
+
+        // Y la vuelta: quitarla tiene que devolver la imagen de antes. Sin
+        // esto, un cambio de cualquier otra cosa entre las dos tomas contaría
+        // como figura y el test afirmaría algo que no miró.
+        api.hunting = false;
+        const otraVez = await albedo();
+        let deriva = 0;
+        for (let k = 0; k < sin.length; k += 4) {
+            if (Math.abs(sin[k] - otraVez[k]) > 0.02) deriva++;
+        }
+
+        api.hunting = antes.hunting;
+        api.lamps = antes.lamps; api.torchHold = antes.hold; api.debug = antes.debug;
+        api.player.yaw = antes.yaw; api.player.pitch = antes.pitch;
+        api.resetAccumulation();
+        return {
+            cambioPct: (100 * cambiados) / total,
+            derivaPct: (100 * deriva) / total,
+            puestaA: d,
+        };
+    });
+    ok("la figura está en la escena del trazador, no sólo en la lógica",
+        figura.cambioPct > 2 && figura.derivaPct < 0.5,
+        `tapa el ${figura.cambioPct.toFixed(1)} % de la pantalla puesta a `
+        + `${figura.puestaA.toFixed(1)} m, y al quitarla la imagen vuelve a la de antes `
+        + `(${figura.derivaPct.toFixed(2)} % de deriva, que es lo que mide si el test mira algo)`);
+
     ok("la ruleta rusa no cambia la imagen a la que converge",
         ruleta.sin.muestras >= 40 && ruleta.con.muestras >= 40 && desvio < 0.02,
         `${ruleta.sin.brillo.toFixed(4)} sin ruleta contra ${ruleta.con.brillo.toFixed(4)} con ella, `

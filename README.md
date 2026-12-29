@@ -1440,6 +1440,42 @@ variación de velocidad las ocho van en formación y lo que se ve es una fila
 india subiendo por una pared; los siete fotogramas son a la vez menos ruido y
 la estela.
 
+### El modo «Te caza»
+
+El edificio ya estaba a oscuras y ya tenías pulsos de luz. Lo que faltaba para
+que eso fuera un juego no era un monstruo: era que **la luz costara algo**. Sin
+costo, la oscuridad es una molestia; con costo, cada vez que apretás el botón
+estás eligiendo entre ver y que te vean, y ésa es la decisión entera.
+
+Lo que hay en la oscuridad no te ve. Oye la luz. Toda la luz que hacés pasa por
+una sola función, así que la regla no tiene casos especiales: la linterna
+encendida le repite dónde estás cada 0,4 s, una ráfaga se lo dice una vez desde
+donde la tiraste, y una bengala **sigue sonando donde cayó** — lo que la
+convierte en un señuelo sin que nadie lo programara como tal. Es la única forma
+que hay de mentirle.
+
+Lo que oye no es exacto, y ahí está el juego. El error crece con la distancia:
+0,16 m a tres metros contra 1,66 m a treinta. De cerca sabe dónde estás; de
+lejos sabe por dónde. Por eso conviene alumbrar lejos y rápido en vez de poco y
+a menudo, y por eso quedarse quieto escuchando es una jugada y no una pausa.
+
+Los pasos no dicen dónde está. Decirlo sería quitar el juego. Dicen cuánto se
+acercó, que es lo que vos sabrías: más fuerte y más a menudo. Son medio segundo
+de ruido con una envolvente, generados en el momento sin cargar nada; lo que
+los hace sonar a paso y no a pitido es que el tono cae de 96 a 42 Hz mientras
+suena.
+
+Va más lenta que vos a propósito —1,55 m/s contra tus 2,6— así que siempre se
+le puede sacar ventaja caminando y nunca perderla quedándote quieto.
+
+**Y va por uniformes, no por la escena.** Son tres cajas y un test de caja más
+por rayo; meterla en la textura de la escena obligaría a rehacer textura,
+rejilla y empaquetado en cada fotograma para mover tres cajas. Eso trajo una
+trampa que sí caí: empaquetar sólo cuando da un paso deja la figura invisible
+para el trazador si cualquier otra cosa la mueve, y a oscuras eso no se nota
+nunca. Ahora se empaqueta siempre — son dieciocho números — y lo condicional es
+sólo tirar lo acumulado, que es lo que de verdad cuesta.
+
 ### La ruleta rusa
 
 Todos los caminos vivían los mismos rebotes, y eso reparte el trabajo al revés
