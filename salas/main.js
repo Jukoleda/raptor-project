@@ -65,16 +65,21 @@ const STYLES = `
     .tools button:hover { background: rgba(38, 50, 78, .85); }
 
     .settings {
-        position: absolute; top: 60px; right: 12px; z-index: 4; width: 266px; display: none;
+        position: absolute; top: 60px; right: 12px; z-index: 4; width: 300px; display: none;
+        max-height: calc(100% - 72px); overflow-y: auto;
         background: rgba(10, 14, 24, .92); border: 1px solid rgba(255, 255, 255, .14);
         border-radius: 12px; padding: 14px; backdrop-filter: blur(3px);
     }
     .settings.show { display: block; }
     .settings h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .09em; color: #8e9ab4; margin: 0 0 10px; }
-    .settings .row { display: grid; grid-template-columns: 1fr 96px 34px; align-items: center; gap: 8px; margin: 9px 0; }
+    /* La tercera columna es el valor impreso, y hay valores que son palabras
+       —"mientras apretás", "sin tope", "auto · 360p"— no números de tres
+       cifras. Con 34 px cabía "100" y se salía todo lo demás por el borde
+       derecho de la pantalla, sin que nada lo indicara. */
+    .settings .row { display: grid; grid-template-columns: 1fr 84px 78px; align-items: center; gap: 8px; margin: 9px 0; }
     .settings .row label { font-size: 12.5px; color: #c3cbdd; }
     .settings .row input[type=range] { width: 100%; }
-    .settings .row .val { font-size: 12px; color: #8e9ab4; text-align: right; }
+    .settings .row .val { font-size: 11.5px; color: #8e9ab4; text-align: right; line-height: 1.25; overflow-wrap: anywhere; }
     .settings .row select { grid-column: 2 / 4; width: 100%; background: #1b2234; color: #e9edf7;
         border: 1px solid #38405a; border-radius: 6px; padding: 4px 6px; font-size: 12px; }
     .settings .kv { display: flex; justify-content: space-between; font-size: 12.5px; margin: 5px 0; }
@@ -141,12 +146,31 @@ function angleGap(a, b) {
 }
 // Below this the image is mush; above it, a laptop GPU starts to crawl. The
 // slider lives between them.
-const SCALE_STEPS = [0.25, 0.35, 0.5, 0.7, 1.0];
+// Alturas de trazado, en píxeles de verdad. Un porcentaje del lienzo era una
+// trampa: el mismo "50 %" son 84 mil píxeles en una ventana chica y 1,44
+// millones en una pantalla retina a pantalla completa, porque el búfer del
+// dispositivo ya viene multiplicado por la densidad. Diecisiete veces más
+// trabajo con el mismo número en la pantalla. Lo que cuesta un trazador se
+// mide en píxeles trazados, no en porcentajes de algo que cambia de tamaño.
+const TRACE_HEIGHTS = [144, 200, 288, 360, 480, 600, 720, 900];
+// Objetivo de fotogramas por segundo del modo automático, con una banda muerta
+// ancha: subir y bajar tienen que estar bien separados o la resolución oscila
+// entre dos valores para siempre, que se ve peor que quedarse en el malo.
+const AUTO_FLOOR = 26;
+const AUTO_CEILING = 52;
+const AUTO_PATIENCE = 1.2;     // segundos de aguante antes de mover nada
+// Rebotes como mucho mientras la cámara se mueve.
+const MOVING_BOUNCES = 2;
 
 App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     const gl = app.gl;
     const canvas = app.canvas;
-    app.watchResize({ maxPixelRatio: 2 });
+    // Con la resolución de trazado fijada en píxeles de verdad, el búfer del
+    // lienzo ya no multiplica el coste: solo decide lo fino que es el último
+    // blit. 2 en una pantalla densa son cuatro veces más píxeles que presentar
+    // por una mejora que, sobre una imagen que ya viene ampliada desde 360p,
+    // no se ve.
+    app.watchResize({ maxPixelRatio: 1.5 });
 
     // --- The building -----------------------------------------------------
     // --- The endless building ---------------------------------------------
@@ -277,7 +301,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     const present = new ScreenPass(gl, PRESENT_FRAGMENT);
     const atrous = new ScreenPass(gl, ATROUS_FRAGMENT);
 
-    let scaleIndex = 2;                 // 0.5 by default
+    let heightIndex = 3;                // 360p de salida
+    // Automático por defecto: no sé qué GPU tenés, y preguntártelo a ti o
+    // adivinarlo yo son las dos peores opciones. Mide y se acomoda.
+    let autoScale = true;
+    let autoSince = 0;
     let bounces = 3;
     let exposure = 1.0;
     let debug = 0;
@@ -306,8 +334,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     let guideDraws = 0;
     let read = 0;                       // which target holds the history
 
-    const traceWidth = () => Math.max(16, Math.floor(canvas.width * SCALE_STEPS[scaleIndex]));
-    const traceHeight = () => Math.max(16, Math.floor(canvas.height * SCALE_STEPS[scaleIndex]));
+    // Nunca más alto que el lienzo: trazar más píxeles de los que se van a
+    // mostrar es pagar por detalle que el blit tira.
+    const traceHeight = () => Math.max(16, Math.min(canvas.height, TRACE_HEIGHTS[heightIndex]));
+    const traceWidth = () =>
+        Math.max(16, Math.round(traceHeight() * (canvas.width / Math.max(1, canvas.height))));
 
     function makeTargets() {
         if (targets) for (const t of targets) t.dispose();
@@ -411,11 +442,23 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     const kWindow = kv("Ventana");
     const kLights = kv("Luces");
     const kPrecision = kv("Acumulador");
+    const kRenderer = kv("Dibuja");
 
+    // Un paso por debajo de todo es el automático. Puesto ahí y no en un
+    // interruptor aparte porque es el mismo eje: cuánto detalle, y "el que
+    // aguante" es un valor de ese eje como cualquier otro.
     const scaleCtl = slider("Resolución", {
-        min: 0, max: SCALE_STEPS.length - 1, step: 1, value: scaleIndex,
-        format: (v) => `${Math.round(SCALE_STEPS[v] * 100)}%`,
-        apply: (v) => { scaleIndex = v; makeTargets(); refreshStats(); },
+        min: -1, max: TRACE_HEIGHTS.length - 1, step: 1, value: -1,
+        format: (v) => (v < 0
+            ? `auto · ${traceHeight()}p`
+            : `${TRACE_HEIGHTS[v]}p`),
+        apply: (v) => {
+            autoScale = v < 0;
+            if (!autoScale) heightIndex = v;
+            autoSince = 0;
+            makeTargets();
+            refreshStats();
+        },
     });
     const bounceCtl = slider("Rebotes", {
         min: 1, max: 6, step: 1, value: bounces,
@@ -482,7 +525,8 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         el("h2", { textContent: "Trazado de rayos" }),
         scaleCtl.row, bounceCtl.row, torchCtl.row, holdCtl.row, lampCtl.row, samplesCtl.row,
         denoiseCtl.row, smoothCtl.row, exposureCtl.row, viewCtl.row,
-        kRes.row, kWindow.row, kBoxes.row, kRooms.row, kLights.row, kGrid.row, kPrecision.row,
+        kRenderer.row, kRes.row, kWindow.row, kBoxes.row, kRooms.row, kLights.row, kGrid.row,
+        kPrecision.row,
         button("Rejilla de aceleración: activada", () => toggleGrid()),
         button("Reiniciar acumulación", () => resetAccumulation()),
         hint("Cada fotograma lanza un rayo por píxel y lo sigue por los rebotes. "
@@ -553,6 +597,16 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         kLights.v.textContent = `${litCount} de ${world.lights.length} en la ventana`;
         kPrecision.v.textContent = precision === "float" ? "float 32 bits"
             : precision === "half" ? "float 16 bits" : "8 bits (sin precisión)";
+        // Lo primero que hay que saber cuando esto va lento, y lo único que no
+        // se puede deducir mirando la imagen. Un navegador sin aceleración no
+        // falla: cae a un rasterizador por software y sigue, cien veces más
+        // despacio, sin decir nada.
+        const r = app.renderer;
+        kRenderer.v.textContent = r.software === true ? `${r.short} — POR SOFTWARE, sin GPU`
+            : r.software === false ? r.short
+            : `${r.short} (el navegador no dice si es la GPU)`;
+        kRenderer.v.style.color = r.software === true ? "#e6a15e" : "";
+        kRenderer.v.title = r.text;
     }
     refreshStats();
 
@@ -623,7 +677,14 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     }, { once: true });
 
     // --- Frame ------------------------------------------------------------
-    let fpsAccum = 0;
+    // Por reloj de pared, y no sumando dt. El motor acota dt a 0,05 s para que
+    // un parón largo no atraviese paredes, lo cual está bien para la física y
+    // es veneno para un cuentarrevoluciones: sumando ese dt acotado, diez
+    // fotogramas de medio segundo cada uno suman 0,5 y se informan como 20 por
+    // segundo. El contador no podía bajar de 20 ni aunque la cosa fuera a 2, y
+    // durante un buen rato estuve midiendo el tope de la fórmula creyendo que
+    // medía la máquina.
+    let fpsSince = performance.now();
     let fpsFrames = 0;
 
     app.onUpdate((dt) => {
@@ -687,12 +748,42 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         trace = forcedTrace ?? (shift > 1e-5 ? traceMoving : traceStill);
 
         frame += 1;
-        fpsAccum += dt;
         fpsFrames += 1;
-        if (fpsAccum >= 0.5) {
-            fpsLabel.textContent = String(Math.round(fpsFrames / fpsAccum));
-            fpsAccum = 0;
+        const ahora = performance.now();
+        const ventana = (ahora - fpsSince) / 1000;
+        if (ventana >= 0.5) {
+            const fps = fpsFrames / ventana;
+            fpsLabel.textContent = String(Math.round(fps));
+            fpsSince = ahora;
             fpsFrames = 0;
+
+            // Resolución automática. Mide y se acomoda, en vez de que haya que
+            // adivinar qué GPU hay debajo: el mismo número de píxeles es fluido
+            // en una tarjeta dedicada y diapositivas en un rasterizador por
+            // software, y desde aquí no hay forma de saber cuál te tocó.
+            //
+            // La banda muerta entre subir y bajar es ancha a propósito. Bajar
+            // la resolución sube los fotogramas, así que un umbral único se
+            // dispara a sí mismo: bajás porque ibas a 25, subís porque ahora
+            // vas a 40, volvés a bajar. Eso es peor que quedarse en el malo,
+            // porque cada cambio reconstruye las texturas y tira lo acumulado.
+            if (autoScale) {
+                const lento = fps < AUTO_FLOOR && heightIndex > 0;
+                const sobra = fps > AUTO_CEILING && heightIndex < TRACE_HEIGHTS.length - 1
+                    && TRACE_HEIGHTS[heightIndex] < canvas.height;
+                if (lento || sobra) {
+                    autoSince += ventana;
+                    if (autoSince >= AUTO_PATIENCE) {
+                        heightIndex += lento ? -1 : 1;
+                        autoSince = 0;
+                        makeTargets();
+                        refreshStats();
+                        scaleCtl.refresh();
+                    }
+                } else {
+                    autoSince = 0;
+                }
+            }
         }
         sampleLabel.textContent = String(samples);
 
@@ -745,6 +836,12 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             const history = targets[read];
             const write = targets[1 - read];
 
+            // Menos rebotes mientras te movés. Moviéndote la imagen es una
+            // muestra sola, borrosa y con el denoiser a tope: la luz indirecta
+            // de un cuarto rebote no se ve, y cada rebote cuesta un rayo de
+            // escena más los de sombra. Al parar vuelven todos y la imagen se
+            // completa mientras converge, que es cuando se nota.
+            const liveBounces = shift > 1e-5 ? Math.min(bounces, MOVING_BOUNCES) : bounces;
             trace.set({
                 uResolution: [width, height],
                 uCamPos: [player.position.x, player.position.y + player.eyeHeight, player.position.z],
@@ -782,7 +879,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 uHistory: history,
                 uBlend: blend,
                 uFrame: frame,
-                uBounces: bounces,
+                uBounces: liveBounces,
                 // Casi negro. Con el edificio apagado, esto es todo lo que
                 // hay donde no llega el haz, y cualquier cosa más clara se come
                 // la oscuridad que hace que la linterna signifique algo.
@@ -862,8 +959,15 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         get samples() { return samples; },
         get bounces() { return bounces; },
         set bounces(v) { bounces = v; resetAccumulation(); },
-        get scale() { return SCALE_STEPS[scaleIndex]; },
-        setScale: (i) => { scaleIndex = i; makeTargets(); refreshStats(); },
+        get traceHeight() { return TRACE_HEIGHTS[heightIndex]; },
+        get autoScale() { return autoScale; },
+        setScale: (i) => {
+            autoScale = i < 0;
+            if (!autoScale) heightIndex = Math.max(0, Math.min(TRACE_HEIGHTS.length - 1, i));
+            autoSince = 0;
+            makeTargets();
+            refreshStats();
+        },
         get traceSize() { return [targets[0].width, targets[0].height]; },
         get precision() { return precision; },
         resetAccumulation, toggleSettings, toggleGrid,

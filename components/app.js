@@ -150,6 +150,10 @@ export default class App {
     // --- The bits scenes reach for most ---------------------------------
 
     get gl() { return this.engine.context; }
+    // Qué dibuja de verdad: la GPU, o un rasterizador por software al que el
+    // navegador cayó sin avisar. Lo sabe el motor, que es quien pidió el
+    // contexto; esto solo lo pone donde una demo lo encuentra.
+    get renderer() { return this.engine.renderer; }
     get canvas() { return this.engine.canvas; }
     get camera() { return this.engine.camera; }
     set camera(camera) { this.engine.camera = camera; }

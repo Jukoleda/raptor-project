@@ -272,6 +272,86 @@ class Camera {
 // A frame, in order: run the updaters, re-sort by layer if anything changed,
 // clear, draw what is on screen, schedule the next one.
 
+// Qué hay de verdad detrás de un contexto WebGL. Un navegador que no puede
+// usar la GPU —aceleración desactivada, tarjeta en lista negra, controlador que
+// falta, una pestaña a la que se le perdió el contexto— no falla ni avisa: cae
+// a un rasterizador por software y sigue dibujando, dos o tres órdenes de
+// magnitud más despacio. Para algo que rasteriza sprites da igual; para un
+// trazador de rayos es la diferencia entre jugar y mirar diapositivas, y la
+// única forma de enterarse es preguntar.
+//
+// La extensión que da el nombre de verdad no está en todos los navegadores
+// —algunos la esconden porque identifica el equipo— así que cuando falta se
+// devuelve lo que diga RENDERER, que suele ser genérico. Por eso `software` es
+// null y no false cuando no se sabe: no es lo mismo saber que no y no saber.
+// El nombre crudo es para leerlo con lupa, no para una fila de un panel:
+// ANGLE envuelve el del dispositivo en capas de fabricante, API, versión y
+// driver, y eso ensancha la tarjeta hasta sacar las demás filas de la pantalla.
+// Esto se queda con la parte que nombra el aparato.
+function shortRendererName(raw) {
+    const crudo = String(raw || "").trim();
+    if (!crudo) return "";
+
+    // "ANGLE (fabricante, dispositivo, driver)": el del medio es el que nombra
+    // el aparato. Hay paréntesis anidados dentro, así que las comas hay que
+    // partirlas contando profundidad y no con split.
+    let name = crudo;
+    const angle = /^ANGLE \((.*)\)$/s.exec(name);
+    if (angle) {
+        const partes = [];
+        let hondo = 0;
+        let desde = 0;
+        for (let i = 0; i < angle[1].length; i++) {
+            const c = angle[1][i];
+            if (c === "(") hondo++;
+            else if (c === ")") hondo--;
+            else if (c === "," && hondo === 0) { partes.push(angle[1].slice(desde, i)); desde = i + 1; }
+        }
+        partes.push(angle[1].slice(desde));
+        name = (partes.length >= 2 ? partes[1] : partes[0]).trim();
+    }
+    // Y a veces el dispositivo va anidado una capa más adentro, detrás de la
+    // API y su versión: "Vulkan 1.3.0 (SwiftShader Device (Subzero))".
+    const anidado = /^(?:OpenGL(?: ES)?|Vulkan|Metal|Direct3D)\s*[\d.]*\s*\((.+)\)$/is.exec(name);
+    if (anidado) name = anidado[1].trim();
+
+    const limpio = name
+        .replace(/^ANGLE Metal Renderer:\s*/i, "")
+        .replace(/\s*\(0x[0-9a-f]+\)/gi, "")
+        .replace(/\s*Direct3D\d+.*$/i, "")
+        .replace(/\s+(vs|ps)_\d+_\d+/gi, "")
+        .replace(/\s*\b(Device|Driver)\b\s*(?=\(|$)/i, " ")
+        .replace(/\s{2,}/g, " ")
+        .trim();
+
+    // Nunca vacío: un limpiador demasiado entusiasta que se lleva el nombre
+    // entero es peor que no limpiar nada, porque deja la fila sin información
+    // y sin forma de notarlo.
+    return (limpio || name || crudo).slice(0, 52);
+}
+
+function describeRenderer(gl) {
+    const info = gl.getExtension("WEBGL_debug_renderer_info");
+    const name = String(info
+        ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL)
+        : gl.getParameter(gl.RENDERER) || "");
+    const vendor = String(info
+        ? gl.getParameter(info.UNMASKED_VENDOR_WEBGL)
+        : gl.getParameter(gl.VENDOR) || "");
+    const text = [vendor, name].filter(Boolean).join(" · ");
+    const known = Boolean(info) || /swiftshader|llvmpipe|softpipe/i.test(text);
+    return {
+        name,
+        short: shortRendererName(name) || vendor || "desconocido",
+        vendor,
+        text: text || "desconocido",
+        exact: Boolean(info),
+        software: known
+            ? /swiftshader|llvmpipe|softpipe|software|microsoft basic|generic/i.test(text)
+            : null,
+    };
+}
+
 class RaptorEngine {
     constructor() {
         this.context = undefined;
@@ -333,6 +413,7 @@ class RaptorEngine {
 
         this.canvas = canvas;
         this.context = context;
+        this.renderer = describeRenderer(context);
         return this;
     }
 
@@ -565,6 +646,10 @@ function slider(label, { min, max, step = 1, value = min, apply = () => {}, form
         row, input, val,
         get value() { return +input.value; },
         set: (v) => { input.value = v; render(); },
+        // Para cuando lo que imprime `format` depende de algo que cambió por
+        // fuera y el valor del deslizador no: un modo automático que mueve la
+        // cifra que el deslizador describe sin mover el deslizador.
+        refresh: render,
     };
 }
 
@@ -609,9 +694,12 @@ const BASE_STYLES = `
     h1 { font-size: 17px; margin: 0 0 4px; }
     h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: #9aa0a6; margin: 0 0 10px; }
     .card { background: #26292e; border: 1px solid #33373d; border-radius: 8px; padding: 12px; }
-    .kv { display: flex; justify-content: space-between; font-size: 13px; margin: 5px 0; }
-    .kv .k { color: #9aa0a6; }
-    .kv .v { font-variant-numeric: tabular-nums; }
+    .kv { display: flex; justify-content: space-between; gap: 10px; font-size: 13px; margin: 5px 0; }
+    .kv .k { color: #9aa0a6; flex: 0 0 auto; }
+    /* Un valor largo —el nombre de una tarjeta gráfica, por ejemplo— tiene que
+       partirse, no ensanchar la tarjeta: ensanchándola saca de la pantalla el
+       valor de todas las demás filas. */
+    .kv .v { font-variant-numeric: tabular-nums; text-align: right; min-width: 0; overflow-wrap: anywhere; }
     .hint { font-size: 12px; color: #7d838a; margin-top: 10px; text-align: center; }
 
     button { cursor: pointer; border: 1px solid #3a3f45; background: #2f343a; color: #e6e6e6; border-radius: 6px; padding: 9px 10px; font-size: 13px; width: 100%; }
@@ -2401,6 +2489,10 @@ class App {
     // --- The bits scenes reach for most ---------------------------------
 
     get gl() { return this.engine.context; }
+    // Qué dibuja de verdad: la GPU, o un rasterizador por software al que el
+    // navegador cayó sin avisar. Lo sabe el motor, que es quien pidió el
+    // contexto; esto solo lo pone donde una demo lo encuentra.
+    get renderer() { return this.engine.renderer; }
     get canvas() { return this.engine.canvas; }
     get camera() { return this.engine.camera; }
     set camera(camera) { this.engine.camera = camera; }
