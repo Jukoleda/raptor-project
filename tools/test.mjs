@@ -1805,7 +1805,16 @@ suite("salas", async () => {
     const { page, errors } = await open("salas.html");
     await page.waitForFunction(() => !!window.raptorSalas, { timeout: 25000 });
     // Rasterizador por software: trazar pequeño o cada fotograma tarda eones.
-    await page.evaluate(() => { window.raptorSalas.setScale(0); window.raptorSalas.bounces = 2; });
+    // Para todo lo que sigue, la linterna queda dada. En el juego es un
+    // fogonazo que dura lo que lo aprietes, pero lo que estas pruebas miden es
+    // el trazador con una luz delante: tener que sostener un botón en cada una
+    // sería medir el botón. El mecanismo tiene su propia prueba, y es la única
+    // que lo toca.
+    await page.evaluate(() => {
+        window.raptorSalas.setScale(0);
+        window.raptorSalas.bounces = 2;
+        window.raptorSalas.torchHold = false;
+    });
     await page.waitForTimeout(600);
 
     ok("el acumulador tiene precisión de coma flotante",
@@ -1879,16 +1888,28 @@ suite("salas", async () => {
         api.resetAccumulation();
     });
     const oneSample = await measure(5, 3, 2600);      // camino completo, sin mezclar
-    const averaged = await measure(0, 3, 2600, 16);   // el mismo camino, acumulado
+    const averaged = await measure(0, 3, 2600, 48);   // el mismo camino, acumulado
     const ratio = averaged.mean / oneSample.mean;
     ok("acumular promedia en vez de dividir",
         ratio > 0.8 && ratio < 1.25,
         `media 1 muestra ${oneSample.mean.toFixed(4)} · acumulada ${averaged.mean.toFixed(4)} · razón ${ratio.toFixed(2)}`);
     // Y promediar tiene que *servir*: el máximo de una muestra suelta está lleno
     // de luciérnagas que el promedio aplana.
-    // El ruido de un promedio de n muestras baja como 1/√n, así que con 16
-    // muestras lo esperable es un factor cercano a 4. Pedir 2,5 deja margen
-    // para que el contador no sea exacto sin dejar pasar "no mejoró".
+    //
+    // Aquí decía que el ruido baja como 1/√n y que con 16 muestras lo esperable
+    // era un factor cercano a 4. Eso es verdad del ruido y mentira de esta
+    // medida: la diferencia media entre vecinos no es solo ruido, también es el
+    // dibujo —bordes, degradados, el borde del haz— y eso no se promedia nunca.
+    // Hay un suelo, así que el cociente no tiende a √n sino a
+    // (ruido + señal) / señal. Medida la curva entera en esta misma pose:
+    //
+    //     n=1  0,073   n=18  0,040 (1,8×)   n=48  0,031 (2,4×)   n=96  0,027 (2,7×)
+    //
+    // El suelo está por 0,025. Con 16 muestras el techo de lo alcanzable ronda
+    // 1,8×, así que pedir 2,5 ahí era pedir algo que esta métrica no puede dar;
+    // pasaba solo porque el acumulado heredaba un 14 % de una imagen ya
+    // convergida y salía más liso de lo que le tocaba. Se mide con 48, donde
+    // 2,5× deja margen de verdad.
     ok("promediar quita el ruido",
         averaged.aspereza < oneSample.aspereza / 2.5,
         `diferencia media entre vecinos: ${oneSample.aspereza.toFixed(3)} en una muestra contra `
@@ -2128,6 +2149,109 @@ suite("salas", async () => {
         linterna.otraPared.centro > linterna.otraPared.borde * 4,
         `centro ${linterna.otraPared.centro.toFixed(3)} contra borde `
         + `${linterna.otraPared.borde.toFixed(3)}`);
+
+    // El fogonazo y la bengala. Lo que las separa es qué pasa cuando soltás:
+    // el fogonazo se va contigo y la bengala se queda.
+    const destello = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        api.lamps = false;
+        api.denoise = false;
+        api.bounces = 3;
+        api.debug = 0;
+        api.clearFlares();
+        api.torchHold = true;      // la única prueba que enciende el mecanismo
+        api.flashing = false;
+        const medio = api.world.middle;
+        api.player.position.x = medio.x;
+        api.player.position.z = medio.z;
+        api.player.yaw = 40;
+        api.player.pitch = -4;
+
+        const brillo = async () => {
+            api.resetAccumulation();
+            await new Promise((r) => setTimeout(r, 3500));
+            const px = api.readShown();
+            let suma = 0;
+            for (let i = 0; i < px.length; i += 4) suma += px[i] + px[i + 1] + px[i + 2];
+            return suma / (px.length / 4);
+        };
+
+        const sueltaAntes = await brillo();
+        api.flashing = true;
+        const apretada = await brillo();
+        api.flashing = false;
+        const sueltaDespues = await brillo();
+        const disparo = api.fireFlare();
+        const conBengala = await brillo();
+
+        api.clearFlares();
+        api.denoise = true;
+        api.torchHold = false;     // y lo deja como lo encontró
+        return { sueltaAntes, apretada, sueltaDespues, disparo, conBengala };
+    });
+
+    ok("el fogonazo dura lo que se aprieta, y ni un fotograma más",
+        destello.apretada > destello.sueltaAntes * 20 && destello.sueltaDespues < destello.apretada / 20,
+        `suelta ${destello.sueltaAntes.toFixed(5)} · apretada ${destello.apretada.toFixed(4)} · `
+        + `al soltar ${destello.sueltaDespues.toFixed(5)}`);
+    ok("y la bengala alumbra la sala con la linterna apagada",
+        destello.disparo === true && destello.conBengala > destello.sueltaDespues * 20,
+        `con la linterna suelta: ${destello.sueltaDespues.toFixed(5)} sin bengala contra `
+        + `${destello.conBengala.toFixed(4)} con una clavada`);
+
+    // Y lo que de verdad la separa de un efecto: que siga ahí cuando vuelvas.
+    // Una bengala no sale del hash como todo lo demás, porque no se deduce de
+    // dónde estás sino de lo que hiciste, así que es lo único de este edificio
+    // que podría perderse al rearmar la ventana.
+    const sembrada = await page.evaluate(() => {
+        const api = window.raptorSalas;
+        api.clearFlares();
+        const casa = { ...api.windowCell };
+        api.fireFlare();
+        const puesta = JSON.parse(JSON.stringify(api.flares[0].min));
+        const brillaAlPrincipio = api.world.boxes.some((b) => b.emissive[0] > 0);
+
+        api.rebuildWorld({ c: casa.c + 9, r: casa.r + 7 });
+        const lejosEnLaEscena = api.world.boxes.some((b) => b.emissive[0] > 0);
+        const lejosEnLaLista = api.flares.length;
+
+        api.rebuildWorld(casa);
+        const vuelta = api.flares[0] ? JSON.parse(JSON.stringify(api.flares[0].min)) : null;
+        const brillaAlVolver = api.world.boxes.some((b) => b.emissive[0] > 0);
+
+        // Y que diez no revienten el presupuesto de cajas del shader.
+        let peor = api.world.boxes.length;
+        for (let i = 0; i < 14; i++) {
+            api.player.yaw = i * 26;
+            api.player.pitch = (i % 5) * 7 - 14;
+            api.fireFlare();
+            peor = Math.max(peor, api.world.boxes.length);
+        }
+        const puestas = api.flares.length;
+        api.clearFlares();
+        // Y devolver la cámara donde estaba. El bucle de arriba la deja
+        // mirando a donde cayó el último disparo, y lo que sigue mide ruido
+        // sobre lo que hay en cuadro: otra pose es otra medida.
+        api.player.yaw = 40;
+        api.player.pitch = -4;
+        api.resetAccumulation();
+        return {
+            brillaAlPrincipio, lejosEnLaEscena, lejosEnLaLista, brillaAlVolver, puestas, peor,
+            mismoSitio: vuelta !== null
+                && Math.abs(vuelta.x - puesta.x) < 1e-12
+                && Math.abs(vuelta.y - puesta.y) < 1e-12
+                && Math.abs(vuelta.z - puesta.z) < 1e-12,
+        };
+    });
+
+    ok("la bengala se queda donde cayó, y sigue ahí cuando volvés",
+        sembrada.brillaAlPrincipio && !sembrada.lejosEnLaEscena
+        && sembrada.lejosEnLaLista === 1 && sembrada.brillaAlVolver && sembrada.mismoSitio,
+        `en la ventana al ponerla · fuera de la escena a 9 celdas pero sin perderse `
+        + `(${sembrada.lejosEnLaLista} en la lista) · de vuelta en las mismas coordenadas`);
+    ok("y diez bengalas no revientan el presupuesto de cajas",
+        sembrada.puestas === 10 && sembrada.peor < 384,
+        `${sembrada.puestas} bengalas como mucho · peor ventana ${sembrada.peor} cajas de 384`);
 
     // El tope de muestras. Sin tope, quedarse quieto converge para siempre;
     // con tope en 1, cada fotograma es una muestra nueva y se ve lo que de

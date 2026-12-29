@@ -4,6 +4,38 @@ Todos los cambios notables de este proyecto se documentan en este archivo.
 
 El formato está basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/).
 
+## [0.12.0] - 2026-12-29
+
+### Añadido
+- **La linterna es un fogonazo**: dura lo que la tengas apretada (clic
+  izquierdo, `Espacio`, o el botón LUZ). Quieto y apretando, la imagen converge
+  — aguantar el botón es una exposición larga. En los ajustes se puede volver a
+  dejarla siempre dada.
+- **Bengalas**: clic derecho, `E` o el botón BENGALA dispara un rayo y donde
+  choca se queda clavada una brasa que sigue alumbrando aunque te vayas. Diez
+  como mucho, porque cada una es una caja y una luz del presupuesto del shader.
+  Son lo único del edificio que no sale del hash, así que viven en una lista
+  aparte y se vuelven a meter en cada ventana: fuera de ella no se construyen
+  pero no se pierden, y al volver están en las mismas coordenadas bit a bit.
+- `TouchPad.pad()` acepta `touchOnly`, que esconde un pad de botones donde el
+  puntero no es un dedo, igual que ya hacían los sticks.
+
+### Arreglado
+- **Un reinicio del acumulado no tiraba la imagen vieja.** `resetAccumulation()`
+  ponía el contador a cero pero no vaciaba el búfer, y con `MIN_BLEND` el primer
+  fotograma solo reemplazaba el 15 %. Como una media 1/n no olvida nunca, ese
+  85 % se quedaba dentro para siempre: tras soltar la linterna quedaba el 7,6 %
+  del fogonazo encendido en una sala a oscuras, y lo mismo pasaba al cambiar
+  cualquier ajuste. Ahora el primer fotograma tras un reinicio reemplaza el
+  búfer entero.
+
+### Cambiado
+- La prueba de que promediar quita ruido medía con 16 muestras pidiendo 2,5×,
+  razonando 1/√n. Eso vale para el ruido pero no para esta métrica: la
+  diferencia media entre vecinos incluye el dibujo, que no se promedia nunca, y
+  el cociente tiende a (ruido + señal) / señal, no a √n. Con 16 muestras el
+  techo ronda 1,8×. Se mide con 48.
+
 ## [0.11.0] - 2026-12-29
 
 El edificio se apaga y aparece una linterna. Y el trazador aprende a gastar

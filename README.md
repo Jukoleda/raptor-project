@@ -1304,6 +1304,37 @@ quieto converge para siempre; en 1, cada fotograma es una muestra nueva y se ve
 lo que de verdad sale de una sola. Medido, el ruido cae como 1/√n — 0,0119 con
 una muestra, 0,0062 con cuatro, 0,0031 sin tope.
 
+### Un fogonazo y una bengala
+
+La linterna ya no está siempre dada: **dura lo que la tengas apretada**. Clic
+izquierdo, o la barra espaciadora, o el botón LUZ en el teléfono. Soltás y
+vuelve la oscuridad, y lo que la sala tenía encima se lo lleva con ella.
+
+Eso le viene bien al trazador, por una razón que no es de diseño sino de cómo
+converge esto. Quieto y apretando, la imagen se promedia fotograma tras
+fotograma: aguantar el botón **es** una exposición larga, y la sala se revela
+sola mientras no te muevas. Es la única interfaz que he encontrado donde lo que
+el usuario hace con el dedo y lo que el algoritmo necesita para converger son
+literalmente el mismo gesto.
+
+Y la otra mitad: clic derecho, o `E`, o el botón BENGALA, dispara un rayo y
+donde choca se queda clavada una brasa que sigue alumbrando aunque te vayas.
+Podés sembrar el camino y mirar atrás.
+
+El rayo se traza en JS y no en el shader a propósito: lo que el shader sabe es
+de qué color sale un píxel, y *dónde cayó un disparo* no es una pregunta sobre
+un píxel. Es el mismo test de rebanadas, en la CPU, sobre las mismas cajas.
+
+Una bengala es lo único de este edificio que **no sale del hash**. Todo lo demás
+se deduce de dónde estás; una bengala se deduce de lo que hiciste. Por eso vive
+en una lista aparte y se vuelve a meter en cada ventana que se arma, en vez de
+nacer de las coordenadas como las paredes. Fuera de la ventana no se construye
+—ni se vería ni podría alumbrarte— pero no se pierde: volvé y sigue encendida,
+en las mismas coordenadas bit a bit.
+
+El tope es de diez, y no es estético: cada bengala es una caja y una luz, y las
+dos cosas tienen un sitio contado en el shader.
+
 ### Los espejos, y por qué estaban negros
 
 Apuntar la linterna a un espejo dejaba la sala entera a oscuras. No era
