@@ -68,6 +68,12 @@ export const PAD_STYLES = `
     @media (pointer: coarse) { .stick { display: block; } }
     .stick.shown { display: block; }
 
+    /* A pad of buttons meant for a thumb follows the same rule as the sticks:
+       on a desktop it is in the way of the thing it exists to help you use. */
+    .pad.touch-only { display: none; }
+    @media (pointer: coarse) { .pad.touch-only { display: flex; } }
+    .pad.touch-only.shown { display: flex; }
+
     @media (max-width: 720px) {
         .pad { gap: 8px; }
         .pad.left { left: 10px; bottom: 10px; }
@@ -102,11 +108,15 @@ export default class TouchPad {
 
     // Places children into a pad anchored to a corner: "left", "right",
     // "top-left" or "top-right". Nested arrays become vertical columns.
-    pad(where, children) {
+    // `touchOnly` hides the pad where the pointer is not a finger, the same
+    // way the sticks hide themselves, and `showSticks` reveals it alongside
+    // them on a screen that reports both.
+    pad(where, children, { touchOnly = false } = {}) {
         const nodes = children.map((child) =>
             Array.isArray(child) ? el("div", { className: "col" }, child) : child);
-        const node = el("div", { className: `pad ${where}` }, nodes);
+        const node = el("div", { className: `pad ${where}${touchOnly ? " touch-only" : ""}` }, nodes);
         this.mount.append(node);
+        if (touchOnly) (this.touchPads ||= []).push(node);
         return node;
     }
 
@@ -220,8 +230,12 @@ export default class TouchPad {
 
     // Forces the sticks visible on a screen that reports a mouse as well as a
     // touch panel, where `pointer: coarse` does not match.
+    // Reveals every control that is for a thumb: the sticks, and any pad built
+    // with `touchOnly`. The escape hatch for a touch screen that also reports a
+    // mouse, and so never matches `pointer: coarse`.
     showSticks(on = true) {
         for (const handle of this.sticks || []) handle.node.classList.toggle("shown", on);
+        for (const node of this.touchPads || []) node.classList.toggle("shown", on);
         return this;
     }
 

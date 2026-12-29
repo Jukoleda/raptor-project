@@ -224,7 +224,7 @@ function wallRun(out, { axis, centre, from, to, height, albedo, material, doorwa
 // `radius` of `centre`, as boxes. Pure, and a function of the centre and the
 // seed only, so the same window built twice is identical and two overlapping
 // windows agree about everything they share.
-export function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lamps = true } = {}) {
+export function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lamps = true, extra = [] } = {}) {
     const boxes = [];
     const lights = [];
     const rooms = new Map();
@@ -365,6 +365,25 @@ export function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lam
     };
     for (const panel of lights) boxes.push(panel);
 
+    // Lo que no sale del plano: bengalas, puestas por quien juega. Entran por
+    // aquí y no por fuera para que el tope de cajas las cuente a ellas también
+    // — el shader tiene el sitio que tiene, lo haya puesto el generador o vos.
+    //
+    // Las que caen fuera de la ventana no se meten: ni se ven ni podrían
+    // alumbrarte. Pero no se pierden, porque la lista de bengalas vive fuera
+    // de la ventana y la sobrevive. Volvé y siguen encendidas.
+    const x0 = colEdge(centre.c - radius, seed);
+    const x1 = colEdge(centre.c + radius + 1, seed);
+    const z0 = rowEdge(centre.r - radius, seed);
+    const z1 = rowEdge(centre.r + radius + 1, seed);
+    for (const item of extra) {
+        const cx = (item.min.x + item.max.x) / 2;
+        const cz = (item.min.z + item.max.z) / 2;
+        if (cx < x0 || cx > x1 || cz < z0 || cz > z1) continue;
+        boxes.push(item);
+        if (item.emissive[0] + item.emissive[1] + item.emissive[2] > 0) lights.push(item);
+    }
+
     if (boxes.length > MAX_BOXES) {
         throw new Error(`Las Salas: la ventana tiene ${boxes.length} cajas y el trazador admite ${MAX_BOXES}`);
     }
@@ -439,4 +458,89 @@ export function packScene(boxes, into = null) {
         data[at + 12] = b.emissive[0]; data[at + 13] = b.emissive[1]; data[at + 14] = b.emissive[2]; data[at + 15] = 0;
     });
     return { data, width: TEXELS_PER_BOX, height: boxes.length };
+}
+
+
+// ----------------------------------------------------------------------------
+// Bengalas
+// ----------------------------------------------------------------------------
+
+// Un cubito que emite, clavado en la superficie donde cayó el disparo. No es
+// parte del plano: el plano se deduce de dónde estás, y esto se deduce de lo
+// que hiciste. Por eso vive en una lista aparte y se vuelve a meter en cada
+// ventana, en vez de salir del hash como todo lo demás.
+export const FLARE_SIZE = 0.1;
+export const FLARE_POWER = 11;
+export const FLARE_TINT = [1.0, 0.56, 0.22];
+export const MAX_FLARES = 10;
+
+export function makeFlare(point, normal, { power = FLARE_POWER, size = FLARE_SIZE, tint = FLARE_TINT } = {}) {
+    // Despegada de la pared lo justo para que no quede medio enterrada en ella:
+    // enterrada, la pared se come la mitad de su luz y la bengala alumbra el
+    // doble hacia un lado que hacia el otro.
+    const c = {
+        x: point.x + normal.x * size * 1.05,
+        y: point.y + normal.y * size * 1.05,
+        z: point.z + normal.z * size * 1.05,
+    };
+    return {
+        min: { x: c.x - size, y: c.y - size, z: c.z - size },
+        max: { x: c.x + size, y: c.y + size, z: c.z + size },
+        albedo: [0, 0, 0],
+        emissive: [tint[0] * power, tint[1] * power, tint[2] * power],
+        material: MATERIAL.DIFFUSE,
+        passable: true,
+    };
+}
+
+// Dónde cae un rayo lanzado desde el ojo: lo mismo que hace el trazador en la
+// GPU, pero en JS, porque quien dispara una bengala es el juego y no el shader.
+// Es el mismo test de rebanadas, y devuelve además la normal de la cara por la
+// que entró, que es lo que dice hacia dónde queda despegada la bengala.
+export function castRay(boxes, origin, direction, maxDist = 60) {
+    let bestT = maxDist;
+    let bestAxis = null;
+    let bestSign = 1;
+    for (const b of boxes) {
+        let tmin = 0;
+        let tmax = bestT;
+        let axis = null;
+        let sign = 1;
+        let fuera = false;
+        for (const k of ["x", "y", "z"]) {
+            const d = direction[k];
+            if (Math.abs(d) < 1e-9) {
+                // Paralelo a este par de caras: o está dentro de la franja para
+                // siempre, o no la toca nunca.
+                if (origin[k] < b.min[k] || origin[k] > b.max[k]) { fuera = true; break; }
+                continue;
+            }
+            const inv = 1 / d;
+            let t1 = (b.min[k] - origin[k]) * inv;
+            let t2 = (b.max[k] - origin[k]) * inv;
+            let s = -1;
+            if (t1 > t2) { const t = t1; t1 = t2; t2 = t; s = 1; }
+            if (t1 > tmin) { tmin = t1; axis = k; sign = s; }
+            if (t2 < tmax) tmax = t2;
+            if (tmin > tmax) { fuera = true; break; }
+        }
+        // axis en null es el rayo que arrancó ya dentro de la caja: no hay cara
+        // de entrada que devolver, así que no cuenta como impacto.
+        if (fuera || axis === null || tmin <= 1e-3 || tmin >= bestT) continue;
+        bestT = tmin;
+        bestAxis = axis;
+        bestSign = sign;
+    }
+    if (bestAxis === null) return null;
+    const normal = { x: 0, y: 0, z: 0 };
+    normal[bestAxis] = bestSign;
+    return {
+        t: bestT,
+        point: {
+            x: origin.x + direction.x * bestT,
+            y: origin.y + direction.y * bestT,
+            z: origin.z + direction.z * bestT,
+        },
+        normal,
+    };
 }

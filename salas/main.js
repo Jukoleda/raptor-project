@@ -29,6 +29,7 @@ import FirstPerson from "../components/controls/firstPerson.js";
 import { clamp } from "../components/math/angles.js";
 import {
     buildWindow, spawnPoint, cellAt, nearestLights, packScene, MATERIAL, CELL, LIT_ROOMS,
+    makeFlare, castRay, MAX_FLARES,
 } from "./world.js";
 import { buildGrid, GRID_CELLS } from "./grid.js";
 import {
@@ -96,6 +97,10 @@ const STYLES = `
     .curtain .go { font-size: 15px; font-weight: 700; color: #8ab6f0; }
     .curtain .keys { margin-top: 16px; font-size: 12px; color: #78839b; line-height: 2; }
     /* A phone has no pointer to lock and no keyboard to press. */
+    /* Los botones van encima del stick de mirar, no al lado: el stick ocupa
+       124 px desde 20 px del borde, y un pad en la esquina le cae justo
+       encima. */
+    #stage .pad.right { bottom: 162px; }
     .curtain .touch { display: none; }
     @media (pointer: coarse) {
         .curtain .keys .mouse { display: none; }
@@ -159,6 +164,17 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     let lamps = false;
     let torchOn = true;
     let torchPower = 14;
+    // La linterna es un fogonazo: dura lo que la tengas apretada. Soltás y
+    // vuelve la oscuridad, y lo que la sala tenía encima se lo lleva con ella.
+    // Quieto y apretando, la imagen converge: es una exposición larga, revelás
+    // la sala aguantando. Con `torchHold` en false vuelve a estar siempre dada.
+    let torchHold = true;
+    let flashing = false;    // ...y ahora mismo, ¿la están apretando?
+    let mouseFlash = false;  // el botón izquierdo, que no pasa por el teclado
+    // Las bengalas que hay sembradas por el mundo, en coordenadas del mundo.
+    // No son del plano, así que no salen del hash: viven aquí y se vuelven a
+    // meter en cada ventana que se arma.
+    let flares = [];
     const TORCH_TINT = [1.0, 0.93, 0.78];
     const TORCH_INNER = 16;     // grados: el centro del haz
     const TORCH_OUTER = 27;     // grados: donde se apaga del todo
@@ -185,7 +201,9 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // walking — so it has to be quick but not free.
     function rebuildWorld(cell) {
         const started = performance.now();
-        world = buildWindow({ seed: WORLD_SEED, centre: cell, radius: WINDOW_RADIUS, lamps });
+        world = buildWindow({
+            seed: WORLD_SEED, centre: cell, radius: WINDOW_RADIUS, lamps, extra: flares,
+        });
         packed = packScene(world.boxes);
         grid = buildGrid(world.boxes, { cells: gridCells });
 
@@ -281,6 +299,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // fotograma es una muestra nueva y se ve lo que de verdad sale de una sola.
     const SAMPLE_CAPS = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, Infinity];
     let maxSamples = Infinity;
+    let fresh = true;
     let denoise = true;
     let denoiseStrength = 1;
     let lastShown = null;       // lo último que fue a pantalla: filtrado o no
@@ -313,6 +332,31 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // call any earlier walks into its temporal dead zone.
     rebuildWorld(cellAt(spawn.x, spawn.z, WORLD_SEED));
 
+    // Dispara una bengala: un rayo desde el ojo, y donde choca se queda clavada
+    // una brasa que sigue alumbrando aunque te vayas. Es la otra mitad de tener
+    // la luz apretada con el dedo — podés sembrar el camino y mirar atrás.
+    //
+    // El rayo se traza en JS y no en el shader a propósito: lo que el shader
+    // sabe es de qué color sale un píxel, y dónde cayó un disparo no es una
+    // pregunta sobre un píxel. Es el mismo test de rebanadas, en la CPU, sobre
+    // las mismas cajas.
+    function fireFlare() {
+        if (!player) return false;
+        const eye = {
+            x: player.position.x,
+            y: player.position.y + player.eyeHeight,
+            z: player.position.z,
+        };
+        const hit = castRay(world.boxes, eye, player.direction, 45);
+        if (!hit) return false;
+        flares.push(makeFlare(hit.point, hit.normal));
+        // Las más viejas se apagan. El tope no es estético: cada bengala es una
+        // caja y una luz, y las dos cosas tienen un sitio contado en el shader.
+        while (flares.length > MAX_FLARES) flares.shift();
+        rebuildWorld(windowCell);
+        return true;
+    }
+
     // Donde va la linterna: un poco por debajo y al costado del ojo. Justo en
     // el ojo no se vería una sola sombra —cada una queda escondida detrás de lo
     // que la proyecta— y el edificio saldría plano.
@@ -335,6 +379,14 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
     function resetAccumulation() {
         samples = 0;
+        // Y el primero reemplaza el búfer entero en vez de mezclarse con él.
+        // Sin esto MIN_BLEND dejaba pasar el 85 % de la imagen vieja al primer
+        // fotograma, y como una media 1/n no olvida nunca —la primera muestra
+        // sigue pesando 1/n después de n— esa imagen, hecha con otra luz, otra
+        // resolución u otro edificio, se quedaba dentro para siempre. Medido:
+        // tras soltar la linterna quedaba el 7,6 % del fogonazo, encendido en
+        // una sala a oscuras.
+        fresh = true;
         // Anything that invalidates the accumulated image — a new window of
         // building, a different resolution — invalidates the guide with it.
         guideStale = true;
@@ -375,10 +427,15 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         format: (v) => (v === 0 ? "ninguno" : `${Math.round(v * 100)}%`),
         apply: (v) => { smoothing = v; },
     });
-    const torchCtl = slider("Linterna", {
+    const torchCtl = slider("Potencia de la linterna", {
         min: 0, max: 40, step: 1, value: 14,
         format: (v) => (v === 0 ? "apagada" : String(v)),
         apply: (v) => { torchPower = v; torchOn = v > 0; resetAccumulation(); },
+    });
+    const holdCtl = slider("Linterna", {
+        min: 0, max: 1, step: 1, value: 1,
+        format: (v) => (v ? "mientras apretás" : "siempre dada"),
+        apply: (v) => { torchHold = v > 0; resetAccumulation(); },
     });
     const lampCtl = slider("Lámparas del techo", {
         min: 0, max: 1, step: 1, value: 0,
@@ -423,7 +480,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
     const settings = el("div", { className: "settings" }, [
         el("h2", { textContent: "Trazado de rayos" }),
-        scaleCtl.row, bounceCtl.row, torchCtl.row, lampCtl.row, samplesCtl.row,
+        scaleCtl.row, bounceCtl.row, torchCtl.row, holdCtl.row, lampCtl.row, samplesCtl.row,
         denoiseCtl.row, smoothCtl.row, exposureCtl.row, viewCtl.row,
         kRes.row, kWindow.row, kBoxes.row, kRooms.row, kLights.row, kGrid.row, kPrecision.row,
         button("Rejilla de aceleración: activada", () => toggleGrid()),
@@ -449,13 +506,20 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 + "y por eso una pared roja tiñe de rojo la sala entera.",
         }),
         el("div", { className: "go", textContent: "Hacé clic para entrar" }),
-        el("div", { className: "touch", textContent: "Tocá para entrar · stick izquierdo para moverte, derecho para mirar" }),
+        el("div", { className: "touch", textContent: "Tocá para entrar · sticks para moverte y mirar · LUZ encendida mientras la apretás · BENGALA la deja clavada" }),
         el("div", { className: "keys" }, [
             el("div", { className: "mouse" }, [
                 el("kbd", { textContent: "W" }), el("kbd", { textContent: "A" }),
                 el("kbd", { textContent: "S" }), el("kbd", { textContent: "D" }),
                 document.createTextNode(" caminar · "),
                 el("kbd", { textContent: "Shift" }), document.createTextNode(" correr · ratón para mirar"),
+            ]),
+            el("div", { className: "mouse" }, [
+                document.createTextNode("Clic izquierdo "),
+                document.createTextNode("(o "), el("kbd", { textContent: "Espacio" }), document.createTextNode(") "),
+                document.createTextNode("la linterna, mientras lo apretás · clic derecho "),
+                document.createTextNode("(o "), el("kbd", { textContent: "E" }), document.createTextNode(") "),
+                document.createTextNode("clava una bengala donde apuntes"),
             ]),
             el("div", {}, [
                 el("kbd", { textContent: "Tab" }), document.createTextNode(" ajustes (y encender las lámparas del techo) · "),
@@ -498,7 +562,23 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     app.keyboard
         .on("Tab", () => toggleSettings())
         .on("f", () => app.toggleFullscreen())
-        .on("r", () => resetAccumulation());
+        .on("r", () => resetAccumulation())
+        .on("e", () => fireFlare());
+
+    // El ratón: izquierdo sostenido es el fogonazo, derecho dispara una
+    // bengala. El izquierdo es también el que pide la captura del puntero, así
+    // que el primer click de todos enciende la luz un momento de paso — lo cual
+    // es exactamente lo que uno quiere que pase al entrar a un sitio a oscuras.
+    canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+    canvas.addEventListener("pointerdown", (e) => {
+        if (e.pointerType !== "mouse") return;
+        if (e.button === 0) mouseFlash = true;
+        else if (e.button === 2) { e.preventDefault(); fireFlare(); }
+    });
+    // En window y no en el canvas: soltar el botón fuera del lienzo tiene que
+    // apagar la luz igual, o se queda encendida para siempre.
+    window.addEventListener("pointerup", (e) => { if (e.button === 0) mouseFlash = false; });
+    window.addEventListener("blur", () => { mouseFlash = false; });
 
     // Dragging the canvas also looks around, for a tap-and-swipe that never
     // touches the sticks. Pointer lock is a mouse idea and does not exist on a
@@ -524,6 +604,17 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // they cannot say how fast at all.
     const moveStick = app.touch.stick("left", { label: "MOVER" });
     const lookStick = app.touch.stick("right", { label: "MIRAR" });
+    // Y los dos botones, en columna encima del stick de mirar: es donde cae el
+    // pulgar derecho cuando lo levanta. El de luz es un pedal y entra en el set
+    // de teclas pulsadas del teclado, así que el dedo y la barra espaciadora
+    // son literalmente la misma tecla en vez de dos caminos que hay que
+    // mantener de acuerdo.
+    const flashBtn = app.touch.button("flash", "LUZ", "small label");
+    const flareBtn = app.touch.button("flare", "BENGALA", "small label");
+    app.touch.pad("right", [[flareBtn, flashBtn]], { touchOnly: true });
+    app.touch.pedal(flashBtn, " ");
+    app.touch.tap(flareBtn, () => fireFlare());
+
     // A screen that reports a mouse as well as a touch panel does not match
     // `pointer: coarse`, so the first real touch shows them anyway.
     app.stage.addEventListener("touchstart", () => {
@@ -544,6 +635,16 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         }
         const stickMove = moveStick.active ? { x: moveStick.x, z: -moveStick.y } : null;
         player.update(dt, { keyboard: app.keyboard, solids: world.boxes, move: stickMove });
+
+        // El fogonazo. El botón táctil mete la barra espaciadora en el mismo
+        // set que el teclado, así que aquí se preguntan las dos a la vez sin
+        // saber cuál fue. Encender o apagar cambia toda la luz de la escena, y
+        // lo acumulado hasta ahora es de la otra: hay que tirarlo.
+        const quiereLuz = mouseFlash || app.keyboard.isDown(" ");
+        if (quiereLuz !== flashing) {
+            flashing = quiereLuz;
+            resetAccumulation();
+        }
 
         // Stream: the moment the player crosses into a new cell, rebuild the
         // window around them. Rebuilding on the cell boundary rather than on a
@@ -633,9 +734,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             // hace que el tope sea un tope: sin ese suelo, MIN_BLEND dejaba la
             // mezcla en 0,15 para cualquier tope de 6 o menos, así que pedir 1
             // muestra y pedir 4 daban exactamente la misma imagen.
-            const base = shift > 1e-5
-                ? clamp(shift / SNAP, MIN_BLEND, 1)
-                : Math.max(Math.min(MIN_BLEND, 1 / (samples + 1)), 1 / maxSamples);
+            const base = fresh
+                ? 1
+                : shift > 1e-5
+                    ? clamp(shift / SNAP, MIN_BLEND, 1)
+                    : Math.max(Math.min(MIN_BLEND, 1 / (samples + 1)), 1 / maxSamples);
             const blend = 1 - (1 - base) * smoothing;
             lastBlend = blend;
 
@@ -668,7 +771,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 uLightCount: litCount,
                 uTorchPos: torchAt(right, up),
                 uTorchDir: [forward.x, forward.y, forward.z],
-                uTorchColor: torchOn
+                uTorchColor: torchOn && (!torchHold || flashing)
                     ? [TORCH_TINT[0] * torchPower, TORCH_TINT[1] * torchPower, TORCH_TINT[2] * torchPower]
                     : [0, 0, 0],
                 uTorchCone: [
@@ -747,6 +850,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             // las últimas n muestras en vez de una media de todas. Sin tope es
             // lo de siempre: una media que no para de converger.
             samples = Math.min(samples + 1, maxSamples);
+            fresh = false;
         },
     };
     app.add(renderer);
@@ -772,6 +876,13 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         set torchPower(v) { torchPower = Math.max(0, v); torchOn = torchPower > 0; resetAccumulation(); },
         get lamps() { return lamps; },
         set lamps(v) { lamps = !!v; rebuildWorld(windowCell); },
+        fireFlare,
+        get flares() { return flares; },
+        clearFlares() { flares = []; rebuildWorld(windowCell); },
+        get torchHold() { return torchHold; },
+        set torchHold(v) { torchHold = !!v; resetAccumulation(); },
+        get flashing() { return flashing; },
+        set flashing(v) { mouseFlash = !!v; },
         get maxSamples() { return maxSamples; },
         set maxSamples(v) { maxSamples = v > 0 ? v : Infinity; resetAccumulation(); },
         get denoise() { return denoise; },
