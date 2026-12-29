@@ -55,6 +55,10 @@ export function slider(label, { min, max, step = 1, value = min, apply = () => {
         row, input, val,
         get value() { return +input.value; },
         set: (v) => { input.value = v; render(); },
+        // Para cuando lo que imprime `format` depende de algo que cambió por
+        // fuera y el valor del deslizador no: un modo automático que mueve la
+        // cifra que el deslizador describe sin mover el deslizador.
+        refresh: render,
     };
 }
 
@@ -99,9 +103,12 @@ export const BASE_STYLES = `
     h1 { font-size: 17px; margin: 0 0 4px; }
     h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: #9aa0a6; margin: 0 0 10px; }
     .card { background: #26292e; border: 1px solid #33373d; border-radius: 8px; padding: 12px; }
-    .kv { display: flex; justify-content: space-between; font-size: 13px; margin: 5px 0; }
-    .kv .k { color: #9aa0a6; }
-    .kv .v { font-variant-numeric: tabular-nums; }
+    .kv { display: flex; justify-content: space-between; gap: 10px; font-size: 13px; margin: 5px 0; }
+    .kv .k { color: #9aa0a6; flex: 0 0 auto; }
+    /* Un valor largo —el nombre de una tarjeta gráfica, por ejemplo— tiene que
+       partirse, no ensanchar la tarjeta: ensanchándola saca de la pantalla el
+       valor de todas las demás filas. */
+    .kv .v { font-variant-numeric: tabular-nums; text-align: right; min-width: 0; overflow-wrap: anywhere; }
     .hint { font-size: 12px; color: #7d838a; margin-top: 10px; text-align: center; }
 
     button { cursor: pointer; border: 1px solid #3a3f45; background: #2f343a; color: #e6e6e6; border-radius: 6px; padding: 9px 10px; font-size: 13px; width: 100%; }

@@ -1304,6 +1304,46 @@ quieto converge para siempre; en 1, cada fotograma es una muestra nueva y se ve
 lo que de verdad sale de una sola. Medido, el ruido cae como 1/√n — 0,0119 con
 una muestra, 0,0062 con cuatro, 0,0031 sin tope.
 
+### Qué dibuja esto de verdad, y a qué velocidad
+
+Dos cosas que parecían de rendimiento y eran de medición.
+
+**La primera: el contador de fotogramas no podía bajar de 20.** El motor acota
+`dt` a 0,05 s para que un parón largo no atraviese paredes, lo cual está bien
+para la física y es veneno para un cuentarrevoluciones. El contador sumaba ese
+`dt` acotado, así que diez fotogramas de medio segundo cada uno sumaban 0,5 y
+se informaban como 20 por segundo. Durante un buen rato estuve midiendo el tope
+de la fórmula creyendo que medía la máquina. Ahora mide por reloj de pared, y
+aquí debajo —sobre un rasterizador por software— lo que sale son 7, no 20.
+
+**La segunda: lo que costaba un fotograma dependía de la densidad de la
+pantalla.** La resolución de trazado era un porcentaje del búfer del lienzo, y
+ese búfer ya viene multiplicado por el `devicePixelRatio`:
+
+| ventana | búfer | trazado al 50 % | píxeles |
+|---|---|---|---|
+| 700×480, densidad 1 | 700×480 | 350×240 | 84 mil |
+| 1600×900, densidad 2 | 3200×1800 | 1600×900 | **1,44 millones** |
+
+Diecisiete veces más trabajo con el mismo número en la interfaz. Ahora se pide
+una **altura en píxeles de verdad**, así que la misma ventana cuesta lo mismo
+en cualquier pantalla. Comprobado: 1280×900 a densidad 1 y a densidad 3 trazan
+las dos 512×360.
+
+Y como no hay forma de saber desde aquí qué GPU hay debajo, el valor por
+defecto es **automático**: mide los fotogramas y mueve la resolución, con una
+banda muerta ancha entre subir y bajar. Tiene que ser ancha: bajar la
+resolución sube los fotogramas, así que un umbral único se dispara a sí mismo y
+la imagen oscila entre dos valores para siempre, que se ve peor que quedarse en
+el malo.
+
+El panel dice además **qué está dibujando**. Un navegador que no puede usar la
+GPU —aceleración desactivada, tarjeta en lista negra, controlador que falta— no
+falla ni avisa: cae a un rasterizador por software y sigue, dos o tres órdenes
+de magnitud más despacio. Para algo que dibuja sprites da igual; para un
+trazador de rayos es la diferencia entre jugar y mirar diapositivas, y es lo
+primero que hay que saber cuando esto va lento.
+
 ### Un fogonazo y una bengala
 
 La linterna ya no está siempre dada: **dura lo que la tengas apretada**. Clic

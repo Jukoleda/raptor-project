@@ -7,6 +7,86 @@
 
 import Camera from "./camera.js";
 
+// Qué hay de verdad detrás de un contexto WebGL. Un navegador que no puede
+// usar la GPU —aceleración desactivada, tarjeta en lista negra, controlador que
+// falta, una pestaña a la que se le perdió el contexto— no falla ni avisa: cae
+// a un rasterizador por software y sigue dibujando, dos o tres órdenes de
+// magnitud más despacio. Para algo que rasteriza sprites da igual; para un
+// trazador de rayos es la diferencia entre jugar y mirar diapositivas, y la
+// única forma de enterarse es preguntar.
+//
+// La extensión que da el nombre de verdad no está en todos los navegadores
+// —algunos la esconden porque identifica el equipo— así que cuando falta se
+// devuelve lo que diga RENDERER, que suele ser genérico. Por eso `software` es
+// null y no false cuando no se sabe: no es lo mismo saber que no y no saber.
+// El nombre crudo es para leerlo con lupa, no para una fila de un panel:
+// ANGLE envuelve el del dispositivo en capas de fabricante, API, versión y
+// driver, y eso ensancha la tarjeta hasta sacar las demás filas de la pantalla.
+// Esto se queda con la parte que nombra el aparato.
+export function shortRendererName(raw) {
+    const crudo = String(raw || "").trim();
+    if (!crudo) return "";
+
+    // "ANGLE (fabricante, dispositivo, driver)": el del medio es el que nombra
+    // el aparato. Hay paréntesis anidados dentro, así que las comas hay que
+    // partirlas contando profundidad y no con split.
+    let name = crudo;
+    const angle = /^ANGLE \((.*)\)$/s.exec(name);
+    if (angle) {
+        const partes = [];
+        let hondo = 0;
+        let desde = 0;
+        for (let i = 0; i < angle[1].length; i++) {
+            const c = angle[1][i];
+            if (c === "(") hondo++;
+            else if (c === ")") hondo--;
+            else if (c === "," && hondo === 0) { partes.push(angle[1].slice(desde, i)); desde = i + 1; }
+        }
+        partes.push(angle[1].slice(desde));
+        name = (partes.length >= 2 ? partes[1] : partes[0]).trim();
+    }
+    // Y a veces el dispositivo va anidado una capa más adentro, detrás de la
+    // API y su versión: "Vulkan 1.3.0 (SwiftShader Device (Subzero))".
+    const anidado = /^(?:OpenGL(?: ES)?|Vulkan|Metal|Direct3D)\s*[\d.]*\s*\((.+)\)$/is.exec(name);
+    if (anidado) name = anidado[1].trim();
+
+    const limpio = name
+        .replace(/^ANGLE Metal Renderer:\s*/i, "")
+        .replace(/\s*\(0x[0-9a-f]+\)/gi, "")
+        .replace(/\s*Direct3D\d+.*$/i, "")
+        .replace(/\s+(vs|ps)_\d+_\d+/gi, "")
+        .replace(/\s*\b(Device|Driver)\b\s*(?=\(|$)/i, " ")
+        .replace(/\s{2,}/g, " ")
+        .trim();
+
+    // Nunca vacío: un limpiador demasiado entusiasta que se lleva el nombre
+    // entero es peor que no limpiar nada, porque deja la fila sin información
+    // y sin forma de notarlo.
+    return (limpio || name || crudo).slice(0, 52);
+}
+
+export function describeRenderer(gl) {
+    const info = gl.getExtension("WEBGL_debug_renderer_info");
+    const name = String(info
+        ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL)
+        : gl.getParameter(gl.RENDERER) || "");
+    const vendor = String(info
+        ? gl.getParameter(info.UNMASKED_VENDOR_WEBGL)
+        : gl.getParameter(gl.VENDOR) || "");
+    const text = [vendor, name].filter(Boolean).join(" · ");
+    const known = Boolean(info) || /swiftshader|llvmpipe|softpipe/i.test(text);
+    return {
+        name,
+        short: shortRendererName(name) || vendor || "desconocido",
+        vendor,
+        text: text || "desconocido",
+        exact: Boolean(info),
+        software: known
+            ? /swiftshader|llvmpipe|softpipe|software|microsoft basic|generic/i.test(text)
+            : null,
+    };
+}
+
 export default class RaptorEngine {
     constructor() {
         this.context = undefined;
@@ -68,6 +148,7 @@ export default class RaptorEngine {
 
         this.canvas = canvas;
         this.context = context;
+        this.renderer = describeRenderer(context);
         return this;
     }
 

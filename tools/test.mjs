@@ -1815,6 +1815,18 @@ suite("salas", async () => {
         window.raptorSalas.bounces = 2;
         window.raptorSalas.torchHold = false;
     });
+
+    // Qué dibuja de verdad. Un navegador sin aceleración no falla: cae a un
+    // rasterizador por software y sigue, dos o tres órdenes de magnitud más
+    // despacio y sin decir nada. Aquí debajo siempre es software, y el valor de
+    // esta prueba es que lo detecte: si el día que esto corra sobre una GPU de
+    // verdad siguiera diciendo "software", el detector estaría roto.
+    const renderer = await page.evaluate(() => window.raptorSalas.app.renderer);
+    const rendererName = renderer.name || renderer.text;
+    ok("la demo sabe decir qué está dibujando de verdad",
+        renderer.exact === true && renderer.software === true
+        && /swiftshader|llvmpipe|softpipe/i.test(rendererName),
+        `informa: ${rendererName}`);
     await page.waitForTimeout(600);
 
     ok("el acumulador tiene precisión de coma flotante",
@@ -2149,6 +2161,73 @@ suite("salas", async () => {
         linterna.otraPared.centro > linterna.otraPared.borde * 4,
         `centro ${linterna.otraPared.centro.toFixed(3)} contra borde `
         + `${linterna.otraPared.borde.toFixed(3)}`);
+
+    // Los ajustes caben en la pantalla. Esto lo he roto dos veces del mismo
+    // modo: la columna del valor impreso tenía 34 px, buena para "100" y para
+    // nada más, y cada vez que un deslizador pasó a imprimir palabras —"sin
+    // tope", "mientras apretás", el nombre de la tarjeta gráfica— el texto se
+    // iba por el borde derecho sin que nada lo indicara. Ni rompe, ni avisa, ni
+    // sale en una captura recortada: solo desaparece.
+    const panel = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        api.toggleSettings(true);
+        await new Promise((r) => setTimeout(r, 300));
+        const caja = document.querySelector(".settings");
+        const r = caja.getBoundingClientRect();
+        const fuera = [...caja.querySelectorAll(".val, .kv .v")]
+            .filter((v) => v.getBoundingClientRect().right > window.innerWidth + 1)
+            .map((v) => v.textContent.trim());
+        api.toggleSettings(false);
+        return { der: Math.round(r.right), ventana: window.innerWidth, fuera, filas: caja.querySelectorAll(".val, .kv .v").length };
+    });
+    ok("el panel de ajustes cabe entero en la pantalla",
+        panel.fuera.length === 0 && panel.der <= panel.ventana,
+        `${panel.filas} valores, ninguno fuera; borde derecho en ${panel.der} de ${panel.ventana}`
+        + (panel.fuera.length ? ` · se salen: ${panel.fuera.join(" / ")}` : ""));
+
+    // Lo que costaba un fotograma dependía de la densidad de la pantalla. La
+    // resolución de trazado era un porcentaje del búfer del lienzo, y ese búfer
+    // ya viene multiplicado por el devicePixelRatio: el mismo "50 %" eran 84
+    // mil píxeles en una ventana chica y 1,44 millones en una retina a pantalla
+    // completa. Diecisiete veces más trabajo sin que nada en la interfaz lo
+    // dijera. Ahora se pide una altura en píxeles de verdad, así que dos
+    // pantallas con la misma ventana cuestan lo mismo.
+    const densidad = await page.evaluate(() => {
+        const api = window.raptorSalas;
+        api.setScale(3);                       // 360p a mano, sin automático
+        return { alto: api.traceHeight, traza: api.traceSize.slice(), lienzo: api.app.canvas.height };
+    });
+    const otra = await (async () => {
+        const { page: dos } = await open("salas.html",
+            { viewport: { width: 1280, height: 900 }, deviceScaleFactor: 3 });
+        await dos.waitForFunction(() => !!window.raptorSalas, { timeout: 25000 });
+        const r = await dos.evaluate(() => {
+            const api = window.raptorSalas;
+            api.setScale(3);
+            return { alto: api.traceHeight, traza: api.traceSize.slice(), lienzo: api.app.canvas.height };
+        });
+        await dos.close();
+        return r;
+    })();
+
+    ok("lo que cuesta un fotograma no depende de la densidad de la pantalla",
+        densidad.traza[0] === otra.traza[0] && densidad.traza[1] === otra.traza[1],
+        `la misma ventana de 1280×900 a densidad 1 y a densidad 3: traza `
+        + `${densidad.traza.join("×")} contra ${otra.traza.join("×")}, aunque el búfer del `
+        + `lienzo pase de ${densidad.lienzo} a ${otra.lienzo} px de alto`);
+
+    // Y el automático: medir en vez de preguntar qué GPU hay debajo. Aquí
+    // debajo hay un rasterizador por software, así que tiene que bajar.
+    const auto = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        api.setScale(-1);                      // devolverlo a automático
+        const arranque = api.traceHeight;
+        await new Promise((r) => setTimeout(r, 9000));
+        return { arranque, despues: api.traceHeight, sigueAuto: api.autoScale };
+    });
+    ok("el automático baja la resolución cuando la máquina no da",
+        auto.sigueAuto && auto.despues < auto.arranque,
+        `de ${auto.arranque}p a ${auto.despues}p sobre ${rendererName} en 9 s`);
 
     // El fogonazo y la bengala. Lo que las separa es qué pasa cuando soltás:
     // el fogonazo se va contigo y la bengala se queda.

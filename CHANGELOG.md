@@ -4,6 +4,37 @@ Todos los cambios notables de este proyecto se documentan en este archivo.
 
 El formato está basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/).
 
+## [0.13.0] - 2026-12-29
+
+### Arreglado
+- **El contador de FPS no podía bajar de 20.** Sumaba el `dt` que el motor
+  acota a 0,05 s para que un parón no atraviese paredes, así que diez
+  fotogramas de medio segundo sumaban 0,5 y se informaban como 20 por segundo.
+  Todas las cifras de rendimiento que este repositorio había anotado desde que
+  existe Las Salas eran ese tope, no la máquina. Ahora mide por reloj de pared:
+  sobre el rasterizador por software de aquí son 7, no 20.
+- **Lo que costaba un fotograma dependía de la densidad de la pantalla.** La
+  resolución de trazado era un porcentaje del búfer del lienzo, y ese búfer ya
+  viene multiplicado por el `devicePixelRatio`: el mismo "50 %" eran 84 mil
+  píxeles en una ventana chica y 1,44 millones en una retina a pantalla
+  completa. Ahora se pide una altura en píxeles de verdad.
+- **El panel de ajustes se salía de la pantalla.** La columna del valor impreso
+  tenía 34 px, buena para "100" y para nada más; cada deslizador que pasó a
+  imprimir palabras se iba por el borde derecho sin que nada lo indicara.
+
+### Añadido
+- **Resolución automática**, y por defecto: mide los fotogramas y mueve la
+  resolución de trazado, con una banda muerta ancha entre subir y bajar para
+  que no oscile. No hay forma de saber desde el código qué GPU hay debajo.
+- **El panel dice qué está dibujando**: la GPU, o el rasterizador por software
+  al que el navegador cayó sin avisar, en naranja cuando es lo segundo.
+  `describeRenderer()` y `shortRendererName()` en el motor, `app.renderer`.
+- Menos rebotes mientras la cámara se mueve: moviéndote la imagen es una
+  muestra sola con el denoiser a tope, y la luz indirecta de un cuarto rebote
+  no se ve. Al parar vuelven todos.
+- `slider().refresh()`, para cuando lo que imprime `format` cambia por fuera
+  sin que se mueva el deslizador.
+
 ## [0.12.0] - 2026-12-29
 
 ### Añadido
