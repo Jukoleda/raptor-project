@@ -2475,16 +2475,21 @@ suite("salas", async () => {
             return s / (px.length / 4);
         };
 
-        // Al suelo, para que ninguna chispa acabe arriba. Lo que hace válido
-        // lo que viene después es que TODAS estén por debajo del techo que se
-        // va a medir: la sala más baja de este edificio mide 2,7 m, así que
-        // 2,4 lo garantiza. Contarlas por debajo del ojo era más estricto de
-        // lo necesario y en una máquina lenta, donde en un segundo entran dos
-        // fotogramas, la prueba fallaba por no haberles dado tiempo a caer.
+        // Al suelo. Lo que hace válido lo que viene después es que TODAS las
+        // chispas queden por debajo del techo que se va a medir: alumbrarlo
+        // desde abajo es exactamente emitir hacia arriba. Umbrales inventados
+        // no valen —probé 2,4 m y una chispa rebotó en el suelo y lo pasó— y
+        // el techo de verdad sí: una chispa no puede estar dentro de él, así
+        // que la desigualdad la garantiza el rebote, no la suerte.
+        const px = api.player.position;
+        const techo = Math.min(...api.world.boxes
+            .filter((b) => b.min.y > 2 && px.x > b.min.x && px.x < b.max.x
+                && px.z > b.min.z && px.z < b.max.z)
+            .map((b) => b.min.y));
         api.player.pitch = -70;
         api.fireBurst();
         await espera(1200);
-        const bajas = api.photons.all.filter((p) => p.pos.y < 2.4).length;
+        const bajas = api.photons.all.filter((p) => p.pos.y < techo).length;
 
         // Y ahora al techo. Con la regla del panel esto sería negro.
         const arriba = await mirar(62, 1400);
@@ -2500,11 +2505,11 @@ suite("salas", async () => {
         api.torchHold = false;
         api.lamps = antes.lamps;
         api.resetAccumulation();
-        return { bajas, arriba, vivas };
+        return { bajas, arriba, vivas, techo };
     });
     ok("una chispa alumbra en todas las direcciones, no sólo hacia abajo",
         rafaga.bajas === rafaga.vivas && rafaga.vivas > 0 && rafaga.arriba > 0.002,
-        `las ${rafaga.bajas} chispas por debajo de 2,4 m, bajo un techo de 2,7 como mínimo, `
+        `las ${rafaga.bajas} chispas por debajo del techo de la sala (${rafaga.techo.toFixed(2)} m) `
         + `y ese techo a ${rafaga.arriba.toFixed(4)} (con la regla del panel sería exactamente 0)`);
 
     // Y el punto de arquitectura: el halo se dibuja DESPUÉS del quitarruidos.
