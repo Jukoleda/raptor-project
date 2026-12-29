@@ -111,6 +111,8 @@ uniform vec3  uSky;
 // one frame.
 uniform float uDebug;
 
+// Cuánto de la luz que llega a un espejo se dispersa en vez de reflejarse.
+const float MIRROR_SHEEN = 0.05;
 const float EPS = 0.002;
 const float INF = 1.0e9;
 const float PI = 3.14159265359;
@@ -346,16 +348,16 @@ vec3 cosineHemisphere(vec3 n) {
 // ever visible, because each one hides behind the thing that casts it; the
 // offset is small enough to read as a hand-held torch and big enough to put an
 // edge on things.
-vec3 torchLight(vec3 p, vec3 n) {
+vec3 torchLight(vec3 p, vec3 n, vec3 torchPos, vec3 torchDir, bool clearLine) {
     if (dot(uTorchColor, uTorchColor) <= 0.0) return vec3(0.0);
 
     // A point on a small disc, not the exact centre, which is what gives the
     // shadow a penumbra instead of a hard cut.
-    vec3 side = normalize(cross(uTorchDir, vec3(0.0, 1.0, 0.0)) + vec3(1.0e-4));
-    vec3 lift = cross(side, uTorchDir);
+    vec3 side = normalize(cross(torchDir, vec3(0.0, 1.0, 0.0)) + vec3(1.0e-4));
+    vec3 lift = cross(side, torchDir);
     float angle = rand() * 6.2831853;
     float reach = sqrt(rand()) * uTorchRadius;
-    vec3 lp = uTorchPos + (side * cos(angle) + lift * sin(angle)) * reach;
+    vec3 lp = torchPos + (side * cos(angle) + lift * sin(angle)) * reach;
 
     vec3 toTorch = lp - p;
     float dist2 = dot(toTorch, toTorch);
@@ -373,19 +375,23 @@ vec3 torchLight(vec3 p, vec3 n) {
     // How far off the beam's axis this point lies. Smoothstep between the two
     // cosines is the soft rim of the beam; a hard edge reads as a stencil
     // rather than as a torch.
-    float alongBeam = dot(uTorchDir, -toTorch);
+    float alongBeam = dot(torchDir, -toTorch);
     float cone = smoothstep(uTorchCone.y, uTorchCone.x, alongBeam);
     if (cone <= 0.0) return vec3(0.0);
 
-    if (occluded(p + n * EPS, toTorch, dist - 2.0 * EPS)) return vec3(0.0);
+    // clearLine says the way back to the torch is already known to be open:
+    // it is the path this ray came down, traced a moment ago, run backwards.
+    // That happens when every bounce so far has been a mirror, and it is the
+    // case that matters — see trace() for why a shadow ray would get it wrong.
+    if (!clearLine && occluded(p + n * EPS, toTorch, dist - 2.0 * EPS)) return vec3(0.0);
 
     return uTorchColor * cone * cosSurface / dist2;
 }
 
-vec3 sampleLights(vec3 p, vec3 n) {
+vec3 sampleLights(vec3 p, vec3 n, vec3 torchPos, vec3 torchDir, bool clearLine) {
     // La linterna primero: es una sola y siempre aporta, así que no entra en
     // el sorteo de las lámparas ni se divide por su promedio.
-    vec3 torch = torchLight(p, n);
+    vec3 torch = torchLight(p, n, torchPos, torchDir, clearLine);
 
     // Direct light, by sampling ONE lamp instead of every one.
     //
@@ -492,6 +498,22 @@ vec3 trace(vec3 ro, vec3 rd) {
     vec3 throughput = vec3(1.0);
     bool specular = true;   // the camera ray counts as one: it "saw" directly
 
+    // The torch travels with the path, and a mirror reflects it along with the
+    // ray. This is what a mirror does to a lamp: it puts a second lamp behind
+    // the glass, and what you see *in* the mirror is lit by that one.
+    //
+    // Without it, aiming the torch at a mirror turned the whole room black, and
+    // that was not a bug so much as an honest answer to a question nobody wants
+    // asked: a perfect mirror scatters nothing, so with the beam pointed at one
+    // there is no directly lit surface anywhere in the room. The light that
+    // *should* be there arrives by torch → mirror → wall, and next-event
+    // estimation cannot walk a path with a mirror in the middle of it — the
+    // reflection is a single direction, and the chance of a random bounce
+    // landing on a point-sized lamp is zero.
+    vec3 torchPos = uTorchPos;
+    vec3 torchDir = uTorchDir;
+    bool torchClear = false;
+
     for (int bounce = 0; bounce < ${MAX_BOUNCES}; bounce++) {
         if (float(bounce) >= uBounces) break;
 
@@ -512,15 +534,40 @@ vec3 trace(vec3 ro, vec3 rd) {
         if (specular) radiance += throughput * emissive;
 
         if (material > 0.5) {
+            // A sheen. No mirror is perfect: a little of what lands on one
+            // scatters off the glass instead of reflecting, and that little is
+            // the whole reason you can see a torch beam land on a mirror at
+            // all. Without it the beam crosses the glass leaving no mark, which
+            // reads less like a mirror than like a hole.
+            radiance += throughput * MIRROR_SHEEN
+                * albedo * sampleLights(p, n, torchPos, torchDir, specular);
+
+            // Reflect the torch across this mirror, exactly as the ray is
+            // reflected. Distance falls out of it for free: how far the virtual
+            // torch is from a surface is how far the light actually travelled,
+            // eye to glass to wall.
+            torchPos = torchPos - 2.0 * dot(torchPos - p, n) * n;
+            torchDir = reflect(torchDir, n);
+            // And while nothing but mirrors has happened, the line from here
+            // back to the torch *is* the path this ray came down. It was traced
+            // a moment ago and nothing was in it, so there is no need to trace
+            // it again — and tracing it would get the wrong answer anyway,
+            // because it would run into the very mirror it has to pass through.
+            torchClear = specular;
+
             rd = reflect(rd, n);
             ro = p + n * EPS;
-            throughput *= albedo;
+            throughput *= albedo * (1.0 - MIRROR_SHEEN);
             specular = true;
             continue;
         }
 
         specular = false;
-        radiance += throughput * albedo * sampleLights(p, n);
+        radiance += throughput * albedo * sampleLights(p, n, torchPos, torchDir, torchClear);
+        // Only the first surface after the mirrors gets that for free. Past it
+        // the path has scattered, and where it goes next has nothing to do with
+        // where it came from.
+        torchClear = false;
 
         rd = cosineHemisphere(n);
         ro = p + n * EPS;
@@ -538,7 +585,7 @@ vec3 debugView(vec3 ro, vec3 rd) {
     if (uDebug < 2.5) return albedo + emissive * 0.1;
     if (uDebug < 3.5) return vec3(fract(t * 0.2), clamp(t / 25.0, 0.0, 1.0), 0.0);
     vec3 p = ro + rd * t;
-    return albedo * sampleLights(p, n);
+    return albedo * sampleLights(p, n, uTorchPos, uTorchDir, false);
 }
 
 void main() {

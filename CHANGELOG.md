@@ -10,6 +10,10 @@ El edificio se apaga y aparece una linterna. Y el trazador aprende a gastar
 menos rayos y a limpiar los pocos que le quedan.
 
 ### Añadido
+- **Tope de muestras**, de 1 a sin tope. Sin tope es lo de siempre: quedarse
+  quieto converge para siempre. En 1, cada fotograma es una muestra nueva y se
+  ve lo que de verdad sale de una sola. El ruido cae como 1/√n: 0,0119 con una,
+  0,0062 con cuatro, 0,0031 sin tope.
 - **El edificio está a oscuras y la luz la llevás vos.** Las lámparas del techo
   siguen en el plano pero no se construyen; la única luz es un cono que va con
   la cámara. Le viene bien al trazador por dos razones: una fuente puntual no
@@ -36,6 +40,21 @@ menos rayos y a limpiar los pocos que le quedan.
   trazador con un rayo primario y, con la cámara quieta, no se redibuja.
   Cuesta un 28 % de los fotogramas en movimiento y un 13 % parado, y su fuerza
   baja sola según se acumulan muestras.
+
+### Arreglado
+- **Apuntar la linterna a un espejo dejaba la sala entera negra** (0,0000055 de
+  brillo medio). Un espejo perfecto no dispersa nada, así que con el haz encima
+  no había ni una superficie con luz directa, y el camino que sí la lleva
+  —linterna, espejo, pared— tiene un espejo en medio, que es lo que el muestreo
+  directo no puede recorrer. Ahora la linterna se refleja junto con el rayo:
+  un espejo pone una lámpara virtual detrás del cristal, y lo que se ve en el
+  espejo lo ilumina esa. Mientras no haya pasado nada que no sea un espejo la
+  línea de vuelta es el propio camino del rayo, así que es exacta y además
+  gratis. Más un 5 % de dispersión en el cristal, para que el haz deje marca al
+  llegar. De 0,0000055 a 0,0787.
+- **El tope de muestras no topaba nada por debajo de 6.** `MIN_BLEND` dejaba la
+  mezcla en 0,15 pasara lo que pasara, así que pedir 1 muestra y pedir 4 daban
+  exactamente la misma imagen.
 
 ### Cambiado
 - **Luz directa por muestreo de importancia, en dos programas.** Los rayos de

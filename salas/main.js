@@ -276,6 +276,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // The guide depends only on where the camera is, so standing still it is
     // drawn once and then not again. That is what makes it nearly free.
     let guideStale = true;
+    // Cuántas muestras se promedian como mucho. Sin tope, quedarse quieto
+    // converge para siempre, que es lo que hace esto; con tope en 1, cada
+    // fotograma es una muestra nueva y se ve lo que de verdad sale de una sola.
+    const SAMPLE_CAPS = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, Infinity];
+    let maxSamples = Infinity;
     let denoise = true;
     let denoiseStrength = 1;
     let lastShown = null;       // lo último que fue a pantalla: filtrado o no
@@ -386,6 +391,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             refreshStats();
         },
     });
+    const samplesCtl = slider("Muestras", {
+        min: 0, max: SAMPLE_CAPS.length - 1, step: 1, value: SAMPLE_CAPS.length - 1,
+        format: (v) => (SAMPLE_CAPS[v] === Infinity ? "sin tope" : String(SAMPLE_CAPS[v])),
+        apply: (v) => { maxSamples = SAMPLE_CAPS[v]; resetAccumulation(); },
+    });
     const denoiseCtl = slider("Quitar ruido", {
         min: 0, max: 1, step: 0.05, value: 1,
         format: (v) => (v === 0 ? "no" : `${Math.round(v * 100)}%`),
@@ -413,8 +423,8 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
     const settings = el("div", { className: "settings" }, [
         el("h2", { textContent: "Trazado de rayos" }),
-        scaleCtl.row, bounceCtl.row, torchCtl.row, lampCtl.row, denoiseCtl.row,
-        smoothCtl.row, exposureCtl.row, viewCtl.row,
+        scaleCtl.row, bounceCtl.row, torchCtl.row, lampCtl.row, samplesCtl.row,
+        denoiseCtl.row, smoothCtl.row, exposureCtl.row, viewCtl.row,
         kRes.row, kWindow.row, kBoxes.row, kRooms.row, kLights.row, kGrid.row, kPrecision.row,
         button("Rejilla de aceleración: activada", () => toggleGrid()),
         button("Reiniciar acumulación", () => resetAccumulation()),
@@ -618,9 +628,14 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             // and noisy. `smoothing` is the slider that scales the whole thing,
             // with 0 meaning "never reuse a frame" for anyone who would rather
             // have grain than any ghosting at all.
+            // Quieto: una media 1/n, suavizada los primeros fotogramas por
+            // MIN_BLEND. Pero nunca por debajo de 1/maxSamples, que es lo que
+            // hace que el tope sea un tope: sin ese suelo, MIN_BLEND dejaba la
+            // mezcla en 0,15 para cualquier tope de 6 o menos, así que pedir 1
+            // muestra y pedir 4 daban exactamente la misma imagen.
             const base = shift > 1e-5
                 ? clamp(shift / SNAP, MIN_BLEND, 1)
-                : Math.min(MIN_BLEND, 1 / (samples + 1));
+                : Math.max(Math.min(MIN_BLEND, 1 / (samples + 1)), 1 / maxSamples);
             const blend = 1 - (1 - base) * smoothing;
             lastBlend = blend;
 
@@ -727,7 +742,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             present.draw(null);
 
             read = 1 - read;
-            samples += 1;
+            // Con tope, el contador se queda ahí, y como la mezcla sale de él
+            // (1/n) lo que pasa a partir de entonces es una media móvil sobre
+            // las últimas n muestras en vez de una media de todas. Sin tope es
+            // lo de siempre: una media que no para de converger.
+            samples = Math.min(samples + 1, maxSamples);
         },
     };
     app.add(renderer);
@@ -753,6 +772,8 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         set torchPower(v) { torchPower = Math.max(0, v); torchOn = torchPower > 0; resetAccumulation(); },
         get lamps() { return lamps; },
         set lamps(v) { lamps = !!v; rebuildWorld(windowCell); },
+        get maxSamples() { return maxSamples; },
+        set maxSamples(v) { maxSamples = v > 0 ? v : Infinity; resetAccumulation(); },
         get denoise() { return denoise; },
         set denoise(v) { denoise = !!v; },
         get denoiseStrength() { return denoiseStrength; },
