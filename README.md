@@ -1186,8 +1186,8 @@ conviene hacer a propósito y no por descuido.
 
 ## Las Salas: trazado de rayos en tiempo real
 
-`salas.html` es un complejo de habitaciones generado, que se recorre en primera
-persona, y **no rasteriza nada**. No hay triángulos, ni búfer de profundidad, ni modelo de
+`salas.html` es un edificio sin final, a oscuras, que se recorre en primera
+persona con una linterna, y **no rasteriza nada**. No hay triángulos, ni búfer de profundidad, ni modelo de
 sombreado aproximado: por cada píxel se lanza un rayo desde el ojo, se busca qué
 encuentra, y desde ahí se sigue — rebotando, preguntándole a las lámparas si
 ven ese punto, y rebotando otra vez. La luz de la imagen es luz que de verdad
@@ -1276,6 +1276,69 @@ escrito para cuatro costaba exactamente lo que costaban cuatro, porque el
 rasterizador ejecuta las cuatro iteraciones y enmascara las que no quiere — le
 sale más barato que ramificar por píxel. Con el tope metido en el código, el
 compilador ve que hay una y borra el resto.
+
+### Una linterna en un edificio apagado
+
+Las lámparas del techo están ahí —el plano dice qué salas tienen una— pero no
+se construyen. La única luz la llevás vos: un cono que va con la cámara.
+
+Eso le viene bien al trazador por dos motivos. Uno práctico: una fuente puntual
+no tiene nada que sortear, así que la luz **directa** sale con un rayo y casi
+sin ruido, al revés que un panel de techo. Y uno que es el punto entero de
+trazar rayos: con el edificio apagado, **todo lo que ves fuera del haz es luz
+que rebotó**. Apuntá a una pared roja y la sala se tiñe de rojo. Eso no es un
+efecto añadido, es lo que queda cuando sacás la luz directa.
+
+La lámpara no está exactamente en el ojo sino un poco por debajo y al costado.
+Justo en el ojo no se ve ni una sombra —cada una queda escondida detrás de lo
+que la proyecta— y el edificio sale plano.
+
+Y la caída es cuadrática, pero no por debajo de metro y medio. Una linterna de
+verdad tiene reflector y una bombilla con tamaño, así que no sigue poniéndose
+más brillante cuanto más la acercás; una fuente puntual ideal sí, y arrimarse a
+una pared quemaba el haz entero a blanco.
+
+En los ajustes (**Tab**) se pueden encender las lámparas del techo, que es el
+modo con el que esto empezó.
+
+### El denoiser, que es lo que hace viable todo esto
+
+El problema de un trazador de caminos no es que su respuesta esté mal: es que
+**una** muestra de esa respuesta es ruidosísima, y promediar las suficientes
+para que no se note lleva segundos. Un *denoiser* ataca por el otro lado: hace
+que cuatro muestras **parezcan** sesenta, gastando unas lecturas de textura en
+vez de unos cientos de pruebas rayo-caja.
+
+Es un desenfoque, que es justo lo que no se le puede hacer a una imagen
+renderizada. Lo que lo salva es que está **guiado**: el peso de cada vecino se
+multiplica por cuánto se parece al píxel del centro en cosas que no tienen nada
+que ver con el ruido — la **normal**, así nunca arrastra la luz de una pared
+por encima de una esquina a otra que mira a otro lado; la **profundidad**, así
+nunca trae la sala del fondo a través de un vano sobre la pared de al lado; y
+el **color**, flojito, para que un borde de sombra duro sobreviva.
+
+La normal y la profundidad salen de un búfer que el trazador llena con un solo
+rayo primario — y que, con la cámara quieta, no cambia y **no se vuelve a
+dibujar**. Eso es lo que impide que la guía cueste lo que el filtro ahorra.
+
+«À-trous» —con agujeros— es el truco que hace asequible un filtro ancho. En vez
+de una pasada sobre 17×17 (289 lecturas), son tres pasadas sobre 5×5 cuyas
+tomas están a 1, luego 2, luego 4 píxeles: 75 lecturas para el mismo alcance.
+
+Medido, con la imagen sostenida en una sola muestra:
+
+| | sin filtrar | filtrado |
+|---|---|---|
+| variación entre vecinos de la misma pared | 0,0806 | **0,0010** (78× menos) |
+| salto de color en un borde geométrico | 0,0904 | 0,0611 |
+
+Las dos filas juntas son la prueba entera: la primera sola la pasaría cualquier
+desenfoque, y la segunda es la que dice que no lo es. Cuesta un 28 % de los
+fotogramas mientras te movés y un 13 % parado, a cambio de una imagen que de
+otro modo necesitaría unas treinta veces más muestras.
+
+La fuerza baja sola a medida que se acumulan muestras: en una imagen ya
+convergida no hay ruido que quitar y filtrarla solo le costaría detalle.
 
 ### Qué se ve, que un rasterizador no da gratis
 

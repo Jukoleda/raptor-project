@@ -224,7 +224,7 @@ function wallRun(out, { axis, centre, from, to, height, albedo, material, doorwa
 // `radius` of `centre`, as boxes. Pure, and a function of the centre and the
 // seed only, so the same window built twice is identical and two overlapping
 // windows agree about everything they share.
-export function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3 } = {}) {
+export function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lamps = true } = {}) {
     const boxes = [];
     const lights = [];
     const rooms = new Map();
@@ -308,11 +308,15 @@ export function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3 } = 
     // Lamps and props, per room, hung inside the room's biggest cell — the
     // centre of a merged room's bounding box can fall in the notch of an L,
     // which is somebody else's room or a wall.
+    //
+    // With `lamps` off the building keeps every lamp it would have had —
+    // `room.lit` still says which rooms have one — but none of them is built.
+    // The plan is the same plan; it is just that nobody turned the lights on.
     const roomList = [...rooms.values()];
     for (const info of roomList) {
         const widest = info.anchor.cell;
 
-        if (info.lit) {
+        if (info.lit && lamps) {
             const w = Math.min(2.2, Math.max(0.9, info.anchor.width * 0.18));
             const d = Math.min(2.2, Math.max(0.9, info.anchor.depth * 0.18));
             const power = 7.0;

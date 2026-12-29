@@ -6,7 +6,7 @@
     <title>Las Salas — trazado de rayos en tiempo real</title>
     <!--
         GENERATED FILE — do not edit by hand.
-        Source: components/render/projection.js, components/render/screen.js, components/camera.js, components/raptorEngine.js, components/ui/dom.js, components/ui/fullscreen.js, components/ui/loadingScreen.js, components/scenes/sceneManager.js, components/input/keyboard.js, components/input/touchpad.js, components/render/texture.js, components/assets/assets.js, components/audio/mixer.js, components/math/angles.js, components/render3d/camera3d.js, components/app.js, components/ui/index.js, components/render/renderTarget.js, components/render/screenPass.js, components/controls/firstPerson.js, salas/world.js, salas/grid.js, salas/tracer.js, salas/main.js + vendor/gl-matrix-min.js
+        Source: components/render/projection.js, components/render/screen.js, components/camera.js, components/raptorEngine.js, components/ui/dom.js, components/ui/fullscreen.js, components/ui/loadingScreen.js, components/scenes/sceneManager.js, components/input/keyboard.js, components/input/touchpad.js, components/render/texture.js, components/assets/assets.js, components/audio/mixer.js, components/math/angles.js, components/render3d/camera3d.js, components/app.js, components/ui/index.js, components/render/renderTarget.js, components/render/screenPass.js, components/controls/firstPerson.js, salas/world.js, salas/grid.js, salas/tracer.js, salas/denoise.js, salas/main.js + vendor/gl-matrix-min.js
         Regenerate with: node tools/build.mjs
         This file is fully self-contained: open it directly in any browser.
     -->
@@ -3402,7 +3402,7 @@ function wallRun(out, { axis, centre, from, to, height, albedo, material, doorwa
 // `radius` of `centre`, as boxes. Pure, and a function of the centre and the
 // seed only, so the same window built twice is identical and two overlapping
 // windows agree about everything they share.
-function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3 } = {}) {
+function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lamps = true } = {}) {
     const boxes = [];
     const lights = [];
     const rooms = new Map();
@@ -3486,11 +3486,15 @@ function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3 } = {}) {
     // Lamps and props, per room, hung inside the room's biggest cell — the
     // centre of a merged room's bounding box can fall in the notch of an L,
     // which is somebody else's room or a wall.
+    //
+    // With `lamps` off the building keeps every lamp it would have had —
+    // `room.lit` still says which rooms have one — but none of them is built.
+    // The plan is the same plan; it is just that nobody turned the lights on.
     const roomList = [...rooms.values()];
     for (const info of roomList) {
         const widest = info.anchor.cell;
 
-        if (info.lit) {
+        if (info.lit && lamps) {
             const w = Math.min(2.2, Math.max(0.9, info.anchor.width * 0.18));
             const d = Math.min(2.2, Math.max(0.9, info.anchor.depth * 0.18));
             const power = 7.0;
@@ -3848,6 +3852,14 @@ uniform vec3  uLightMax[${MAX_LIGHTS}];
 uniform vec3  uLightColor[${MAX_LIGHTS}];
 uniform int   uLightCount;
 
+// La linterna. Va con el jugador, así que no es geometría de la escena: no se
+// ve la bombilla, se ve lo que alumbra.
+uniform vec3  uTorchPos;
+uniform vec3  uTorchDir;
+uniform vec3  uTorchColor;      // negro = apagada
+uniform vec2  uTorchCone;       // x = coseno del cono interior, y = del exterior
+uniform float uTorchRadius;
+
 uniform sampler2D uHistory;
 uniform float uBlend;          // 1 = replace, 1/n = running average
 uniform float uFrame;
@@ -4080,7 +4092,61 @@ vec3 cosineHemisphere(vec3 n) {
 // That is a 200% relative error per sample, and 175 frames of averaging still
 // left the walls visibly grainy. Sampling them all costs four more shadow rays
 // and removes that variance outright.
+// The torch: a cone of light that travels with the player.
+//
+// It is a point source, not an area one, so there is nothing to choose between
+// and nothing to importance-sample: one shadow ray, every time, and the direct
+// light it gives is almost noiseless. That is the opposite of the ceiling
+// lamps, and it is why a dark building with a torch converges faster than a lit
+// one — what is noisy here is the light that has *bounced*, and that is dark
+// enough that the noise does not show.
+//
+// The lamp sits a little below and to the side of the eye rather than exactly
+// at it. Exactly at the eye, every surface you can see is lit and no shadow is
+// ever visible, because each one hides behind the thing that casts it; the
+// offset is small enough to read as a hand-held torch and big enough to put an
+// edge on things.
+vec3 torchLight(vec3 p, vec3 n) {
+    if (dot(uTorchColor, uTorchColor) <= 0.0) return vec3(0.0);
+
+    // A point on a small disc, not the exact centre, which is what gives the
+    // shadow a penumbra instead of a hard cut.
+    vec3 side = normalize(cross(uTorchDir, vec3(0.0, 1.0, 0.0)) + vec3(1.0e-4));
+    vec3 lift = cross(side, uTorchDir);
+    float angle = rand() * 6.2831853;
+    float reach = sqrt(rand()) * uTorchRadius;
+    vec3 lp = uTorchPos + (side * cos(angle) + lift * sin(angle)) * reach;
+
+    vec3 toTorch = lp - p;
+    float dist2 = dot(toTorch, toTorch);
+    float dist = sqrt(max(dist2, 1.0e-6));
+    toTorch /= dist;
+    // Inverse square, but not below a metre and a half. A real torch has a
+    // reflector and a bulb with a size, so it does not keep getting brighter
+    // the closer you push it; a true point source does, and walking up to a
+    // wall blew the whole beam to white.
+    dist2 = max(dist2, 2.25);
+
+    float cosSurface = dot(n, toTorch);
+    if (cosSurface <= 0.0) return vec3(0.0);
+
+    // How far off the beam's axis this point lies. Smoothstep between the two
+    // cosines is the soft rim of the beam; a hard edge reads as a stencil
+    // rather than as a torch.
+    float alongBeam = dot(uTorchDir, -toTorch);
+    float cone = smoothstep(uTorchCone.y, uTorchCone.x, alongBeam);
+    if (cone <= 0.0) return vec3(0.0);
+
+    if (occluded(p + n * EPS, toTorch, dist - 2.0 * EPS)) return vec3(0.0);
+
+    return uTorchColor * cone * cosSurface / dist2;
+}
+
 vec3 sampleLights(vec3 p, vec3 n) {
+    // La linterna primero: es una sola y siempre aporta, así que no entra en
+    // el sorteo de las lámparas ni se divide por su promedio.
+    vec3 torch = torchLight(p, n);
+
     // Direct light, by sampling ONE lamp instead of every one.
     //
     // Sampling them all is correct and was what this did, but it costs a shadow
@@ -4125,7 +4191,7 @@ vec3 sampleLights(vec3 p, vec3 n) {
         weight[i] = power * area * cosSurface * cosLight / dist2;
         totalWeight += weight[i];
     }
-    if (totalWeight <= 0.0) return vec3(0.0);
+    if (totalWeight <= 0.0) return torch;
 
     // Pass two: pick a lamp, cast one ray at it, uLightSamples times over.
     // The estimate used the panel's centre and the sample uses a random point
@@ -4175,7 +4241,7 @@ vec3 sampleLights(vec3 p, vec3 n) {
             break;
         }
     }
-    return total / float(${LIGHT_SAMPLES});
+    return torch + total / float(${LIGHT_SAMPLES});
 }
 
 
@@ -4238,6 +4304,30 @@ vec3 debugView(vec3 ro, vec3 rd) {
 void main() {
     gSeed = hash12(gl_FragCoord.xy) * 443.0 + uFrame * 7.919;
     gTests = 0.0;
+
+    // The guide buffer the denoiser filters along: the first hit's normal, and
+    // how far away it is. One primary ray — no bounces, no shadow rays, no
+    // randomness — so it costs a fraction of a traced frame. And it depends
+    // only on where the camera is, so while the camera is still it does not
+    // change and is not redrawn at all.
+    //
+    // Alpha below zero means the ray left the building, which is how the filter
+    // knows not to drag the sky across a wall.
+    if (uDebug > 6.5) {
+        vec2 gndc = (gl_FragCoord.xy / uResolution) * 2.0 - 1.0;
+        vec3 grd = normalize(uCamForward
+            + uCamRight * (gndc.x * uTanHalfFov * uAspect)
+            + uCamUp * (gndc.y * uTanHalfFov));
+        float gt;
+        vec3 gn, galbedo, gemissive;
+        float gmaterial;
+        if (traceScene(uCamPos, grd, gt, gn, galbedo, gemissive, gmaterial)) {
+            gl_FragColor = vec4(gn, gt);
+        } else {
+            gl_FragColor = vec4(0.0, 0.0, 0.0, -1.0);
+        }
+        return;
+    }
 
     // Only the views that answer a question about a *single* hit return here.
     // Modes 5 and 6 are about the whole path, so they have to wait until it has
@@ -4317,6 +4407,128 @@ void main() {
 }
 `;
 
+// ===== salas/denoise.js =====
+// An edge-avoiding à-trous filter — the denoiser.
+//
+// A path tracer's problem is not that its answer is wrong, it is that one
+// sample of the answer is extremely noisy, and averaging enough samples to hide
+// that takes seconds. A denoiser attacks the other side: it makes four samples
+// *look* like sixty, by spending a few texture reads instead of a few hundred
+// ray-box tests. That is the trade that makes real-time path tracing possible
+// at all, and it is why a path-traced game can run when this demo, sample for
+// sample, cannot.
+//
+// The filter is a blur, which is the one thing you must not do to a rendered
+// image: blur it and you lose the edges that make it legible. What saves it is
+// that the blur is *guided*. Each neighbour's weight is multiplied by how much
+// it looks like the centre pixel in ways that have nothing to do with noise:
+//
+//   - the **normal**, so the filter never pulls one wall's light across a
+//     corner onto another wall facing a different way;
+//   - the **depth**, so it never pulls a far room through a doorway onto the
+//     near wall beside it;
+//   - the **colour** itself, loosely, so a hard shadow edge survives.
+//
+// The normal and the depth come from a buffer the tracer fills with one primary
+// ray, which is cheap and, while the camera is still, does not change at all.
+//
+// "À-trous" — with holes — is the trick that makes a wide filter affordable.
+// Instead of one pass over a 17×17 neighbourhood (289 reads), it runs three
+// passes over a 5×5 whose taps are 1, then 2, then 4 pixels apart: 75 reads for
+// the same reach. The holes in the early passes are filled in by the later
+// ones, because what the first pass wrote is itself an average of its own
+// neighbours.
+
+const ATROUS_PASSES = 3;
+
+const ATROUS_FRAGMENT = `
+precision highp float;
+
+varying vec2 vUv;
+
+uniform sampler2D uImage;       // lo acumulado, o la salida de la pasada anterior
+uniform sampler2D uGuide;       // rgb = normal del primer impacto, a = distancia
+uniform vec2 uResolution;
+uniform float uStride;          // 1, 2, 4: la separación entre tomas de esta pasada
+uniform float uPhiNormal;       // cuánto hay que parecerse en orientación
+uniform float uPhiDepth;        // cuánto en distancia
+uniform float uPhiColor;        // cuánto en color
+uniform float uStrength;        // 0 = pasar de largo, 1 = filtrar entero
+
+// The B3 spline row — 1/16, 1/4, 3/8, 1/4, 1/16 — which is what makes repeated
+// passes approximate a Gaussian instead of stacking box blurs into something
+// square. GLSL ES 1.0 has no array initialisers, so it is a function.
+float tap(int i) {
+    int a = i < 0 ? -i : i;
+    if (a == 0) return 0.375;
+    if (a == 1) return 0.25;
+    return 0.0625;
+}
+
+void main() {
+    vec3 centre = texture2D(uImage, vUv).rgb;
+    vec4 guide = texture2D(uGuide, vUv);
+
+    // Nothing was hit here: this is the void past the window's edge, and it has
+    // no normal to compare against. Leave it exactly as it is.
+    if (guide.a < 0.0 || uStrength <= 0.0) {
+        gl_FragColor = vec4(centre, 1.0);
+        return;
+    }
+
+    float luma = dot(centre, vec3(0.2126, 0.7152, 0.0722));
+
+    vec3 sum = vec3(0.0);
+    float weightSum = 0.0;
+
+    for (int dy = -2; dy <= 2; dy++) {
+        for (int dx = -2; dx <= 2; dx++) {
+            vec2 offset = vec2(float(dx), float(dy)) * uStride / uResolution;
+            vec2 at = vUv + offset;
+            // Outside the image there is nothing to average with, and clamping
+            // would count the edge pixel several times over.
+            if (at.x < 0.0 || at.x > 1.0 || at.y < 0.0 || at.y > 1.0) continue;
+
+            vec4 g = texture2D(uGuide, at);
+            if (g.a < 0.0) continue;
+
+            vec3 c = texture2D(uImage, at).rgb;
+
+            // Facing the same way? A corner between two walls is the case this
+            // exists for: they touch, they are the same distance away, and
+            // their light has nothing to do with each other.
+            float alike = max(dot(guide.xyz, g.xyz), 0.0);
+            float wNormal = pow(alike, uPhiNormal);
+
+            // The same distance away? This is what stops a doorway from
+            // smearing the far room onto the near wall. Scaled by distance,
+            // because a 20 cm step matters a metre away and not twenty.
+            float dDepth = abs(guide.a - g.a) / (uPhiDepth * max(guide.a, 1.0));
+            float wDepth = exp(-dDepth * dDepth);
+
+            // And roughly the same colour, which is the one that keeps a hard
+            // shadow edge from softening into a gradient.
+            //
+            // Scaled by how bright the place is, not absolute. A path tracer's
+            // noise is roughly proportional to the signal, so a fixed threshold
+            // is loose where the image is bright and brutally tight where it is
+            // dark — which is backwards. With a torch in a dark building that
+            // is most of the screen: the corners stayed grainy at a hundred
+            // samples while the lit wall was already clean.
+            float dColour = distance(centre, c) / (uPhiColor * (0.08 + luma));
+            float wColour = exp(-dColour * dColour);
+
+            float w = tap(dx) * tap(dy) * wNormal * wDepth * wColour;
+            sum += c * w;
+            weightSum += w;
+        }
+    }
+
+    vec3 filtered = weightSum > 1.0e-5 ? sum / weightSum : centre;
+    gl_FragColor = vec4(mix(centre, filtered, uStrength), 1.0);
+}
+`;
+
 // ===== salas/main.js =====
 // Las Salas — a building you can walk through, lit by tracing light.
 //
@@ -4340,6 +4552,7 @@ void main() {
 // to. Standing still, the blend is 1/n and the image is a true running average.
 // Moving, it is held at a floor: the result is a touch of ghosting instead of a
 // full reset to raw noise every frame, and ghosting is far easier to look at.
+
 
 
 
@@ -4466,6 +4679,16 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // because nothing about it was ever stored — it was derived, and deriving it
     // again gives the same answer.
     const WORLD_SEED = 20261229;
+    // El edificio está a oscuras y la luz la llevás vos. Las lámparas del techo
+    // siguen existiendo en el plano —`room.lit` dice cuáles— pero no se
+    // construyen, así que encenderlas es volver a armar la ventana.
+    let lamps = false;
+    let torchOn = true;
+    let torchPower = 14;
+    const TORCH_TINT = [1.0, 0.93, 0.78];
+    const TORCH_INNER = 16;     // grados: el centro del haz
+    const TORCH_OUTER = 27;     // grados: donde se apaga del todo
+    const TORCH_RADIUS = 0.06;  // el tamaño de la bombilla, que da la penumbra
     const WINDOW_RADIUS = 3;      // celdas a cada lado: 7×7 ≈ 45 m de lado
 
     let world = null;
@@ -4488,7 +4711,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // walking — so it has to be quick but not free.
     function rebuildWorld(cell) {
         const started = performance.now();
-        world = buildWindow({ seed: WORLD_SEED, centre: cell, radius: WINDOW_RADIUS });
+        world = buildWindow({ seed: WORLD_SEED, centre: cell, radius: WINDOW_RADIUS, lamps });
         packed = packScene(world.boxes);
         grid = buildGrid(world.boxes, { cells: gridCells });
 
@@ -4560,6 +4783,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // hand back the still program both times.
     let forcedTrace = null;
     const present = new ScreenPass(gl, PRESENT_FRAGMENT);
+    const atrous = new ScreenPass(gl, ATROUS_FRAGMENT);
 
     let scaleIndex = 2;                 // 0.5 by default
     let bounces = 3;
@@ -4573,6 +4797,15 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     let lastBlend = 1;        // lo que usó el último fotograma, para los tests
     let frame = 0;
     let targets = null;
+    let guideTarget = null;
+    let filterTargets = null;
+    // The guide depends only on where the camera is, so standing still it is
+    // drawn once and then not again. That is what makes it nearly free.
+    let guideStale = true;
+    let denoise = true;
+    let denoiseStrength = 1;
+    let lastShown = null;       // lo último que fue a pantalla: filtrado o no
+    let guideDraws = 0;
     let read = 0;                       // which target holds the history
 
     const traceWidth = () => Math.max(16, Math.floor(canvas.width * SCALE_STEPS[scaleIndex]));
@@ -4580,9 +4813,17 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
     function makeTargets() {
         if (targets) for (const t of targets) t.dispose();
+        if (guideTarget) guideTarget.dispose();
+        if (filterTargets) for (const t of filterTargets) t.dispose();
         const options = { width: traceWidth(), height: traceHeight(), precision: "float", filter: "linear" };
         targets = [new RenderTarget(gl, options), new RenderTarget(gl, options)];
         for (const t of targets) t.clear(0, 0, 0, 1);
+        // The guide is read a texel at a time at exact coordinates, never
+        // between them, so linear filtering of it would only ever invent
+        // normals halfway between two walls.
+        guideTarget = new RenderTarget(gl, { ...options, filter: "nearest" });
+        filterTargets = [new RenderTarget(gl, options), new RenderTarget(gl, options)];
+        guideStale = true;
         samples = 0;
         return targets[0].precision;
     }
@@ -4593,8 +4834,31 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // call any earlier walks into its temporal dead zone.
     rebuildWorld(cellAt(spawn.x, spawn.z, WORLD_SEED));
 
+    // Donde va la linterna: un poco por debajo y al costado del ojo. Justo en
+    // el ojo no se vería una sola sombra —cada una queda escondida detrás de lo
+    // que la proyecta— y el edificio saldría plano.
+    function torchAt(right, up) {
+        const eye = player.position;
+        return [
+            eye.x + right.x * 0.22 - up.x * 0.14,
+            eye.y + player.eyeHeight + right.y * 0.22 - up.y * 0.14,
+            eye.z + right.z * 0.22 - up.z * 0.14,
+        ];
+    }
+
+    function readFloatTarget(t) {
+        const pixels = new Float32Array(t.width * t.height * 4);
+        t.bind();
+        gl.readPixels(0, 0, t.width, t.height, gl.RGBA, gl.FLOAT, pixels);
+        RenderTarget.unbind(gl, canvas);
+        return pixels;
+    }
+
     function resetAccumulation() {
         samples = 0;
+        // Anything that invalidates the accumulated image — a new window of
+        // building, a different resolution — invalidates the guide with it.
+        guideStale = true;
     }
 
     app.on("resize", () => { makeTargets(); });
@@ -4632,6 +4896,27 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         format: (v) => (v === 0 ? "ninguno" : `${Math.round(v * 100)}%`),
         apply: (v) => { smoothing = v; },
     });
+    const torchCtl = slider("Linterna", {
+        min: 0, max: 40, step: 1, value: 14,
+        format: (v) => (v === 0 ? "apagada" : String(v)),
+        apply: (v) => { torchPower = v; torchOn = v > 0; resetAccumulation(); },
+    });
+    const lampCtl = slider("Lámparas del techo", {
+        min: 0, max: 1, step: 1, value: 0,
+        format: (v) => (v ? "encendidas" : "apagadas"),
+        apply: (v) => {
+            lamps = v > 0;
+            // Encenderlas es construir los paneles, así que hay que rehacer la
+            // ventana: no son un uniforme, son geometría emisiva.
+            rebuildWorld(windowCell);
+            refreshStats();
+        },
+    });
+    const denoiseCtl = slider("Quitar ruido", {
+        min: 0, max: 1, step: 0.05, value: 1,
+        format: (v) => (v === 0 ? "no" : `${Math.round(v * 100)}%`),
+        apply: (v) => { denoiseStrength = v; denoise = v > 0; },
+    });
     const exposureCtl = slider("Exposición", {
         min: 0.2, max: 3, step: 0.05, value: exposure,
         format: (v) => v.toFixed(2),
@@ -4654,7 +4939,8 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
     const settings = el("div", { className: "settings" }, [
         el("h2", { textContent: "Trazado de rayos" }),
-        scaleCtl.row, bounceCtl.row, smoothCtl.row, exposureCtl.row, viewCtl.row,
+        scaleCtl.row, bounceCtl.row, torchCtl.row, lampCtl.row, denoiseCtl.row,
+        smoothCtl.row, exposureCtl.row, viewCtl.row,
         kRes.row, kWindow.row, kBoxes.row, kRooms.row, kLights.row, kGrid.row, kPrecision.row,
         button("Rejilla de aceleración: activada", () => toggleGrid()),
         button("Reiniciar acumulación", () => resetAccumulation()),
@@ -4674,9 +4960,9 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         el("h1", { textContent: "Las Salas" }),
         el("p", {
             className: "sub",
-            textContent: "Un complejo de habitaciones iluminado trazando los rayos de luz uno a uno: "
-                + "sombras suaves, color que rebota de una pared a otra, y un espejo que refleja "
-                + "lo que no está en pantalla.",
+            textContent: "Un edificio a oscuras, sin final, y una linterna. La luz se traza rayo "
+                + "a rayo: lo que ves fuera del haz es luz que rebotó en lo que sí alumbraste, "
+                + "y por eso una pared roja tiñe de rojo la sala entera.",
         }),
         el("div", { className: "go", textContent: "Hacé clic para entrar" }),
         el("div", { className: "touch", textContent: "Tocá para entrar · stick izquierdo para moverte, derecho para mirar" }),
@@ -4688,7 +4974,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 el("kbd", { textContent: "Shift" }), document.createTextNode(" correr · ratón para mirar"),
             ]),
             el("div", {}, [
-                el("kbd", { textContent: "Tab" }), document.createTextNode(" ajustes · "),
+                el("kbd", { textContent: "Tab" }), document.createTextNode(" ajustes (y encender las lámparas del techo) · "),
                 el("kbd", { textContent: "F" }), document.createTextNode(" pantalla completa · "),
                 el("kbd", { textContent: "Esc" }), document.createTextNode(" soltar el ratón"),
             ]),
@@ -4800,7 +5086,12 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
         // Any movement at all invalidates every sample taken so far: they were
         // estimates of what a *different* camera saw.
-        if (shift > 1e-5) samples = 0;
+        if (shift > 1e-5) {
+            samples = 0;
+            // The guide is a function of the camera, so it is only stale when
+            // the camera moved.
+            guideStale = true;
+        }
         // Which lamps are near enough to be worth a shadow ray changes as you
         // walk. Only while moving: changing the set while standing still would
         // shift the lighting under a converging image.
@@ -4886,17 +5177,79 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 uLightMax: lightMax,
                 uLightColor: lightColor,
                 uLightCount: litCount,
+                uTorchPos: torchAt(right, up),
+                uTorchDir: [forward.x, forward.y, forward.z],
+                uTorchColor: torchOn
+                    ? [TORCH_TINT[0] * torchPower, TORCH_TINT[1] * torchPower, TORCH_TINT[2] * torchPower]
+                    : [0, 0, 0],
+                uTorchCone: [
+                    Math.cos((TORCH_INNER * Math.PI) / 180),
+                    Math.cos((TORCH_OUTER * Math.PI) / 180),
+                ],
+                uTorchRadius: TORCH_RADIUS,
                 uHistory: history,
                 uBlend: blend,
                 uFrame: frame,
                 uBounces: bounces,
-                uSky: [0.02, 0.025, 0.04],
+                // Casi negro. Con el edificio apagado, esto es todo lo que
+                // hay donde no llega el haz, y cualquier cosa más clara se come
+                // la oscuridad que hace que la linterna signifique algo.
+                uSky: lamps ? [0.02, 0.025, 0.04] : [0.004, 0.005, 0.009],
                 uDebug: debug,
             });
+            // The guide, when the camera has moved since it was last drawn.
+            // One primary ray per pixel, and standing still it is not drawn at
+            // all — which is what keeps the denoiser from costing what it
+            // saves.
+            if (guideStale) {
+                trace.set({ uDebug: 7 });
+                trace.draw(guideTarget);
+                guideDraws += 1;
+                trace.set({ uDebug: debug });
+                guideStale = false;
+            }
+
             trace.draw(write);
 
+            // Denoise: three à-trous passes, each reaching twice as far as the
+            // last. How hard it filters falls off as the samples pile up —
+            // there is nothing to clean in a converged image, and filtering it
+            // anyway would only cost it detail. The debug views skip it: they
+            // exist to be looked at as they are.
+            let shown = write;
+            // Baja según se acumulan muestras, pero no tan rápido como antes:
+            // con el edificio a oscuras, lo que se ve fuera del haz es luz que
+            // rebotó dos o tres veces, y eso sigue granulado mucho después de
+            // que la pared iluminada esté limpia.
+            const strength = denoise && debug === 0
+                ? denoiseStrength * Math.min(1, 20 / (samples + 4))
+                : 0;
+            if (strength > 0.01) {
+                for (let pass = 0; pass < ATROUS_PASSES; pass++) {
+                    const into = filterTargets[pass % 2];
+                    atrous.set({
+                        uImage: shown,
+                        uGuide: guideTarget,
+                        uResolution: [width, height],
+                        uStride: 2 ** pass,
+                        uPhiNormal: 48,
+                        uPhiDepth: 0.12,
+                        // Loose while the image is noisy and tight once it is
+                        // not: at one sample the colour difference between two
+                        // neighbours is mostly noise, and trusting it would
+                        // make the filter protect edges that are not there.
+                        uPhiColor: 1.6 + 8 / (samples + 1),
+                        uStrength: strength,
+                    });
+                    atrous.draw(into);
+                    shown = into;
+                }
+            }
+
+            lastShown = shown;
+
             RenderTarget.unbind(gl, canvas);
-            present.set({ uImage: write, uExposure: exposure });
+            present.set({ uImage: shown, uExposure: exposure });
             present.draw(null);
 
             read = 1 - read;
@@ -4922,6 +5275,20 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         get world() { return world; },
         get windowCell() { return windowCell; },
         rebuildWorld, WORLD_SEED, WINDOW_RADIUS,
+        get torchPower() { return torchPower; },
+        set torchPower(v) { torchPower = Math.max(0, v); torchOn = torchPower > 0; resetAccumulation(); },
+        get lamps() { return lamps; },
+        set lamps(v) { lamps = !!v; rebuildWorld(windowCell); },
+        get denoise() { return denoise; },
+        set denoise(v) { denoise = !!v; },
+        get denoiseStrength() { return denoiseStrength; },
+        set denoiseStrength(v) { denoiseStrength = Math.max(0, Math.min(1, v)); },
+        get guide() { return guideTarget; },
+        get guideDraws() { return guideDraws; },
+        // Lo que fue a pantalla, ya filtrado. `readTarget` da el acumulado, que
+        // es la entrada del filtro y no su salida.
+        readShown() { return readFloatTarget(lastShown ?? targets[read]); },
+        readGuide() { return readFloatTarget(guideTarget); },
         // Para medir: cuántas lámparas se muestrean para luz directa. Cada una
         // cuesta un rayo de sombra por rebote y por píxel, así que es la
         // perilla que más dice sobre dónde se va el tiempo.
@@ -4951,14 +5318,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         set debug(v) { debug = v; resetAccumulation(); },
         get targets() { return targets; },
         // After draw() flips, `read` points at the buffer just written.
-        readTarget() {
-            const t = targets[read];
-            const pixels = new Float32Array(t.width * t.height * 4);
-            t.bind();
-            gl.readPixels(0, 0, t.width, t.height, gl.RGBA, gl.FLOAT, pixels);
-            RenderTarget.unbind(gl, canvas);
-            return pixels;
-        },
+        readTarget() { return readFloatTarget(targets[read]); },
         MATERIAL,
         get state() {
             return {

@@ -92,6 +92,14 @@ uniform vec3  uLightMax[${MAX_LIGHTS}];
 uniform vec3  uLightColor[${MAX_LIGHTS}];
 uniform int   uLightCount;
 
+// La linterna. Va con el jugador, así que no es geometría de la escena: no se
+// ve la bombilla, se ve lo que alumbra.
+uniform vec3  uTorchPos;
+uniform vec3  uTorchDir;
+uniform vec3  uTorchColor;      // negro = apagada
+uniform vec2  uTorchCone;       // x = coseno del cono interior, y = del exterior
+uniform float uTorchRadius;
+
 uniform sampler2D uHistory;
 uniform float uBlend;          // 1 = replace, 1/n = running average
 uniform float uFrame;
@@ -324,7 +332,61 @@ vec3 cosineHemisphere(vec3 n) {
 // That is a 200% relative error per sample, and 175 frames of averaging still
 // left the walls visibly grainy. Sampling them all costs four more shadow rays
 // and removes that variance outright.
+// The torch: a cone of light that travels with the player.
+//
+// It is a point source, not an area one, so there is nothing to choose between
+// and nothing to importance-sample: one shadow ray, every time, and the direct
+// light it gives is almost noiseless. That is the opposite of the ceiling
+// lamps, and it is why a dark building with a torch converges faster than a lit
+// one — what is noisy here is the light that has *bounced*, and that is dark
+// enough that the noise does not show.
+//
+// The lamp sits a little below and to the side of the eye rather than exactly
+// at it. Exactly at the eye, every surface you can see is lit and no shadow is
+// ever visible, because each one hides behind the thing that casts it; the
+// offset is small enough to read as a hand-held torch and big enough to put an
+// edge on things.
+vec3 torchLight(vec3 p, vec3 n) {
+    if (dot(uTorchColor, uTorchColor) <= 0.0) return vec3(0.0);
+
+    // A point on a small disc, not the exact centre, which is what gives the
+    // shadow a penumbra instead of a hard cut.
+    vec3 side = normalize(cross(uTorchDir, vec3(0.0, 1.0, 0.0)) + vec3(1.0e-4));
+    vec3 lift = cross(side, uTorchDir);
+    float angle = rand() * 6.2831853;
+    float reach = sqrt(rand()) * uTorchRadius;
+    vec3 lp = uTorchPos + (side * cos(angle) + lift * sin(angle)) * reach;
+
+    vec3 toTorch = lp - p;
+    float dist2 = dot(toTorch, toTorch);
+    float dist = sqrt(max(dist2, 1.0e-6));
+    toTorch /= dist;
+    // Inverse square, but not below a metre and a half. A real torch has a
+    // reflector and a bulb with a size, so it does not keep getting brighter
+    // the closer you push it; a true point source does, and walking up to a
+    // wall blew the whole beam to white.
+    dist2 = max(dist2, 2.25);
+
+    float cosSurface = dot(n, toTorch);
+    if (cosSurface <= 0.0) return vec3(0.0);
+
+    // How far off the beam's axis this point lies. Smoothstep between the two
+    // cosines is the soft rim of the beam; a hard edge reads as a stencil
+    // rather than as a torch.
+    float alongBeam = dot(uTorchDir, -toTorch);
+    float cone = smoothstep(uTorchCone.y, uTorchCone.x, alongBeam);
+    if (cone <= 0.0) return vec3(0.0);
+
+    if (occluded(p + n * EPS, toTorch, dist - 2.0 * EPS)) return vec3(0.0);
+
+    return uTorchColor * cone * cosSurface / dist2;
+}
+
 vec3 sampleLights(vec3 p, vec3 n) {
+    // La linterna primero: es una sola y siempre aporta, así que no entra en
+    // el sorteo de las lámparas ni se divide por su promedio.
+    vec3 torch = torchLight(p, n);
+
     // Direct light, by sampling ONE lamp instead of every one.
     //
     // Sampling them all is correct and was what this did, but it costs a shadow
@@ -369,7 +431,7 @@ vec3 sampleLights(vec3 p, vec3 n) {
         weight[i] = power * area * cosSurface * cosLight / dist2;
         totalWeight += weight[i];
     }
-    if (totalWeight <= 0.0) return vec3(0.0);
+    if (totalWeight <= 0.0) return torch;
 
     // Pass two: pick a lamp, cast one ray at it, uLightSamples times over.
     // The estimate used the panel's centre and the sample uses a random point
@@ -419,7 +481,7 @@ vec3 sampleLights(vec3 p, vec3 n) {
             break;
         }
     }
-    return total / float(${LIGHT_SAMPLES});
+    return torch + total / float(${LIGHT_SAMPLES});
 }
 
 
@@ -482,6 +544,30 @@ vec3 debugView(vec3 ro, vec3 rd) {
 void main() {
     gSeed = hash12(gl_FragCoord.xy) * 443.0 + uFrame * 7.919;
     gTests = 0.0;
+
+    // The guide buffer the denoiser filters along: the first hit's normal, and
+    // how far away it is. One primary ray — no bounces, no shadow rays, no
+    // randomness — so it costs a fraction of a traced frame. And it depends
+    // only on where the camera is, so while the camera is still it does not
+    // change and is not redrawn at all.
+    //
+    // Alpha below zero means the ray left the building, which is how the filter
+    // knows not to drag the sky across a wall.
+    if (uDebug > 6.5) {
+        vec2 gndc = (gl_FragCoord.xy / uResolution) * 2.0 - 1.0;
+        vec3 grd = normalize(uCamForward
+            + uCamRight * (gndc.x * uTanHalfFov * uAspect)
+            + uCamUp * (gndc.y * uTanHalfFov));
+        float gt;
+        vec3 gn, galbedo, gemissive;
+        float gmaterial;
+        if (traceScene(uCamPos, grd, gt, gn, galbedo, gemissive, gmaterial)) {
+            gl_FragColor = vec4(gn, gt);
+        } else {
+            gl_FragColor = vec4(0.0, 0.0, 0.0, -1.0);
+        }
+        return;
+    }
 
     // Only the views that answer a question about a *single* hit return here.
     // Modes 5 and 6 are about the whole path, so they have to wait until it has

@@ -48,6 +48,32 @@ Un mundo 3D que no rasteriza nada.
   los ajustes, porque una mejora que no se puede desactivar es una mejora que
   hay que creerse.
 - **Vista de coste** en el selector de vistas: cuántas cajas costó cada píxel.
+- **El edificio está a oscuras y la luz la llevás vos.** Las lámparas del techo
+  siguen en el plano pero no se construyen; la única luz es un cono que va con
+  la cámara. Le viene bien al trazador por dos razones: una fuente puntual no
+  tiene nada que sortear, así que la luz directa sale con un rayo y casi sin
+  ruido; y con todo apagado, lo que se ve fuera del haz es **sólo** luz que
+  rebotó — apuntá a una pared roja y la sala se tiñe de rojo. La lámpara va un
+  poco por debajo y al costado del ojo, porque justo en el ojo no se ve ni una
+  sombra. La caída es cuadrática pero no por debajo de metro y medio: una
+  linterna tiene reflector y bombilla, y una fuente puntual ideal quemaba el
+  haz a blanco al arrimarse a una pared. Las lámparas se vuelven a encender
+  desde los ajustes.
+- **El peso de color del denoiser ahora es relativo al brillo local.** El ruido
+  de un trazador es proporcional a la señal, así que un umbral fijo es flojo
+  donde hay luz y durísimo donde está oscuro — al revés de lo que hace falta.
+  Con una linterna en un edificio apagado eso es casi toda la pantalla: los
+  rincones seguían granulados a cien muestras mientras la pared iluminada ya
+  estaba limpia.
+- **Denoiser à-trous guiado por normal y profundidad.** Hace que una muestra
+  parezca treinta: dentro de una superficie la variación entre vecinos cae
+  **78×** (0,0806 → 0,0010), y en un borde geométrico el salto de color
+  sobrevive (0,0904 → 0,0611). Las dos cifras juntas son la prueba: la primera
+  sola la pasaría cualquier desenfoque. Tres pasadas de 5×5 con las tomas a 1,
+  2 y 4 píxeles — 75 lecturas para el alcance de un 17×17. La guía la llena el
+  trazador con un rayo primario y, con la cámara quieta, no se redibuja.
+  Cuesta un 28 % de los fotogramas en movimiento y un 13 % parado, y su fuerza
+  baja sola según se acumulan muestras.
 - **Luz directa por muestreo de importancia, en dos programas.** Los rayos de
   sombra eran cuatro quintas partes del fotograma (7 lámparas 335 ms, 1 sola
   103 ms). Ahora se muestrea una lámpara elegida en proporción a lo que puede

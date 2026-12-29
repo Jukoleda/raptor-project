@@ -1898,14 +1898,25 @@ suite("salas", async () => {
     // Luz indirecta: con un rebote solo hay luz directa, así que el techo —que
     // mira hacia abajo, lejos del panel— queda negro. Con más, se ilumina.
     //
-    // Mirando al frente y no al suelo: el suelo justo debajo de una lámpara ya
-    // recibe casi toda su luz de forma directa, así que ahí los rebotes añaden
-    // poco y la comparación no mide lo que dice medir. La prueba anterior dejó
-    // la cámara apuntando hacia abajo, y eso bastó para que esta pasara de
-    // 1,44× a 1,08×.
+    // Con la cámara entera fijada aquí, y no solo el pitch. Cuánto añaden los
+    // rebotes depende por completo de hacia dónde se mira, y heredar la pose de
+    // la prueba anterior hacía que esta midiera cualquier cosa entre 1,07× y
+    // 2,09× según lo que hubiera quedado en cuadro:
+    //
+    //   - el suelo justo debajo de una lámpara ya recibe casi toda su luz de
+    //     forma directa, así que ahí los rebotes añaden poco;
+    //   - y mirando hacia arriba la lámpara llena la pantalla — es emisiva, así
+    //     que sale idéntica con un rebote y con tres, y hunde la razón a 1,02×.
+    //
+    // Esta pose mira a una dirección oscura, donde la luz rebotada es casi todo
+    // lo que hay, que es justo lo que la prueba dice comprobar.
     await page.evaluate(() => {
         const api = window.raptorSalas;
-        api.player.pitch = 0;
+        const medio = api.world.middle;
+        api.player.position.x = medio.x;
+        api.player.position.z = medio.z;
+        api.player.yaw = 220;
+        api.player.pitch = 10;
         api.resetAccumulation();
     });
     const direct = await measure(0, 1, 2600);
@@ -2010,6 +2021,10 @@ suite("salas", async () => {
     // imagen más barata.
     const luces = await page.evaluate(async () => {
         const api = window.raptorSalas;
+        // Con las lámparas del techo encendidas: por defecto el edificio está a
+        // oscuras y la única luz es la linterna, que es una sola y no se
+        // sortea, así que no habría nada que muestrear por importancia.
+        api.lamps = true;
         api.bounces = 3;
         api.debug = 0;
         api.player.pitch = -4;
@@ -2031,6 +2046,7 @@ suite("salas", async () => {
         const una = await medir(1);
         const varias = await medir(4);
         api.setLightSamples(null);
+        api.lamps = false;
         return { una, varias };
     });
     const sesgo = Math.abs(luces.una.media - luces.varias.media) / luces.varias.media;
@@ -2042,6 +2058,152 @@ suite("salas", async () => {
         luces.una.fps > luces.varias.fps * 1.4,
         `${luces.una.fps.toFixed(1)} fps con una contra ${luces.varias.fps.toFixed(1)} con cuatro `
         + `(${(luces.una.fps / luces.varias.fps).toFixed(2)}×)`);
+
+    // La linterna. El edificio está a oscuras, así que lo que hay que probar es
+    // que la luz esté donde apunta y no en otro sitio.
+    const linterna = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        api.lamps = false;
+        api.bounces = 2;
+        api.debug = 0;
+        api.denoise = false;
+        const medio = api.world.middle;
+        api.player.position.x = medio.x;
+        api.player.position.z = medio.z;
+        api.player.pitch = 0;
+
+        const mirar = async (yaw, potencia) => {
+            api.player.yaw = yaw;
+            api.torchPower = potencia;
+            await new Promise((r) => setTimeout(r, 2600));
+            const px = api.readShown();
+            const [w, h] = api.traceSize;
+            // El centro del cuadro es donde apunta el haz; las esquinas están
+            // fuera de él por construcción, con un cono de 27 grados.
+            let centro = 0;
+            let nCentro = 0;
+            let borde = 0;
+            let nBorde = 0;
+            for (let y = 0; y < h; y++) {
+                for (let x = 0; x < w; x++) {
+                    const i = (y * w + x) * 4;
+                    const v = px[i] + px[i + 1] + px[i + 2];
+                    const dx = (x / w - 0.5) * 2;
+                    const dy = (y / h - 0.5) * 2;
+                    const r = Math.hypot(dx, dy);
+                    if (r < 0.18) { centro += v; nCentro++; }
+                    else if (r > 0.92) { borde += v; nBorde++; }
+                }
+            }
+            return { centro: centro / nCentro, borde: borde / nBorde };
+        };
+
+        const encendida = await mirar(40, 14);
+        const apagada = await mirar(40, 0);
+        const otraPared = await mirar(220, 14);
+        api.torchPower = 14;
+        api.denoise = true;
+        return { encendida, apagada, otraPared };
+    });
+
+    ok("la linterna alumbra donde apunta y no fuera del haz",
+        linterna.encendida.centro > linterna.encendida.borde * 4,
+        `centro ${linterna.encendida.centro.toFixed(3)} contra borde `
+        + `${linterna.encendida.borde.toFixed(3)} `
+        + `(${(linterna.encendida.centro / Math.max(linterna.encendida.borde, 1e-6)).toFixed(1)}×)`);
+    // No es cero, y no debería serlo: queda la luz de ambiente del cielo y lo
+    // que ésta rebota, que es lo que hace que una habitación apagada se lea
+    // como una habitación y no como un agujero. Lo que se afirma es que es
+    // oscuridad —un orden de magnitud por debajo, y poco en absoluto— no que
+    // sea negro.
+    ok("y apagada queda la penumbra del ambiente, nada más",
+        linterna.apagada.centro < 0.1
+        && linterna.apagada.centro < linterna.encendida.centro / 10,
+        `centro ${linterna.apagada.centro.toFixed(4)} apagada contra `
+        + `${linterna.encendida.centro.toFixed(3)} encendida `
+        + `(${(linterna.encendida.centro / linterna.apagada.centro).toFixed(0)}× más oscuro)`);
+    // Va con el jugador: mirando a otra pared, el haz la alumbra a ella. Si
+    // fuera una luz fija del edificio, girarse la dejaría atrás.
+    ok("y va con vos: mirando a otro lado, alumbra el otro lado",
+        linterna.otraPared.centro > linterna.otraPared.borde * 4,
+        `centro ${linterna.otraPared.centro.toFixed(3)} contra borde `
+        + `${linterna.otraPared.borde.toFixed(3)}`);
+
+    // El denoiser. Lo que hay que probar de un filtro guiado no es que suavice
+    // —cualquier desenfoque suaviza— sino que suavice el ruido SIN borrar los
+    // bordes, que es lo único que lo distingue de estropear la imagen.
+    const filtro = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        api.bounces = 3;
+        api.debug = 0;
+        api.setLightSamples(null);
+        // Con el suavizado temporal a cero el acumulado se reemplaza entero
+        // cada fotograma, así que la imagen se queda en una muestra para
+        // siempre: justo lo que se ve al caminar, sostenido para poder medirlo.
+        api.smoothing = 0;
+
+        const mirar = async (fuerza) => {
+            api.denoiseStrength = fuerza;
+            api.denoise = fuerza > 0;
+            api.resetAccumulation();
+            await new Promise((r) => setTimeout(r, 2500));
+            const px = api.readShown();
+            const guia = api.readGuide();
+            const [w, h] = api.traceSize;
+            const color = (x, y) => {
+                const i = (y * w + x) * 4;
+                return [px[i], px[i + 1], px[i + 2]];
+            };
+            const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+
+            let llano = 0;
+            let llanos = 0;
+            let borde = 0;
+            let bordes = 0;
+            for (let y = 0; y < h; y++) {
+                for (let x = 0; x + 1 < w; x++) {
+                    const i = (y * w + x) * 4;
+                    const j = (y * w + x + 1) * 4;
+                    if (guia[i + 3] < 0 || guia[j + 3] < 0) continue;
+                    // ¿Los dos vecinos están en la misma superficie, o hay un
+                    // borde geométrico entre ellos? Lo dice la guía, que no
+                    // tiene ruido, no el color, que es lo que se está midiendo.
+                    const mismaCara = guia[i] * guia[j] + guia[i + 1] * guia[j + 1] + guia[i + 2] * guia[j + 2];
+                    const salto = Math.abs(guia[i + 3] - guia[j + 3]);
+                    const d = dist(color(x, y), color(x + 1, y));
+                    if (mismaCara > 0.99 && salto < 0.05) { llano += d; llanos++; }
+                    else if (mismaCara < 0.9 || salto > 0.3) { borde += d; bordes++; }
+                }
+            }
+            return { llano: llano / Math.max(llanos, 1), borde: borde / Math.max(bordes, 1), llanos, bordes };
+        };
+
+        const sin = await mirar(0);
+        const con = await mirar(1);
+        const guiaAntes = api.guideDraws;
+        await new Promise((r) => setTimeout(r, 1800));
+        const guiaDespues = api.guideDraws;
+        api.smoothing = 1;
+        api.denoiseStrength = 1;
+        api.denoise = true;
+        return { sin, con, guiaAntes, guiaDespues };
+    });
+
+    ok("el filtro quita el ruido dentro de una superficie",
+        filtro.con.llano < filtro.sin.llano / 3,
+        `variación entre vecinos de la misma pared: ${filtro.sin.llano.toFixed(4)} sin filtrar contra `
+        + `${filtro.con.llano.toFixed(4)} filtrado (${(filtro.sin.llano / filtro.con.llano).toFixed(1)}× menos), `
+        + `sobre ${filtro.sin.llanos} pares`);
+    // Lo contrario de lo anterior, y la razón de que el filtro esté guiado: en
+    // un borde geométrico —una esquina, un vano— el salto de color tiene que
+    // sobrevivir. Un desenfoque a secas lo aplanaría igual que el ruido.
+    ok("y deja en pie los bordes, que es lo que lo separa de un desenfoque",
+        filtro.con.borde > filtro.sin.borde * 0.5,
+        `salto de color en bordes geométricos: ${filtro.sin.borde.toFixed(4)} sin filtrar contra `
+        + `${filtro.con.borde.toFixed(4)} filtrado, sobre ${filtro.sin.bordes} pares`);
+    ok("la guía no se redibuja con la cámara quieta",
+        filtro.guiaDespues === filtro.guiaAntes,
+        `${filtro.guiaDespues - filtro.guiaAntes} redibujados en 1,8 s parado`);
 
     // La rejilla es una optimización, así que la prueba que importa no es que
     // sea rápida: es que no cambie nada. Los modos 1 y 3 no tienen azar, así

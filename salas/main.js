@@ -34,6 +34,7 @@ import { buildGrid, GRID_CELLS } from "./grid.js";
 import {
     traceFragment, PRESENT_FRAGMENT, MAX_LIGHTS, MOVING_LIGHT_SAMPLES, STILL_LIGHT_SAMPLES,
 } from "./tracer.js";
+import { ATROUS_FRAGMENT, ATROUS_PASSES } from "./denoise.js";
 
 const STYLES = `
     html, body { height: 100%; overflow: hidden; }
@@ -152,6 +153,16 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // because nothing about it was ever stored — it was derived, and deriving it
     // again gives the same answer.
     const WORLD_SEED = 20261229;
+    // El edificio está a oscuras y la luz la llevás vos. Las lámparas del techo
+    // siguen existiendo en el plano —`room.lit` dice cuáles— pero no se
+    // construyen, así que encenderlas es volver a armar la ventana.
+    let lamps = false;
+    let torchOn = true;
+    let torchPower = 14;
+    const TORCH_TINT = [1.0, 0.93, 0.78];
+    const TORCH_INNER = 16;     // grados: el centro del haz
+    const TORCH_OUTER = 27;     // grados: donde se apaga del todo
+    const TORCH_RADIUS = 0.06;  // el tamaño de la bombilla, que da la penumbra
     const WINDOW_RADIUS = 3;      // celdas a cada lado: 7×7 ≈ 45 m de lado
 
     let world = null;
@@ -174,7 +185,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // walking — so it has to be quick but not free.
     function rebuildWorld(cell) {
         const started = performance.now();
-        world = buildWindow({ seed: WORLD_SEED, centre: cell, radius: WINDOW_RADIUS });
+        world = buildWindow({ seed: WORLD_SEED, centre: cell, radius: WINDOW_RADIUS, lamps });
         packed = packScene(world.boxes);
         grid = buildGrid(world.boxes, { cells: gridCells });
 
@@ -246,6 +257,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // hand back the still program both times.
     let forcedTrace = null;
     const present = new ScreenPass(gl, PRESENT_FRAGMENT);
+    const atrous = new ScreenPass(gl, ATROUS_FRAGMENT);
 
     let scaleIndex = 2;                 // 0.5 by default
     let bounces = 3;
@@ -259,6 +271,15 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     let lastBlend = 1;        // lo que usó el último fotograma, para los tests
     let frame = 0;
     let targets = null;
+    let guideTarget = null;
+    let filterTargets = null;
+    // The guide depends only on where the camera is, so standing still it is
+    // drawn once and then not again. That is what makes it nearly free.
+    let guideStale = true;
+    let denoise = true;
+    let denoiseStrength = 1;
+    let lastShown = null;       // lo último que fue a pantalla: filtrado o no
+    let guideDraws = 0;
     let read = 0;                       // which target holds the history
 
     const traceWidth = () => Math.max(16, Math.floor(canvas.width * SCALE_STEPS[scaleIndex]));
@@ -266,9 +287,17 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
     function makeTargets() {
         if (targets) for (const t of targets) t.dispose();
+        if (guideTarget) guideTarget.dispose();
+        if (filterTargets) for (const t of filterTargets) t.dispose();
         const options = { width: traceWidth(), height: traceHeight(), precision: "float", filter: "linear" };
         targets = [new RenderTarget(gl, options), new RenderTarget(gl, options)];
         for (const t of targets) t.clear(0, 0, 0, 1);
+        // The guide is read a texel at a time at exact coordinates, never
+        // between them, so linear filtering of it would only ever invent
+        // normals halfway between two walls.
+        guideTarget = new RenderTarget(gl, { ...options, filter: "nearest" });
+        filterTargets = [new RenderTarget(gl, options), new RenderTarget(gl, options)];
+        guideStale = true;
         samples = 0;
         return targets[0].precision;
     }
@@ -279,8 +308,31 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // call any earlier walks into its temporal dead zone.
     rebuildWorld(cellAt(spawn.x, spawn.z, WORLD_SEED));
 
+    // Donde va la linterna: un poco por debajo y al costado del ojo. Justo en
+    // el ojo no se vería una sola sombra —cada una queda escondida detrás de lo
+    // que la proyecta— y el edificio saldría plano.
+    function torchAt(right, up) {
+        const eye = player.position;
+        return [
+            eye.x + right.x * 0.22 - up.x * 0.14,
+            eye.y + player.eyeHeight + right.y * 0.22 - up.y * 0.14,
+            eye.z + right.z * 0.22 - up.z * 0.14,
+        ];
+    }
+
+    function readFloatTarget(t) {
+        const pixels = new Float32Array(t.width * t.height * 4);
+        t.bind();
+        gl.readPixels(0, 0, t.width, t.height, gl.RGBA, gl.FLOAT, pixels);
+        RenderTarget.unbind(gl, canvas);
+        return pixels;
+    }
+
     function resetAccumulation() {
         samples = 0;
+        // Anything that invalidates the accumulated image — a new window of
+        // building, a different resolution — invalidates the guide with it.
+        guideStale = true;
     }
 
     app.on("resize", () => { makeTargets(); });
@@ -318,6 +370,27 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         format: (v) => (v === 0 ? "ninguno" : `${Math.round(v * 100)}%`),
         apply: (v) => { smoothing = v; },
     });
+    const torchCtl = slider("Linterna", {
+        min: 0, max: 40, step: 1, value: 14,
+        format: (v) => (v === 0 ? "apagada" : String(v)),
+        apply: (v) => { torchPower = v; torchOn = v > 0; resetAccumulation(); },
+    });
+    const lampCtl = slider("Lámparas del techo", {
+        min: 0, max: 1, step: 1, value: 0,
+        format: (v) => (v ? "encendidas" : "apagadas"),
+        apply: (v) => {
+            lamps = v > 0;
+            // Encenderlas es construir los paneles, así que hay que rehacer la
+            // ventana: no son un uniforme, son geometría emisiva.
+            rebuildWorld(windowCell);
+            refreshStats();
+        },
+    });
+    const denoiseCtl = slider("Quitar ruido", {
+        min: 0, max: 1, step: 0.05, value: 1,
+        format: (v) => (v === 0 ? "no" : `${Math.round(v * 100)}%`),
+        apply: (v) => { denoiseStrength = v; denoise = v > 0; },
+    });
     const exposureCtl = slider("Exposición", {
         min: 0.2, max: 3, step: 0.05, value: exposure,
         format: (v) => v.toFixed(2),
@@ -340,7 +413,8 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
     const settings = el("div", { className: "settings" }, [
         el("h2", { textContent: "Trazado de rayos" }),
-        scaleCtl.row, bounceCtl.row, smoothCtl.row, exposureCtl.row, viewCtl.row,
+        scaleCtl.row, bounceCtl.row, torchCtl.row, lampCtl.row, denoiseCtl.row,
+        smoothCtl.row, exposureCtl.row, viewCtl.row,
         kRes.row, kWindow.row, kBoxes.row, kRooms.row, kLights.row, kGrid.row, kPrecision.row,
         button("Rejilla de aceleración: activada", () => toggleGrid()),
         button("Reiniciar acumulación", () => resetAccumulation()),
@@ -360,9 +434,9 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         el("h1", { textContent: "Las Salas" }),
         el("p", {
             className: "sub",
-            textContent: "Un complejo de habitaciones iluminado trazando los rayos de luz uno a uno: "
-                + "sombras suaves, color que rebota de una pared a otra, y un espejo que refleja "
-                + "lo que no está en pantalla.",
+            textContent: "Un edificio a oscuras, sin final, y una linterna. La luz se traza rayo "
+                + "a rayo: lo que ves fuera del haz es luz que rebotó en lo que sí alumbraste, "
+                + "y por eso una pared roja tiñe de rojo la sala entera.",
         }),
         el("div", { className: "go", textContent: "Hacé clic para entrar" }),
         el("div", { className: "touch", textContent: "Tocá para entrar · stick izquierdo para moverte, derecho para mirar" }),
@@ -374,7 +448,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 el("kbd", { textContent: "Shift" }), document.createTextNode(" correr · ratón para mirar"),
             ]),
             el("div", {}, [
-                el("kbd", { textContent: "Tab" }), document.createTextNode(" ajustes · "),
+                el("kbd", { textContent: "Tab" }), document.createTextNode(" ajustes (y encender las lámparas del techo) · "),
                 el("kbd", { textContent: "F" }), document.createTextNode(" pantalla completa · "),
                 el("kbd", { textContent: "Esc" }), document.createTextNode(" soltar el ratón"),
             ]),
@@ -486,7 +560,12 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
         // Any movement at all invalidates every sample taken so far: they were
         // estimates of what a *different* camera saw.
-        if (shift > 1e-5) samples = 0;
+        if (shift > 1e-5) {
+            samples = 0;
+            // The guide is a function of the camera, so it is only stale when
+            // the camera moved.
+            guideStale = true;
+        }
         // Which lamps are near enough to be worth a shadow ray changes as you
         // walk. Only while moving: changing the set while standing still would
         // shift the lighting under a converging image.
@@ -572,17 +651,79 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 uLightMax: lightMax,
                 uLightColor: lightColor,
                 uLightCount: litCount,
+                uTorchPos: torchAt(right, up),
+                uTorchDir: [forward.x, forward.y, forward.z],
+                uTorchColor: torchOn
+                    ? [TORCH_TINT[0] * torchPower, TORCH_TINT[1] * torchPower, TORCH_TINT[2] * torchPower]
+                    : [0, 0, 0],
+                uTorchCone: [
+                    Math.cos((TORCH_INNER * Math.PI) / 180),
+                    Math.cos((TORCH_OUTER * Math.PI) / 180),
+                ],
+                uTorchRadius: TORCH_RADIUS,
                 uHistory: history,
                 uBlend: blend,
                 uFrame: frame,
                 uBounces: bounces,
-                uSky: [0.02, 0.025, 0.04],
+                // Casi negro. Con el edificio apagado, esto es todo lo que
+                // hay donde no llega el haz, y cualquier cosa más clara se come
+                // la oscuridad que hace que la linterna signifique algo.
+                uSky: lamps ? [0.02, 0.025, 0.04] : [0.004, 0.005, 0.009],
                 uDebug: debug,
             });
+            // The guide, when the camera has moved since it was last drawn.
+            // One primary ray per pixel, and standing still it is not drawn at
+            // all — which is what keeps the denoiser from costing what it
+            // saves.
+            if (guideStale) {
+                trace.set({ uDebug: 7 });
+                trace.draw(guideTarget);
+                guideDraws += 1;
+                trace.set({ uDebug: debug });
+                guideStale = false;
+            }
+
             trace.draw(write);
 
+            // Denoise: three à-trous passes, each reaching twice as far as the
+            // last. How hard it filters falls off as the samples pile up —
+            // there is nothing to clean in a converged image, and filtering it
+            // anyway would only cost it detail. The debug views skip it: they
+            // exist to be looked at as they are.
+            let shown = write;
+            // Baja según se acumulan muestras, pero no tan rápido como antes:
+            // con el edificio a oscuras, lo que se ve fuera del haz es luz que
+            // rebotó dos o tres veces, y eso sigue granulado mucho después de
+            // que la pared iluminada esté limpia.
+            const strength = denoise && debug === 0
+                ? denoiseStrength * Math.min(1, 20 / (samples + 4))
+                : 0;
+            if (strength > 0.01) {
+                for (let pass = 0; pass < ATROUS_PASSES; pass++) {
+                    const into = filterTargets[pass % 2];
+                    atrous.set({
+                        uImage: shown,
+                        uGuide: guideTarget,
+                        uResolution: [width, height],
+                        uStride: 2 ** pass,
+                        uPhiNormal: 48,
+                        uPhiDepth: 0.12,
+                        // Loose while the image is noisy and tight once it is
+                        // not: at one sample the colour difference between two
+                        // neighbours is mostly noise, and trusting it would
+                        // make the filter protect edges that are not there.
+                        uPhiColor: 1.6 + 8 / (samples + 1),
+                        uStrength: strength,
+                    });
+                    atrous.draw(into);
+                    shown = into;
+                }
+            }
+
+            lastShown = shown;
+
             RenderTarget.unbind(gl, canvas);
-            present.set({ uImage: write, uExposure: exposure });
+            present.set({ uImage: shown, uExposure: exposure });
             present.draw(null);
 
             read = 1 - read;
@@ -608,6 +749,20 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         get world() { return world; },
         get windowCell() { return windowCell; },
         rebuildWorld, WORLD_SEED, WINDOW_RADIUS,
+        get torchPower() { return torchPower; },
+        set torchPower(v) { torchPower = Math.max(0, v); torchOn = torchPower > 0; resetAccumulation(); },
+        get lamps() { return lamps; },
+        set lamps(v) { lamps = !!v; rebuildWorld(windowCell); },
+        get denoise() { return denoise; },
+        set denoise(v) { denoise = !!v; },
+        get denoiseStrength() { return denoiseStrength; },
+        set denoiseStrength(v) { denoiseStrength = Math.max(0, Math.min(1, v)); },
+        get guide() { return guideTarget; },
+        get guideDraws() { return guideDraws; },
+        // Lo que fue a pantalla, ya filtrado. `readTarget` da el acumulado, que
+        // es la entrada del filtro y no su salida.
+        readShown() { return readFloatTarget(lastShown ?? targets[read]); },
+        readGuide() { return readFloatTarget(guideTarget); },
         // Para medir: cuántas lámparas se muestrean para luz directa. Cada una
         // cuesta un rayo de sombra por rebote y por píxel, así que es la
         // perilla que más dice sobre dónde se va el tiempo.
@@ -637,14 +792,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         set debug(v) { debug = v; resetAccumulation(); },
         get targets() { return targets; },
         // After draw() flips, `read` points at the buffer just written.
-        readTarget() {
-            const t = targets[read];
-            const pixels = new Float32Array(t.width * t.height * 4);
-            t.bind();
-            gl.readPixels(0, 0, t.width, t.height, gl.RGBA, gl.FLOAT, pixels);
-            RenderTarget.unbind(gl, canvas);
-            return pixels;
-        },
+        readTarget() { return readFloatTarget(targets[read]); },
         MATERIAL,
         get state() {
             return {
