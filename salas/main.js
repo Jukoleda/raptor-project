@@ -26,6 +26,7 @@ import { el, kv, slider, select, button, hint } from "../components/ui/index.js"
 import RenderTarget from "../components/render/renderTarget.js";
 import ScreenPass, { dataTexture } from "../components/render/screenPass.js";
 import FirstPerson from "../components/controls/firstPerson.js";
+import { clamp } from "../components/math/angles.js";
 import { buildComplex, packScene, HEIGHT, MATERIAL } from "./level.js";
 import { TRACE_FRAGMENT, PRESENT_FRAGMENT, MAX_LIGHTS } from "./tracer.js";
 
@@ -88,14 +89,45 @@ const STYLES = `
     .curtain .sub { color: #9aa6c0; font-size: 14px; max-width: 42ch; line-height: 1.6; margin: 6px 0 16px; }
     .curtain .go { font-size: 15px; font-weight: 700; color: #8ab6f0; }
     .curtain .keys { margin-top: 16px; font-size: 12px; color: #78839b; line-height: 2; }
+    /* A phone has no pointer to lock and no keyboard to press. */
+    .curtain .touch { display: none; }
+    @media (pointer: coarse) {
+        .curtain .keys .mouse { display: none; }
+        .curtain .touch { display: block; }
+        .curtain .go { display: none; }
+    }
     .curtain kbd { background: #1b2234; border: 1px solid #38405a; border-bottom-width: 2px;
         border-radius: 4px; padding: 1px 6px; font-family: inherit; font-size: 11px; color: #cfd8f0; }
 `;
 
 const CAMERA_FOV = 70;   // grados, vertical
-// How much of a moving frame is new. 1 would be raw noise every frame; this is
-// an exponential average over roughly three.
-const MOVING_BLEND = 0.34;
+
+// --- How much history a moving frame may reuse ----------------------------
+//
+// The first version held this at a constant third while the camera moved at
+// all, and that was wrong in a way you only see by playing: turning on the spot
+// smeared the whole picture, while walking looked fine. The reason is that the
+// two move the image by wildly different amounts. Walking a step shifts a wall
+// four metres away by a degree or two; a flick of the mouse swings the view
+// thirty. Averaging three frames is invisible in the first case and is a smear
+// in the second, because the three frames have nothing in common.
+//
+// So the blend follows how far the *image* moved, not whether the player did.
+// `SNAP` is the share of the screen past which the previous frame is worth
+// nothing and is dropped outright.
+const REFERENCE_DEPTH = 4.0;   // metros: una pared de habitación
+const SNAP = 0.055;            // ~5,5 % de la pantalla en un fotograma
+const MIN_BLEND = 0.15;        // lo más que se conserva cuando casi nada cambió
+
+// Degrees per second at full stick deflection. Fast enough to turn round
+// without a second swipe, slow enough to aim.
+const LOOK_SPEED = 130;
+
+// Shortest signed gap between two angles in degrees, so crossing ±180 is not a
+// 360-degree jump that reads as a teleport.
+function angleGap(a, b) {
+    return ((((a - b + 180) % 360) + 360) % 360) - 180;
+}
 // Below this the image is mush; above it, a laptop GPU starts to crawl. The
 // slider lives between them.
 const SCALE_STEPS = [0.25, 0.35, 0.5, 0.7, 1.0];
@@ -141,7 +173,10 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     let exposure = 1.0;
     let debug = 0;
     let samples = 0;
-    let moving = true;
+    let shift = 1;            // cuánto se movió la imagen este fotograma
+    let smoothing = 1;        // 0 = sin suavizado al mover, 1 = todo el que haya
+    let previousView = null;
+    let lastBlend = 1;        // lo que usó el último fotograma, para los tests
     let frame = 0;
     let targets = null;
     let read = 0;                       // which target holds the history
@@ -190,6 +225,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         format: (v) => String(v),
         apply: (v) => { bounces = v; resetAccumulation(); },
     });
+    const smoothCtl = slider("Suavizado al mover", {
+        min: 0, max: 1, step: 0.05, value: 1,
+        format: (v) => (v === 0 ? "ninguno" : `${Math.round(v * 100)}%`),
+        apply: (v) => { smoothing = v; },
+    });
     const exposureCtl = slider("Exposición", {
         min: 0.2, max: 3, step: 0.05, value: exposure,
         format: (v) => v.toFixed(2),
@@ -211,11 +251,13 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
     const settings = el("div", { className: "settings" }, [
         el("h2", { textContent: "Trazado de rayos" }),
-        scaleCtl.row, bounceCtl.row, exposureCtl.row, viewCtl.row,
+        scaleCtl.row, bounceCtl.row, smoothCtl.row, exposureCtl.row, viewCtl.row,
         kRes.row, kBoxes.row, kLights.row, kPrecision.row,
         button("Reiniciar acumulación", () => resetAccumulation()),
         hint("Cada fotograma lanza un rayo por píxel y lo sigue por los rebotes. "
-            + "Quedate quieto y la imagen se limpia sola: es el promedio de todas las muestras."),
+            + "Quedate quieto y la imagen se limpia sola: es el promedio de todas las muestras. "
+            + "«Suavizado» reaprovecha el fotograma anterior mientras te movés: bajalo si preferís "
+            + "grano a estela."),
     ]);
     app.addOverlay(settings);
 
@@ -233,8 +275,9 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 + "lo que no está en pantalla.",
         }),
         el("div", { className: "go", textContent: "Hacé clic para entrar" }),
+        el("div", { className: "touch", textContent: "Tocá para entrar · stick izquierdo para moverte, derecho para mirar" }),
         el("div", { className: "keys" }, [
-            el("div", {}, [
+            el("div", { className: "mouse" }, [
                 el("kbd", { textContent: "W" }), el("kbd", { textContent: "A" }),
                 el("kbd", { textContent: "S" }), el("kbd", { textContent: "D" }),
                 document.createTextNode(" caminar · "),
@@ -270,8 +313,9 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         .on("f", () => app.toggleFullscreen())
         .on("r", () => resetAccumulation());
 
-    // Touch: drag anywhere to look, on-screen buttons to walk. Pointer lock is
-    // a mouse idea and does not exist on a phone.
+    // Dragging the canvas also looks around, for a tap-and-swipe that never
+    // touches the sticks. Pointer lock is a mouse idea and does not exist on a
+    // phone, so this is the only way a finger can turn the head.
     let dragging = null;
     canvas.addEventListener("pointerdown", (e) => {
         if (e.pointerType === "mouse") return;
@@ -288,29 +332,47 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         canvas.addEventListener(event, () => { dragging = null; });
     }
 
-    const pad = {
-        up: app.touch.button("adelante", "▲", "round"),
-        down: app.touch.button("atras", "▼", "round"),
-        left: app.touch.button("izq", "◀", "round"),
-        right: app.touch.button("der", "▶", "round"),
-    };
-    app.touch.pedal(pad.up, "w");
-    app.touch.pedal(pad.down, "s");
-    app.touch.pedal(pad.left, "a");
-    app.touch.pedal(pad.right, "d");
-    app.touch.pad("left", [pad.left, pad.right]);
-    app.touch.pad("right", [pad.up, pad.down]);
+    // Two sticks, which is what a first-person game on a phone wants: four
+    // arrow buttons can say "forward" but not "forward and a bit left", and
+    // they cannot say how fast at all.
+    const moveStick = app.touch.stick("left", { label: "MOVER" });
+    const lookStick = app.touch.stick("right", { label: "MIRAR" });
+    // A screen that reports a mouse as well as a touch panel does not match
+    // `pointer: coarse`, so the first real touch shows them anyway.
+    app.stage.addEventListener("touchstart", () => {
+        app.touch.showSticks(true);
+        curtain.classList.add("hide");
+    }, { once: true });
 
     // --- Frame ------------------------------------------------------------
     let fpsAccum = 0;
     let fpsFrames = 0;
 
     app.onUpdate((dt) => {
-        player.update(dt, { keyboard: app.keyboard, solids: level.boxes });
+        // The sticks, when a thumb is on them. The look stick gives a rate in
+        // degrees per second; the move stick gives a direction. Screen y grows
+        // downward, so "up" on a stick is negative and gets flipped once here.
+        if (lookStick.active) {
+            player.turn(-lookStick.x * LOOK_SPEED * dt, -lookStick.y * LOOK_SPEED * dt);
+        }
+        const stickMove = moveStick.active ? { x: moveStick.x, z: -moveStick.y } : null;
+        player.update(dt, { keyboard: app.keyboard, solids: level.boxes, move: stickMove });
+
+        // How far the image moved, as a share of the screen. Rotation is
+        // direct; a step is divided by a room-scale depth, because the same
+        // step swings a near wall across the view and barely stirs a far one.
+        const view = { x: player.position.x, z: player.position.z, yaw: player.yaw, pitch: player.pitch };
+        if (!previousView) previousView = view;
+        const turned = Math.abs(angleGap(view.yaw, previousView.yaw)) * Math.cos(view.pitch * Math.PI / 180)
+            + Math.abs(view.pitch - previousView.pitch);
+        const stepped = Math.hypot(view.x - previousView.x, view.z - previousView.z);
+        shift = turned / CAMERA_FOV
+            + ((stepped / REFERENCE_DEPTH) * 180 / Math.PI) / CAMERA_FOV;
+        previousView = view;
+
         // Any movement at all invalidates every sample taken so far: they were
         // estimates of what a *different* camera saw.
-        moving = player.moved;
-        if (moving) samples = 0;
+        if (shift > 1e-5) samples = 0;
 
         frame += 1;
         fpsAccum += dt;
@@ -349,13 +411,17 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             const up = cross(right, forward);
 
             // Standing still this is a running average, 1/n, which keeps
-            // converging for as long as you stand there. Moving, it is pinned
-            // at a floor: the history then fades over about three frames rather
-            // than being thrown away, and a little ghosting while you walk is
-            // far easier to look at than fresh noise every frame. The floor
-            // also smooths the moment you stop, which would otherwise show one
-            // full-strength noisy frame before the average took over.
-            const blend = moving ? MOVING_BLEND : Math.min(MOVING_BLEND, 1 / (samples + 1));
+            // converging for as long as you stand there. Moving, it is set by
+            // how far the image travelled: a slow pan keeps most of the history
+            // and stays quiet, a flick keeps none of it and comes back sharp
+            // and noisy. `smoothing` is the slider that scales the whole thing,
+            // with 0 meaning "never reuse a frame" for anyone who would rather
+            // have grain than any ghosting at all.
+            const base = shift > 1e-5
+                ? clamp(shift / SNAP, MIN_BLEND, 1)
+                : Math.min(MIN_BLEND, 1 / (samples + 1));
+            const blend = 1 - (1 - base) * smoothing;
+            lastBlend = blend;
 
             const history = targets[read];
             const write = targets[1 - read];
@@ -405,6 +471,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         get traceSize() { return [targets[0].width, targets[0].height]; },
         get precision() { return precision; },
         resetAccumulation, toggleSettings,
+        get shift() { return shift; },
+        get blend() { return lastBlend; },
+        get smoothing() { return smoothing; },
+        set smoothing(v) { smoothing = v; },
+        sticks: null,   // relleno abajo, cuando existen
         get debug() { return debug; },
         set debug(v) { debug = v; resetAccumulation(); },
         get targets() { return targets; },
@@ -422,9 +493,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             return {
                 position: { ...player.position }, yaw: player.yaw, pitch: player.pitch,
                 samples, bounces, boxes: level.boxes.length, lights: lights.length,
+                shift, smoothing,
             };
         },
     };
+    window.raptorSalas.sticks = { move: moveStick, look: lookStick };
 });
 
 // Small vector helpers. Not worth a module: three lines used in one place.

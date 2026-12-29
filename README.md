@@ -1195,7 +1195,10 @@ recorrió un camino desde una lámpara hasta la cámara. De ahí el nombre: *pat
 tracer*.
 
 Mové con **WASD**, mirá con el ratón (hacé clic para capturarlo, **Esc** lo
-suelta), **Tab** abre los ajustes y **F** va a pantalla completa.
+suelta), **Tab** abre los ajustes y **F** va a pantalla completa. En el teléfono
+hay **dos sticks**: el izquierdo camina, el derecho mira. Cuatro botones de
+flecha pueden decir «adelante» pero no «adelante y un poco a la izquierda», y no
+pueden decir a qué velocidad — por eso `TouchPad` ganó un stick analógico.
 
 ### Qué se ve, que un rasterizador no da gratis
 
@@ -1227,9 +1230,20 @@ una imagen limpia en cosa de un segundo** y moverse muestra la basta. Eso no es
 un atajo que esquive el trazado de rayos en tiempo real — es *cómo funciona* el
 trazado de rayos en tiempo real, menos el eliminador de ruido por hardware.
 
-Mientras caminás la mezcla se fija en un suelo (un tercio de cada fotograma es
-nuevo), lo que da un promedio exponencial de unos tres fotogramas: algo de
-estela en vez de ruido crudo, que es mucho más fácil de mirar.
+Cuánta historia se reaprovecha mientras te movés **no depende de si te moviste,
+sino de cuánto se movió la imagen**. La primera versión la fijaba en un tercio
+siempre que hubiera movimiento, y eso estaba mal de una forma que solo se ve
+jugando: girar sobre el sitio emborronaba todo mientras caminar se veía bien. La
+razón es que las dos cosas mueven la imagen cantidades muy distintas — un paso
+desplaza una pared de cuatro metros un grado o dos; un golpe de ratón gira la
+vista treinta. Promediar tres fotogramas es invisible en el primer caso y es una
+estela en el segundo, porque los tres fotogramas no tienen nada en común.
+
+Así que la mezcla sigue el desplazamiento de la imagen: un giro lento conserva
+casi toda la historia y se mantiene limpio, un golpe seco no conserva nada y
+vuelve nítido (y ruidoso). Medido: quieto `1/n`, girando a 20 °/s mezcla 0,26,
+girando a 200 °/s mezcla 1,0. El deslizador **suavizado** escala todo eso, y en
+0 nunca reaprovecha un fotograma, para quien prefiera grano a cualquier estela.
 
 ### Cómo está hecho
 
@@ -1250,6 +1264,7 @@ Tres piezas del framework nacieron aquí:
 | `components/render/RenderTarget` | Dibujar fuera de pantalla, y **leer lo que dibujaste**. Pide float, cae a medio float y por último a bytes, y dice cuál consiguió: promediar mil muestras en 8 bits son mil muestras cuantizadas a 8 bits, y el bandeado no se va nunca. |
 | `components/render/ScreenPass` | Un fragment shader corrido sobre cada píxel, con los uniformes descubiertos del programa ya enlazado en vez de declarados dos veces. |
 | `components/controls/FirstPerson` | Caminar desde dentro: captura del ratón, cabeceo recortado, movimiento normalizado antes de escalar, y colisión eje a eje para deslizarse por una pared en vez de quedarse pegado. |
+| `components/input/TouchPad.stick()` | Un stick analógico: el knob sigue al dedo hasta el borde, captura el puntero (deslizarse fuera del disco sigue dirigiendo en vez de caer a cero a mitad de giro) y tiene zona muerta, porque una cámara que deriva sola es insoportable. |
 
 ### Rendimiento, con honestidad
 

@@ -111,8 +111,15 @@ export default class FirstPerson {
     // Turns the head. `dx`/`dy` are mouse pixels, as a pointer-lock event gives
     // them. Screen y grows downward and looking up is positive, hence the sign.
     look(dx, dy) {
-        this.yaw -= dx * this.sensitivity;
-        this.pitch = clamp(this.pitch - dy * this.sensitivity, -this.maxPitch, this.maxPitch);
+        return this.turn(-dx * this.sensitivity, -dy * this.sensitivity);
+    }
+
+    // The same thing in degrees rather than mouse pixels. A thumbstick produces
+    // a *rate*, not a displacement, so it wants to say "twelve degrees this
+    // frame" without first converting that into imaginary pixels.
+    turn(dYaw, dPitch) {
+        this.yaw += dYaw;
+        this.pitch = clamp(this.pitch + dPitch, -this.maxPitch, this.maxPitch);
         // Kept in (-180, 180] so a readout does not creep to 3600°.
         this.yaw = ((((this.yaw + 180) % 360) + 360) % 360) - 180;
         return this;

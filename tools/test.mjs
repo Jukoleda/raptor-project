@@ -1772,8 +1772,121 @@ suite("salas", async () => {
     ok("y la tecla mueve al jugador de verdad",
         Math.hypot(moving.movido.x, moving.movido.z) > 0.2, JSON.stringify(moving.movido));
 
+    // La mezcla se ajusta a cuánto se movió la *imagen*, no a si se movió el
+    // jugador. La primera versión la fijaba en un tercio mientras hubiera
+    // movimiento, y eso emborronaba girar sobre el sitio mientras caminar se
+    // veía bien: un paso desplaza una pared de cuatro metros un grado o dos, y
+    // un golpe de ratón gira la vista treinta. Promediar tres fotogramas es
+    // invisible en el primer caso y una estela en el segundo.
+    const blends = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        api.debug = 0;
+        const spin = async (dps) => {
+            let stop = false;
+            let last = performance.now();
+            const seen = [];
+            const tick = () => {
+                if (stop) return;
+                const now = performance.now();
+                const dt = Math.min(0.05, (now - last) / 1000);
+                last = now;
+                api.player.turn(dps * dt, 0);
+                seen.push(api.blend);
+                requestAnimationFrame(tick);
+            };
+            requestAnimationFrame(tick);
+            await new Promise((r) => setTimeout(r, 1400));
+            stop = true;
+            const useful = seen.slice(3);
+            return useful.reduce((a, b) => a + b, 0) / useful.length;
+        };
+        const lento = await spin(20);
+        const rapido = await spin(200);
+        api.resetAccumulation();
+        // Lo bastante como para que el promedio 1/n baje por debajo del tope:
+        // con pocas muestras manda MIN_BLEND y la comprobación no diría nada.
+        await new Promise((r) => setTimeout(r, 4500));
+        return { lento, rapido, quieto: api.blend, muestras: api.samples };
+    });
+    ok("girar despacio conserva la historia",
+        blends.lento > 0.05 && blends.lento < 0.45, JSON.stringify(blends));
+    ok("girar rápido la tira entera, que es lo que quita el borrón",
+        blends.rapido > 0.95, JSON.stringify(blends));
+    ok("y parado vuelve a ser un promedio 1/n",
+        blends.quieto < 0.1 && Math.abs(blends.quieto - 1 / (blends.muestras + 1)) < 0.02,
+        JSON.stringify(blends));
+
     ok("salas: sin errores", errors.length === 0, errors.join(" | "));
     await page.close();
+
+    // --- Los dos sticks, en un teléfono ---
+    // Cuatro botones de flecha pueden decir "adelante" pero no "adelante y un
+    // poco a la izquierda", y no pueden decir a qué velocidad.
+    const phone = await open("salas.html", devices["iPhone 12"]);
+    await phone.page.waitForFunction(() => !!window.raptorSalas, { timeout: 25000 });
+    await phone.page.evaluate(() => { window.raptorSalas.setScale(0); window.raptorSalas.bounces = 1; });
+    await phone.page.waitForTimeout(800);
+
+    const placed = await phone.page.evaluate(() => {
+        const stage = document.querySelector("#stage").getBoundingClientRect();
+        return [...document.querySelectorAll(".stick")].map((node) => {
+            const box = node.getBoundingClientRect();
+            const cap = node.querySelector(".cap");
+            return {
+                visible: getComputedStyle(node).display !== "none",
+                dentro: box.left >= stage.left - 1 && box.right <= stage.right + 1
+                    && box.bottom <= stage.bottom + 1 && box.top >= stage.top - 1,
+                // La etiqueta va encima del disco: debajo se cae de la pantalla.
+                capDentro: !cap || cap.getBoundingClientRect().top >= stage.top - 1,
+            };
+        });
+    });
+    ok("en el teléfono hay dos sticks y caben en pantalla",
+        placed.length === 2 && placed.every((p) => p.visible && p.dentro && p.capDentro),
+        JSON.stringify(placed));
+
+    const dragStick = async (selector, dx, dy) => {
+        const box = await phone.page.locator(selector).boundingBox();
+        const cx = box.x + box.width / 2;
+        const cy = box.y + box.height / 2;
+        await phone.page.mouse.move(cx, cy);
+        await phone.page.mouse.down();
+        await phone.page.mouse.move(cx + dx, cy + dy, { steps: 4 });
+        await phone.page.waitForTimeout(700);
+        const now = await phone.page.evaluate(() => ({
+            yaw: window.raptorSalas.player.yaw,
+            pos: { ...window.raptorSalas.player.position },
+            move: { ...window.raptorSalas.sticks.move },
+            look: { ...window.raptorSalas.sticks.look },
+        }));
+        await phone.page.mouse.up();
+        return now;
+    };
+
+    const start = await phone.page.evaluate(() => ({
+        yaw: window.raptorSalas.player.yaw, pos: { ...window.raptorSalas.player.position },
+    }));
+    const looked = await dragStick(".stick.right", 44, 0);
+    ok("el stick derecho gira la cámara",
+        Math.abs(looked.yaw - start.yaw) > 10 && looked.look.x > 0.5,
+        JSON.stringify({ antes: start.yaw, despues: looked.yaw, x: looked.look.x }));
+
+    const walked = await dragStick(".stick.left", 0, -44);
+    ok("el izquierdo camina",
+        Math.hypot(walked.pos.x - start.pos.x, walked.pos.z - start.pos.z) > 0.3 && walked.move.y < -0.5,
+        JSON.stringify({ antes: start.pos, despues: walked.pos, y: walked.move.y }));
+
+    // Soltar tiene que devolverlos a cero, o el jugador camina solo.
+    await phone.page.waitForTimeout(200);
+    const released = await phone.page.evaluate(() => ({
+        move: { ...window.raptorSalas.sticks.move }, look: { ...window.raptorSalas.sticks.look },
+    }));
+    ok("al soltarlos vuelven a cero",
+        released.move.x === 0 && released.move.y === 0 && released.look.x === 0 && released.look.y === 0,
+        JSON.stringify(released));
+
+    ok("salas en el teléfono: sin errores", phone.errors.length === 0, phone.errors.join(" | "));
+    await phone.page.close();
 });
 
 // --- Primera persona ------------------------------------------------------

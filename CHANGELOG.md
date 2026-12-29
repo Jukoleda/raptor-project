@@ -28,9 +28,23 @@ Un mundo 3D que no rasteriza nada.
   ratón, cabeceo recortado antes de la vertical, movimiento normalizado antes de
   escalar (dos teclas no pueden correr más que una) y colisión eje a eje, que es
   lo que hace que te deslices por una pared en vez de quedarte pegado.
+- **`TouchPad.stick()`** — un stick analógico. El knob sigue al dedo hasta el
+  borde y no más allá, captura el puntero (deslizarse fuera del disco sigue
+  dirigiendo en vez de caer a cero a mitad de giro) y tiene zona muerta. Las
+  Salas usa dos: el izquierdo camina, el derecho mira. Solo aparecen donde el
+  puntero es un dedo.
+- **`FirstPerson.turn(dYaw, dPitch)`** — girar en grados y no en píxeles de
+  ratón imaginarios, que es lo que un stick produce.
 - **`components/audio/wavUrl`** se publica también desde el barrel del audio.
 
 ### Corregido
+- **Girar la cámara emborronaba la imagen entera.** La mezcla temporal se fijaba
+  en un tercio siempre que hubiera movimiento, y eso trata igual dos cosas que
+  no lo son: un paso desplaza una pared de cuatro metros un grado o dos, un
+  golpe de ratón gira la vista treinta. Promediar tres fotogramas es invisible
+  en el primer caso y una estela en el segundo. Ahora la mezcla sigue cuánto se
+  movió la **imagen**, así que un giro rápido descarta la historia y vuelve
+  nítido. Hay además un deslizador de suavizado, y en 0 no reaprovecha nada.
 - **El escáner de nombres duplicados del build leía GLSL como JavaScript.** Un
   `const float EPS = 0.002;` en columna 0 dentro de un template literal parece
   una declaración de nivel superior llamada `float`, y el build se negaba a
