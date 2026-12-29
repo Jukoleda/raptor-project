@@ -1685,6 +1685,27 @@ suite("salas", async () => {
         a.lights.length > 0 && a.boxes.some((x) => x.material === level.MATERIAL.MIRROR),
         `${a.lights.length} luces`);
 
+    // --- La rejilla de aceleración, sin navegador ---
+    const gridMod = await import("../salas/grid.js");
+    const g = gridMod.buildGrid(a.boxes, { cells: gridMod.GRID_CELLS });
+    // Ninguna caja puede perderse: o está en alguna celda o está en la lista de
+    // las grandes. Una que no esté en ninguna parte es geometría invisible.
+    const vistas = new Set(g.big);
+    for (let i = 0; i < g.indexData.length; i += 4) {
+        if (i / 4 < g.entries) vistas.add(g.indexData[i]);
+    }
+    ok("la rejilla no pierde ninguna caja",
+        vistas.size === a.boxes.length, `${vistas.size} de ${a.boxes.length}`);
+    ok("ninguna celda pasa del tope del shader",
+        g.biggestCell <= gridMod.MAX_CELL_BOXES, `peor celda ${g.biggestCell} de ${gridMod.MAX_CELL_BOXES}`);
+    ok("y la celda media tiene muchas menos cajas que la escena entera",
+        g.averageCell < a.boxes.length / 8,
+        `${g.averageCell.toFixed(1)} por celda contra ${a.boxes.length} en total`);
+    // El suelo y el techo cubren todo el plano: en la rejilla estarían en cada
+    // celda y se probarían una vez por celda cruzada en vez de una por rayo.
+    ok("las cajas que cubren todo el plano salen de la rejilla",
+        g.bigCount >= 2 && g.bigCount <= gridMod.MAX_BIG_BOXES, `${g.bigCount} grandes`);
+
     // --- La página ---
     const { page, errors } = await open("salas.html");
     await page.waitForFunction(() => !!window.raptorSalas, { timeout: 25000 });
@@ -1725,8 +1746,12 @@ suite("salas", async () => {
     // historia se leía negro —una textura float con filtro lineal sin la
     // extensión que lo permite queda incompleta y se muestrea en negro— el
     // resultado era color/n, y la imagen se oscurecía cuanto más convergía.
-    const oneSample = await measure(5, 1, 2600);      // camino completo, sin mezclar
-    const averaged = await measure(0, 1, 2600);       // el mismo camino, acumulado
+    // Con tres rebotes, no con uno: las luciérnagas —el píxel suelto que vuelve
+    // cien veces más brillante que sus vecinos— nacen de los caminos
+    // indirectos, así que con luz directa sola no hay nada que aplanar y la
+    // comprobación no diría nada.
+    const oneSample = await measure(5, 3, 2600);      // camino completo, sin mezclar
+    const averaged = await measure(0, 3, 2600);       // el mismo camino, acumulado
     const ratio = averaged.mean / oneSample.mean;
     ok("acumular promedia en vez de dividir",
         ratio > 0.8 && ratio < 1.25,
@@ -1815,6 +1840,62 @@ suite("salas", async () => {
     ok("y parado vuelve a ser un promedio 1/n",
         blends.quieto < 0.1 && Math.abs(blends.quieto - 1 / (blends.muestras + 1)) < 0.02,
         JSON.stringify(blends));
+
+    // La rejilla es una optimización, así que la prueba que importa no es que
+    // sea rápida: es que no cambie nada. Los modos 1 y 3 no tienen azar, así
+    // que con rejilla y sin ella tienen que salir idénticos bit a bit.
+    const identical = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        const grab = async (useGrid, mode) => {
+            api.useGrid = useGrid;
+            api.debug = mode;
+            await new Promise((r) => setTimeout(r, 1800));
+            return Array.from(api.readTarget());
+        };
+        const vistas = [[0, 0, 35], [6, 6, -120], [-7, 7, 90], [0, -6, 180]];
+        let peor = 0;
+        for (const [x, z, yaw] of vistas) {
+            api.player.position.x = x;
+            api.player.position.z = z;
+            api.player.yaw = yaw;
+            for (const mode of [1, 3]) {
+                const sin = await grab(false, mode);
+                const con = await grab(true, mode);
+                for (let i = 0; i < sin.length; i++) {
+                    const d = Math.abs(sin[i] - con[i]);
+                    if (d > peor) peor = d;
+                }
+            }
+        }
+        api.useGrid = true;
+        return { peor, vistas: vistas.length };
+    });
+    ok("la rejilla da exactamente la misma imagen que probarlo todo",
+        identical.peor === 0, `mayor diferencia ${identical.peor} en ${identical.vistas} vistas`);
+
+    // Y lo que se gana, medido en cajas probadas por píxel, que no depende del
+    // hardware en que se midió.
+    const costs = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        api.bounces = 3;
+        const cost = async (useGrid) => {
+            api.useGrid = useGrid;
+            api.debug = 6;
+            await new Promise((r) => setTimeout(r, 2400));
+            const px = api.readTarget();
+            let sum = 0;
+            for (let i = 0; i < px.length; i += 4) sum += px[i];
+            return (sum / (px.length / 4)) * 256;   // el canal está escalado a 256
+        };
+        const sin = await cost(false);
+        const con = await cost(true);
+        api.useGrid = true;
+        api.debug = 0;
+        return { sin, con };
+    });
+    ok("la rejilla recorta las cajas probadas por rayo",
+        costs.con < costs.sin / 3,
+        `${costs.sin.toFixed(0)} sin rejilla contra ${costs.con.toFixed(0)} con ella (${(costs.sin / costs.con).toFixed(1)}×)`);
 
     ok("salas: sin errores", errors.length === 0, errors.join(" | "));
     await page.close();

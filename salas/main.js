@@ -28,6 +28,7 @@ import ScreenPass, { dataTexture } from "../components/render/screenPass.js";
 import FirstPerson from "../components/controls/firstPerson.js";
 import { clamp } from "../components/math/angles.js";
 import { buildComplex, packScene, HEIGHT, MATERIAL } from "./level.js";
+import { buildGrid, GRID_CELLS } from "./grid.js";
 import { TRACE_FRAGMENT, PRESENT_FRAGMENT, MAX_LIGHTS } from "./tracer.js";
 
 const STYLES = `
@@ -142,6 +143,31 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     const packed = packScene(level.boxes);
     const sceneTexture = dataTexture(gl, { ...packed, precision: "float" });
 
+    // The acceleration grid: a plan of the building chopped into cells, so a
+    // ray tests the few boxes in the cells it actually crosses instead of all
+    // of them. Two textures: the per-cell (start, count) and the flat list of
+    // box indices they point into.
+    let grid = null;
+    let cellTexture = null;
+    let indexTexture = null;
+
+    // Rebuildable, so the resolution can be swept without reloading. Finer
+    // cells hold fewer boxes but take more steps to cross, and where that
+    // trades off is a question for measurement rather than for taste.
+    function makeGrid(cells) {
+        if (cellTexture) gl.deleteTexture(cellTexture);
+        if (indexTexture) gl.deleteTexture(indexTexture);
+        grid = buildGrid(level.boxes, { cells });
+        cellTexture = dataTexture(gl, {
+            width: grid.cellWidth, height: grid.cellHeight, data: grid.cellData, precision: "float",
+        });
+        indexTexture = dataTexture(gl, {
+            width: grid.indexWidth, height: grid.indexHeight, data: grid.indexData, precision: "float",
+        });
+        return grid;
+    }
+    makeGrid(GRID_CELLS);
+
     // Lights travel as uniforms rather than in the scene texture: there are at
     // most a handful and the shader needs them as a list it can pick from, not
     // as boxes it would have to search for.
@@ -172,6 +198,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     let bounces = 3;
     let exposure = 1.0;
     let debug = 0;
+    let useGrid = true;
     let samples = 0;
     let shift = 1;            // cuánto se movió la imagen este fotograma
     let smoothing = 1;        // 0 = sin suavizado al mover, 1 = todo el que haya
@@ -211,6 +238,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     ]));
 
     const kRes = kv("Resolución de trazado");
+    const kGrid = kv("Rejilla");
     const kBoxes = kv("Cajas en escena");
     const kLights = kv("Luces");
     const kPrecision = kv("Acumulador");
@@ -247,12 +275,14 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         [2, "Albedo"],
         [3, "Distancia"],
         [4, "Solo luz directa"],
+        [6, "Coste (cajas probadas)"],
     ], { value: 0, apply: (v) => { debug = +v; resetAccumulation(); } });
 
     const settings = el("div", { className: "settings" }, [
         el("h2", { textContent: "Trazado de rayos" }),
         scaleCtl.row, bounceCtl.row, smoothCtl.row, exposureCtl.row, viewCtl.row,
-        kRes.row, kBoxes.row, kLights.row, kPrecision.row,
+        kRes.row, kBoxes.row, kLights.row, kGrid.row, kPrecision.row,
+        button("Rejilla de aceleración: activada", () => toggleGrid()),
         button("Reiniciar acumulación", () => resetAccumulation()),
         hint("Cada fotograma lanza un rayo por píxel y lo sigue por los rebotes. "
             + "Quedate quieto y la imagen se limpia sola: es el promedio de todas las muestras. "
@@ -296,7 +326,17 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         settings.classList.toggle("show", on);
     }
 
+    function toggleGrid(on = !useGrid) {
+        useGrid = on;
+        // The button is the second-to-last child of the settings card; find it
+        // by what it says rather than by counting.
+        const label = settings.querySelector("button");
+        if (label) label.textContent = `Rejilla de aceleración: ${useGrid ? "activada" : "apagada"}`;
+        resetAccumulation();
+    }
+
     function refreshStats() {
+        kGrid.v.textContent = `${grid.cells}×${grid.cells} · ${grid.averageCell.toFixed(1)}/celda + ${grid.bigCount}`;
         kRes.v.textContent = `${traceWidth()} × ${traceHeight()}`;
         kBoxes.v.textContent = String(level.boxes.length);
         kLights.v.textContent = String(lights.length);
@@ -437,6 +477,15 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 uScene: sceneTexture,
                 uSceneSize: [packed.width, packed.height],
                 uBoxCount: level.boxes.length,
+                uCells: cellTexture,
+                uIndices: indexTexture,
+                uGridOrigin: [grid.origin.x, grid.origin.z],
+                uGridDims: [grid.cells, grid.cells],
+                uCellSize: grid.cellSize,
+                uIndexDims: [grid.indexWidth, grid.indexHeight],
+                uUseGrid: useGrid ? 1 : 0,
+                uBigBoxes: grid.bigData,
+                uBigCount: grid.bigCount,
                 uLightMin: lightMin,
                 uLightMax: lightMax,
                 uLightColor: lightColor,
@@ -470,7 +519,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         setScale: (i) => { scaleIndex = i; makeTargets(); refreshStats(); },
         get traceSize() { return [targets[0].width, targets[0].height]; },
         get precision() { return precision; },
-        resetAccumulation, toggleSettings,
+        resetAccumulation, toggleSettings, toggleGrid,
+        get grid() { return grid; },
+        setGrid(cells) { makeGrid(cells); refreshStats(); resetAccumulation(); return grid; },
+        get useGrid() { return useGrid; },
+        set useGrid(v) { useGrid = !!v; resetAccumulation(); },
         get shift() { return shift; },
         get blend() { return lastBlend; },
         get smoothing() { return smoothing; },

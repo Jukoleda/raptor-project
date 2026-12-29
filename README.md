@@ -1249,9 +1249,55 @@ girando a 200 °/s mezcla 1,0. El deslizador **suavizado** escala todo eso, y en
 
 Todo se traza contra **cajas alineadas a los ejes** con el método de las
 rebanadas, que es exacto y cuesta unas veinte operaciones. Un edificio son
-cajas, así que no hay malla, ni BVH, ni un solo test de triángulo. El paso
-siguiente obvio, si el edificio creciera, es una rejilla o un BVH: ahora mismo
-cada rayo prueba todas las cajas.
+cajas, así que no hay malla, ni BVH, ni un solo test de triángulo.
+
+### La rejilla de aceleración
+
+La primera versión probaba las 59 cajas con cada rayo, para el rayo primario y
+otra vez para cada rayo de sombra en cada rebote. Es lo más simple que funciona
+y escala de la peor manera: duplicá el edificio y duplicás el coste de cada
+píxel, esté la otra mitad delante o detrás.
+
+El arreglo es el más viejo del trazado de rayos. Partir el mundo en celdas,
+anotar qué cajas toca cada una, y recorrer el rayo celda por celda con un
+**DDA** —el mismo algoritmo de Bresenham, pero avanzando por celdas— probando
+solo lo que hay en la celda en la que estás. En cuanto el impacto más cercano
+cae **dentro** de la celda actual, nada de una celda posterior puede estar más
+cerca, y se para.
+
+Rejilla y no BVH porque **el edificio ya es una rejilla**: salas en retícula,
+paredes sobre las líneas. Una estructura que calca los datos no cuesta nada de
+construir, no tiene árbol que descender, y recorrerla son doce líneas de
+aritmética sin pila — lo cual importa, porque GLSL ES 1.0 no tiene recursión ni
+arrays dinámicos con los que fingir una.
+
+Un detalle que una rejilla plana resuelve mal: el suelo y el techo son losas
+únicas que cubren todo el complejo, así que caen en **todas** las celdas y un
+rayo que cruza tres las prueba tres veces. Eran la mitad de lo que había en cada
+celda. Por eso una caja cuya huella cubre casi toda la rejilla se saca a una
+lista corta que se prueba **una vez por rayo**, antes de empezar a caminar.
+
+Medido, con 3 rebotes y 5 luces:
+
+| | cajas probadas por píxel | fps (SwiftShader) |
+| --- | --- | --- |
+| Sin rejilla | 398 | 16,1 |
+| 4×4 | 130 | 19,1 |
+| 6×6 | 125 | 20,1 |
+| **8×8** | **67** | **26,8** |
+| 10×10 | 71 | 25,9 |
+| 12×12 | 75 | 24,5 |
+
+**5,9× menos cajas probadas.** Más fino de 8×8 y los pasos del DDA se comen lo
+que ahorran las celdas más vacías. Las cajas probadas por píxel son la cifra que
+vale: no dependen del hardware en que se midió, y los fps de ahí salen de un
+rasterizador por software.
+
+Y la comprobación que de verdad importa de una optimización: **no cambia la
+imagen**. Las vistas de normales y de distancia no tienen azar, así que con
+rejilla y sin ella tienen que salir idénticas bit a bit — se comprueba desde
+cuatro posiciones y ángulos en la suite. El botón de los ajustes la apaga, para
+que la ganancia se pueda ver en vez de creerla.
 
 El edificio viaja a la GPU **como una textura**, no como uniformes:
 `MAX_FRAGMENT_UNIFORM_VECTORS` es 4096 en un escritorio y puede ser 224 en un

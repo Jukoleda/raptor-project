@@ -37,7 +37,24 @@ Un mundo 3D que no rasteriza nada.
   ratón imaginarios, que es lo que un stick produce.
 - **`components/audio/wavUrl`** se publica también desde el barrel del audio.
 
+- **Rejilla de aceleración** (`salas/grid.js`) — antes cada rayo probaba las 59
+  cajas, para el rayo primario y otra vez por cada rayo de sombra en cada
+  rebote. Ahora el mundo está partido en celdas y el rayo las recorre con un
+  DDA, probando solo lo que hay en la celda en la que está y parando en cuanto
+  el impacto más cercano cae dentro de ella. Las cajas que cubren casi todo el
+  plano —el suelo y el techo— se sacan a una lista aparte que se prueba una vez
+  por rayo y no una por celda cruzada. **398 → 67 cajas probadas por píxel,
+  5,9× menos**; 8×8 celdas resultó ser el óptimo medido. Se puede apagar desde
+  los ajustes, porque una mejora que no se puede desactivar es una mejora que
+  hay que creerse.
+- **Vista de coste** en el selector de vistas: cuántas cajas costó cada píxel.
+
 ### Corregido
+- **Los modos de depuración 5 y 6 no hacían lo que decía su etiqueta.** El
+  bloque que atiende las vistas de un solo impacto los capturaba antes de
+  trazar el camino completo, así que «sin acumular» mostraba luz directa y la
+  vista de coste medía un rayo en vez de todo el camino. Las dos cosas se veían
+  plausibles y ninguna era lo anunciado.
 - **Girar la cámara emborronaba la imagen entera.** La mezcla temporal se fijaba
   en un tercio siempre que hubiera movimiento, y eso trata igual dos cosas que
   no lo son: un paso desplaza una pared de cuatro metros un grado o dos, un

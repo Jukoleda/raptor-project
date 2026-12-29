@@ -40,6 +40,7 @@
 // level's to choose — it is a budget on the building, not on the shader — so it
 // comes from there rather than being declared twice and drifting.
 import { MAX_BOXES } from "./level.js";
+import { MAX_CELL_BOXES, MAX_CELL_STEPS, MAX_BIG_BOXES } from "./grid.js";
 
 export const MAX_LIGHTS = 8;
 export const MAX_BOUNCES = 6;
@@ -61,6 +62,21 @@ uniform sampler2D uScene;      // 4 texels per box: min+mat, max, albedo, emissi
 uniform vec2  uSceneSize;
 uniform float uBoxCount;
 
+// The acceleration grid: a plan of the building chopped into square cells, one
+// texel per cell saying where that cell's list of boxes starts and how long it
+// is, plus the flat list those point into.
+uniform sampler2D uCells;
+uniform sampler2D uIndices;
+uniform vec2  uGridOrigin;
+uniform vec2  uGridDims;
+uniform float uCellSize;
+uniform vec2  uIndexDims;
+uniform float uUseGrid;        // 0 = probar todas las cajas, para comparar
+// Boxes too big for the grid to sort — the floor and the ceiling — tested once
+// per ray rather than once per cell crossed.
+uniform float uBigBoxes[${MAX_BIG_BOXES}];
+uniform float uBigCount;
+
 uniform vec3  uLightMin[${MAX_LIGHTS}];
 uniform vec3  uLightMax[${MAX_LIGHTS}];
 uniform vec3  uLightColor[${MAX_LIGHTS}];
@@ -71,7 +87,7 @@ uniform float uBlend;          // 1 = replace, 1/n = running average
 uniform float uFrame;
 uniform float uBounces;
 uniform vec3  uSky;
-// 0 off, 1 face normal, 2 albedo, 3 distance, 4 direct light only. A ray tracer
+// 0 off, 1 face normal, 2 albedo, 3 distance, 4 direct light only, 6 cost. A ray tracer
 // that comes out black has a dozen plausible causes and they all look the same;
 // being able to ask "what did the ray hit" separates geometry from shading in
 // one frame.
@@ -133,33 +149,128 @@ vec3 faceNormal(vec3 lo, vec3 rd) {
     return -sign(rd) * pick;
 }
 
-// Nearest hit in the whole building. Only the geometry is read inside the loop
-// — two texels a box — and the surface it belongs to is fetched once, after,
-// for the box that won. Reading all four per box would nearly double the
-// texture traffic of the heaviest loop in the shader to answer a question about
-// boxes the ray missed.
-bool traceScene(vec3 ro, vec3 rd, out float bestT, out vec3 normal,
-                out vec3 albedo, out vec3 emissive, out float material) {
-    vec3 invDir = 1.0 / rd;
-    bestT = INF;
-    float bestRow = -1.0;
-    vec3 bestLo = vec3(0.0);
+// Box tests spent on this pixel. Only read by the cost view, but counted
+// always: a counter that is only correct when you are looking at it is a
+// counter that lies the first time you need it.
+float gTests;
 
-    for (int i = 0; i < ${MAX_BOXES}; i++) {
-        if (float(i) >= uBoxCount) break;
-        float row = float(i);
+float boxIndexAt(float slot) {
+    float width = uIndexDims.x;
+    return texture2D(uIndices, vec2(
+        (mod(slot, width) + 0.5) / width,
+        (floor(slot / width) + 0.5) / uIndexDims.y)).r;
+}
+
+vec2 cellListAt(vec2 cell) {
+    return texture2D(uCells, vec2(
+        (cell.x + 0.5) / uGridDims.x,
+        (cell.y + 0.5) / uGridDims.y)).rg;
+}
+
+// One traversal for both questions a ray asks. The anyHit flag is the
+// difference between "what is the nearest thing" and "is there anything at
+// all", and a shadow ray only ever asks the second, so it stops at the first
+// wall instead of sorting the rest of the building.
+//
+// With the grid off it is the old loop over every box, kept so the two can be
+// compared at run time — a speedup you cannot switch off is a speedup you are
+// taking on trust.
+bool traverse(vec3 ro, vec3 rd, float maxDist, bool anyHit,
+              out float bestT, out vec3 bestLo, out float bestRow) {
+    vec3 invDir = 1.0 / rd;
+    bestT = maxDist;
+    bestRow = -1.0;
+    bestLo = vec3(0.0);
+
+    if (uUseGrid < 0.5) {
+        for (int i = 0; i < ${MAX_BOXES}; i++) {
+            if (float(i) >= uBoxCount) break;
+            float row = float(i);
+            vec4 a = sceneTexel(row, 0.0);
+            vec4 b = sceneTexel(row, 1.0);
+            gTests += 1.0;
+            float tNear;
+            vec3 lo;
+            if (!slab(ro, invDir, a.xyz, b.xyz, tNear, lo)) continue;
+            if (tNear <= EPS || tNear >= bestT) continue;
+            bestT = tNear; bestRow = row; bestLo = lo;
+            if (anyHit) return true;
+        }
+        return bestRow >= 0.0;
+    }
+
+    // The few boxes that span most of the plan, paid for once. Leaving them in
+    // the grid meant testing the floor again in every cell the ray crossed.
+    for (int i = 0; i < ${MAX_BIG_BOXES}; i++) {
+        if (float(i) >= uBigCount) break;
+        float row = uBigBoxes[i];
         vec4 a = sceneTexel(row, 0.0);
         vec4 b = sceneTexel(row, 1.0);
+        gTests += 1.0;
         float tNear;
         vec3 lo;
         if (!slab(ro, invDir, a.xyz, b.xyz, tNear, lo)) continue;
         if (tNear <= EPS || tNear >= bestT) continue;
-        bestT = tNear;
-        bestRow = row;
-        bestLo = lo;
+        bestT = tNear; bestRow = row; bestLo = lo;
+        if (anyHit) return true;
     }
 
-    if (bestRow < 0.0) return false;
+    // --- DDA through the grid ---
+    // A component of exactly zero would make the step along that axis infinite
+    // and the cell index walk off in a direction the ray is not going; nudging
+    // it keeps the arithmetic finite and the answer the same.
+    vec2 dir = rd.xz;
+    if (abs(dir.x) < 1.0e-7) dir.x = 1.0e-7;
+    if (abs(dir.y) < 1.0e-7) dir.y = 1.0e-7;
+
+    vec2 local = ro.xz - uGridOrigin;
+    vec2 cell = floor(local / uCellSize);
+    vec2 stepDir = sign(dir);
+    vec2 invDir2 = 1.0 / dir;
+    // Distance along the ray to the next cell boundary on each axis, and how
+    // much further each later one is.
+    vec2 tMax = (((cell + max(stepDir, 0.0)) * uCellSize) - local) * invDir2;
+    vec2 tDelta = abs(vec2(uCellSize) * invDir2);
+
+    for (int step = 0; step < ${MAX_CELL_STEPS}; step++) {
+        if (cell.x < 0.0 || cell.y < 0.0 || cell.x >= uGridDims.x || cell.y >= uGridDims.y) break;
+
+        float tExit = min(tMax.x, tMax.y);
+        vec2 list = cellListAt(cell);
+
+        for (int k = 0; k < ${MAX_CELL_BOXES}; k++) {
+            if (float(k) >= list.y) break;
+            float row = boxIndexAt(list.x + float(k));
+            vec4 a = sceneTexel(row, 0.0);
+            vec4 b = sceneTexel(row, 1.0);
+            gTests += 1.0;
+            float tNear;
+            vec3 lo;
+            if (!slab(ro, invDir, a.xyz, b.xyz, tNear, lo)) continue;
+            if (tNear <= EPS || tNear >= bestT) continue;
+            bestT = tNear; bestRow = row; bestLo = lo;
+            if (anyHit) return true;
+        }
+
+        // The whole point: once the nearest hit so far lies inside the cell we
+        // are standing in, nothing in a cell further along the ray can beat it.
+        if (bestRow >= 0.0 && bestT <= tExit) break;
+        if (tExit >= maxDist) break;
+
+        if (tMax.x < tMax.y) { cell.x += stepDir.x; tMax.x += tDelta.x; }
+        else { cell.y += stepDir.y; tMax.y += tDelta.y; }
+    }
+    return bestRow >= 0.0;
+}
+
+// Nearest hit, with the surface it belongs to. Only the geometry is read while
+// searching — two texels a box — and the material is fetched once, after, for
+// the box that won.
+bool traceScene(vec3 ro, vec3 rd, out float bestT, out vec3 normal,
+                out vec3 albedo, out vec3 emissive, out float material) {
+    vec3 bestLo;
+    float bestRow;
+    if (!traverse(ro, rd, INF, false, bestT, bestLo, bestRow)) return false;
     normal = faceNormal(bestLo, rd);
     material = sceneTexel(bestRow, 0.0).w;
     albedo = sceneTexel(bestRow, 2.0).rgb;
@@ -167,21 +278,12 @@ bool traceScene(vec3 ro, vec3 rd, out float bestT, out vec3 normal,
     return true;
 }
 
-// A shadow ray only has to answer yes or no, so it stops at the first thing in
-// the way instead of looking for the nearest.
+// A shadow ray only has to answer yes or no.
 bool occluded(vec3 ro, vec3 rd, float maxDist) {
-    vec3 invDir = 1.0 / rd;
-    for (int i = 0; i < ${MAX_BOXES}; i++) {
-        if (float(i) >= uBoxCount) break;
-        float row = float(i);
-        vec4 a = sceneTexel(row, 0.0);
-        vec4 b = sceneTexel(row, 1.0);
-        float tNear;
-        vec3 lo;
-        if (!slab(ro, invDir, a.xyz, b.xyz, tNear, lo)) continue;
-        if (tNear > EPS && tNear < maxDist) return true;
-    }
-    return false;
+    float t;
+    vec3 lo;
+    float row;
+    return traverse(ro, rd, maxDist, true, t, lo, row);
 }
 
 // --- Sampling -------------------------------------------------------------
@@ -305,8 +407,15 @@ vec3 debugView(vec3 ro, vec3 rd) {
 
 void main() {
     gSeed = hash12(gl_FragCoord.xy) * 443.0 + uFrame * 7.919;
+    gTests = 0.0;
 
-    if (uDebug > 0.5) {
+    // Only the views that answer a question about a *single* hit return here.
+    // Modes 5 and 6 are about the whole path, so they have to wait until it has
+    // been traced — catching them in this block was a bug of mine that made the
+    // cost view report the cost of one ray and the unaccumulated view report
+    // direct light, both of which looked plausible and neither of which was
+    // what the label said.
+    if (uDebug > 0.5 && uDebug < 4.5) {
         vec2 dndc = (gl_FragCoord.xy / uResolution) * 2.0 - 1.0;
         vec3 drd = normalize(uCamForward
             + uCamRight * (dndc.x * uTanHalfFov * uAspect)
@@ -326,6 +435,17 @@ void main() {
         + uCamUp * (ndc.y * uTanHalfFov));
 
     vec3 colour = trace(uCamPos, rd);
+
+    // Mode 6: what the pixel cost, as box tests over the whole path — primary
+    // ray, bounces and shadow rays. Scaled so that white is 256 tests, which
+    // also makes the number readable back out of the buffer by multiplying.
+    // This is the one measurement of the grid that does not depend on what
+    // hardware it ran on.
+    if (uDebug > 5.5) {
+        float cost = gTests / 256.0;
+        gl_FragColor = vec4(cost, cost, cost, 1.0);
+        return;
+    }
 
     // Mode 5: the full path, but written straight out without averaging. It is
     // the one thing that separates "the tracer is wrong" from "the accumulation

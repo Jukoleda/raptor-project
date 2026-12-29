@@ -6,7 +6,7 @@
     <title>Las Salas — trazado de rayos en tiempo real</title>
     <!--
         GENERATED FILE — do not edit by hand.
-        Source: components/render/projection.js, components/render/screen.js, components/camera.js, components/raptorEngine.js, components/ui/dom.js, components/ui/fullscreen.js, components/ui/loadingScreen.js, components/scenes/sceneManager.js, components/input/keyboard.js, components/input/touchpad.js, components/render/texture.js, components/assets/assets.js, components/audio/mixer.js, components/math/angles.js, components/render3d/camera3d.js, components/app.js, components/ui/index.js, components/render/renderTarget.js, components/render/screenPass.js, components/controls/firstPerson.js, components/math/random.js, salas/level.js, salas/tracer.js, salas/main.js + vendor/gl-matrix-min.js
+        Source: components/render/projection.js, components/render/screen.js, components/camera.js, components/raptorEngine.js, components/ui/dom.js, components/ui/fullscreen.js, components/ui/loadingScreen.js, components/scenes/sceneManager.js, components/input/keyboard.js, components/input/touchpad.js, components/render/texture.js, components/assets/assets.js, components/audio/mixer.js, components/math/angles.js, components/render3d/camera3d.js, components/app.js, components/ui/index.js, components/render/renderTarget.js, components/render/screenPass.js, components/controls/firstPerson.js, components/math/random.js, salas/level.js, salas/grid.js, salas/tracer.js, salas/main.js + vendor/gl-matrix-min.js
         Regenerate with: node tools/build.mjs
         This file is fully self-contained: open it directly in any browser.
     -->
@@ -3497,6 +3497,142 @@ function packScene(boxes) {
     return { data, width: TEXELS_PER_BOX, height: boxes.length };
 }
 
+// ===== salas/grid.js =====
+// A uniform grid over the building, so a ray stops testing walls it is nowhere
+// near.
+//
+// Before this, every ray tested every box — all 59 of them, for the primary ray
+// and again for each shadow ray at each bounce. That is the simplest thing that
+// works and it is quadratic in the worst way: double the building and you
+// double the cost of every pixel, whether or not the new half is behind you.
+//
+// The fix is the oldest one in ray tracing. Chop the world into cells, write
+// down which boxes touch which cell, and then walk the ray cell by cell with a
+// DDA — the same line-stepping algorithm Bresenham used for pixels — testing
+// only what is in the cell you are currently in. The moment the nearest hit so
+// far is inside the current cell, nothing in a later cell can be nearer, so you
+// stop.
+//
+// Why a grid and not a BVH: the building is *already* a grid. Rooms on a
+// lattice, walls on the lattice lines. A structure that matches the data costs
+// nothing to build, has no tree to descend, and its traversal is a dozen lines
+// of arithmetic with no stack — which matters, because GLSL ES 1.0 has no
+// recursion and no dynamic arrays to fake one with.
+//
+// One wrinkle a plain grid handles badly, and this one does not. The floor and
+// the ceiling are each a single slab covering the whole complex, so they land
+// in *every* cell: a ray crossing three cells tests them three times, and they
+// were half of everything a cell held. Splitting them per room does not help —
+// one tile in each of its cells is the same one box per cell.
+//
+// So a box whose footprint covers most of the grid is pulled out into a short
+// list tested once per ray, before the walk starts. That is the usual two-level
+// answer, and here it takes the average cell from 4.3 boxes to 2.4.
+
+// Cells across the complex, per axis. Finer cells hold fewer boxes but take
+// more steps to cross; this came out of measuring, not taste — see the README.
+const GRID_CELLS = 8;
+
+// Ceilings the shader's loops need as compile-time constants. Both are checked
+// when the grid is built, so going over shows up as a clear error rather than
+// as the far half of a room quietly missing.
+// Kept tight on purpose. These bound the shader's inner loops, and their
+// product is how many box tests the compiler must be prepared to emit — some
+// WebGL 1 drivers unroll a constant-bounded loop rather than branch, and a
+// 48×28 version is 1344 unrolled slab tests in one shader.
+const MAX_CELL_BOXES = 16;
+const MAX_CELL_STEPS = 24;
+
+// Boxes too big for the grid to sort usefully, tested once per ray instead of
+// once per cell. Few by nature: a building has a floor and a ceiling.
+const MAX_BIG_BOXES = 8;
+
+// Builds the grid for a list of boxes. Pure: no GL, no textures, just numbers,
+// which is why it can be tested without a browser.
+function buildGrid(boxes, { cells = GRID_CELLS, margin = 0.5, bigShare = 0.4 } = {}) {
+    // The grid has to cover everything, including the outer walls.
+    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    for (const b of boxes) {
+        minX = Math.min(minX, b.min.x); maxX = Math.max(maxX, b.max.x);
+        minZ = Math.min(minZ, b.min.z); maxZ = Math.max(maxZ, b.max.z);
+    }
+    minX -= margin; minZ -= margin;
+    maxX += margin; maxZ += margin;
+
+    // Square cells, so one `cellSize` drives the whole traversal and the DDA
+    // does not need a per-axis size.
+    const cellSize = Math.max(maxX - minX, maxZ - minZ) / cells;
+    const origin = { x: minX, z: minZ };
+
+    const buckets = Array.from({ length: cells * cells }, () => []);
+    const clampCell = (v) => Math.max(0, Math.min(cells - 1, v));
+    const big = [];
+
+    boxes.forEach((box, index) => {
+        // The cells the box's footprint overlaps. Only XZ: the grid is a plan
+        // of the building, and a ray going up through a cell meets the same
+        // walls as one going along it.
+        const c0 = clampCell(Math.floor((box.min.x - origin.x) / cellSize));
+        const c1 = clampCell(Math.floor((box.max.x - origin.x) / cellSize));
+        const r0 = clampCell(Math.floor((box.min.z - origin.z) / cellSize));
+        const r1 = clampCell(Math.floor((box.max.z - origin.z) / cellSize));
+
+        // A box across most of the plan sorts nothing: it would be in nearly
+        // every cell, so a ray would test it once per cell it crossed instead
+        // of once. Those go in the short list that is tested once per ray.
+        const covered = (c1 - c0 + 1) * (r1 - r0 + 1);
+        if (covered >= bigShare * cells * cells && big.length < MAX_BIG_BOXES) {
+            big.push(index);
+            return;
+        }
+        for (let r = r0; r <= r1; r++) {
+            for (let c = c0; c <= c1; c++) buckets[r * cells + c].push(index);
+        }
+    });
+
+    const biggest = buckets.reduce((most, list) => Math.max(most, list.length), 0);
+    if (biggest > MAX_CELL_BOXES) {
+        throw new Error(`Las Salas: una celda de la rejilla tiene ${biggest} cajas y el trazador admite ${MAX_CELL_BOXES}`);
+    }
+
+    // Two textures: one cell per texel saying where its list starts and how
+    // long it is, and one flat list of box indices they point into.
+    const cellData = new Float32Array(cells * cells * 4);
+    const indices = [];
+    buckets.forEach((list, i) => {
+        cellData[i * 4 + 0] = indices.length;
+        cellData[i * 4 + 1] = list.length;
+        for (const index of list) indices.push(index);
+    });
+
+    // The index list travels as a 2D texture because a 1D one does not exist;
+    // the width is arbitrary and only has to stay under MAX_TEXTURE_SIZE.
+    const indexWidth = Math.min(64, Math.max(1, indices.length));
+    const indexHeight = Math.max(1, Math.ceil(indices.length / indexWidth));
+    const indexData = new Float32Array(indexWidth * indexHeight * 4);
+    indices.forEach((value, i) => { indexData[i * 4] = value; });
+
+    // The big list travels as a uniform array: a handful of floats needs no
+    // texture, and a uniform array can be walked by a loop counter, which is
+    // all GLSL ES 1.0 allows anyway.
+    const bigData = new Float32Array(MAX_BIG_BOXES);
+    big.forEach((index, i) => { bigData[i] = index; });
+
+    const occupancy = indices.length / (cells * cells);
+    return {
+        cells, cellSize, origin,
+        big, bigData, bigCount: big.length,
+        cellData, cellWidth: cells, cellHeight: cells,
+        indexData, indexWidth, indexHeight,
+        entries: indices.length,
+        biggestCell: biggest,
+        // What the grid is worth, before a single ray is fired: the average
+        // cell holds this many boxes instead of all of them, plus the few in
+        // the big list that every ray pays for once.
+        averageCell: occupancy,
+    };
+}
+
 // ===== salas/tracer.js =====
 // Las Salas — the renderer. This is the part that answers "ray tracing".
 //
@@ -3540,6 +3676,7 @@ function packScene(boxes) {
 // level's to choose — it is a budget on the building, not on the shader — so it
 // comes from there rather than being declared twice and drifting.
 
+
 const MAX_LIGHTS = 8;
 const MAX_BOUNCES = 6;
 
@@ -3560,6 +3697,21 @@ uniform sampler2D uScene;      // 4 texels per box: min+mat, max, albedo, emissi
 uniform vec2  uSceneSize;
 uniform float uBoxCount;
 
+// The acceleration grid: a plan of the building chopped into square cells, one
+// texel per cell saying where that cell's list of boxes starts and how long it
+// is, plus the flat list those point into.
+uniform sampler2D uCells;
+uniform sampler2D uIndices;
+uniform vec2  uGridOrigin;
+uniform vec2  uGridDims;
+uniform float uCellSize;
+uniform vec2  uIndexDims;
+uniform float uUseGrid;        // 0 = probar todas las cajas, para comparar
+// Boxes too big for the grid to sort — the floor and the ceiling — tested once
+// per ray rather than once per cell crossed.
+uniform float uBigBoxes[${MAX_BIG_BOXES}];
+uniform float uBigCount;
+
 uniform vec3  uLightMin[${MAX_LIGHTS}];
 uniform vec3  uLightMax[${MAX_LIGHTS}];
 uniform vec3  uLightColor[${MAX_LIGHTS}];
@@ -3570,7 +3722,7 @@ uniform float uBlend;          // 1 = replace, 1/n = running average
 uniform float uFrame;
 uniform float uBounces;
 uniform vec3  uSky;
-// 0 off, 1 face normal, 2 albedo, 3 distance, 4 direct light only. A ray tracer
+// 0 off, 1 face normal, 2 albedo, 3 distance, 4 direct light only, 6 cost. A ray tracer
 // that comes out black has a dozen plausible causes and they all look the same;
 // being able to ask "what did the ray hit" separates geometry from shading in
 // one frame.
@@ -3632,33 +3784,128 @@ vec3 faceNormal(vec3 lo, vec3 rd) {
     return -sign(rd) * pick;
 }
 
-// Nearest hit in the whole building. Only the geometry is read inside the loop
-// — two texels a box — and the surface it belongs to is fetched once, after,
-// for the box that won. Reading all four per box would nearly double the
-// texture traffic of the heaviest loop in the shader to answer a question about
-// boxes the ray missed.
-bool traceScene(vec3 ro, vec3 rd, out float bestT, out vec3 normal,
-                out vec3 albedo, out vec3 emissive, out float material) {
-    vec3 invDir = 1.0 / rd;
-    bestT = INF;
-    float bestRow = -1.0;
-    vec3 bestLo = vec3(0.0);
+// Box tests spent on this pixel. Only read by the cost view, but counted
+// always: a counter that is only correct when you are looking at it is a
+// counter that lies the first time you need it.
+float gTests;
 
-    for (int i = 0; i < ${MAX_BOXES}; i++) {
-        if (float(i) >= uBoxCount) break;
-        float row = float(i);
+float boxIndexAt(float slot) {
+    float width = uIndexDims.x;
+    return texture2D(uIndices, vec2(
+        (mod(slot, width) + 0.5) / width,
+        (floor(slot / width) + 0.5) / uIndexDims.y)).r;
+}
+
+vec2 cellListAt(vec2 cell) {
+    return texture2D(uCells, vec2(
+        (cell.x + 0.5) / uGridDims.x,
+        (cell.y + 0.5) / uGridDims.y)).rg;
+}
+
+// One traversal for both questions a ray asks. The anyHit flag is the
+// difference between "what is the nearest thing" and "is there anything at
+// all", and a shadow ray only ever asks the second, so it stops at the first
+// wall instead of sorting the rest of the building.
+//
+// With the grid off it is the old loop over every box, kept so the two can be
+// compared at run time — a speedup you cannot switch off is a speedup you are
+// taking on trust.
+bool traverse(vec3 ro, vec3 rd, float maxDist, bool anyHit,
+              out float bestT, out vec3 bestLo, out float bestRow) {
+    vec3 invDir = 1.0 / rd;
+    bestT = maxDist;
+    bestRow = -1.0;
+    bestLo = vec3(0.0);
+
+    if (uUseGrid < 0.5) {
+        for (int i = 0; i < ${MAX_BOXES}; i++) {
+            if (float(i) >= uBoxCount) break;
+            float row = float(i);
+            vec4 a = sceneTexel(row, 0.0);
+            vec4 b = sceneTexel(row, 1.0);
+            gTests += 1.0;
+            float tNear;
+            vec3 lo;
+            if (!slab(ro, invDir, a.xyz, b.xyz, tNear, lo)) continue;
+            if (tNear <= EPS || tNear >= bestT) continue;
+            bestT = tNear; bestRow = row; bestLo = lo;
+            if (anyHit) return true;
+        }
+        return bestRow >= 0.0;
+    }
+
+    // The few boxes that span most of the plan, paid for once. Leaving them in
+    // the grid meant testing the floor again in every cell the ray crossed.
+    for (int i = 0; i < ${MAX_BIG_BOXES}; i++) {
+        if (float(i) >= uBigCount) break;
+        float row = uBigBoxes[i];
         vec4 a = sceneTexel(row, 0.0);
         vec4 b = sceneTexel(row, 1.0);
+        gTests += 1.0;
         float tNear;
         vec3 lo;
         if (!slab(ro, invDir, a.xyz, b.xyz, tNear, lo)) continue;
         if (tNear <= EPS || tNear >= bestT) continue;
-        bestT = tNear;
-        bestRow = row;
-        bestLo = lo;
+        bestT = tNear; bestRow = row; bestLo = lo;
+        if (anyHit) return true;
     }
 
-    if (bestRow < 0.0) return false;
+    // --- DDA through the grid ---
+    // A component of exactly zero would make the step along that axis infinite
+    // and the cell index walk off in a direction the ray is not going; nudging
+    // it keeps the arithmetic finite and the answer the same.
+    vec2 dir = rd.xz;
+    if (abs(dir.x) < 1.0e-7) dir.x = 1.0e-7;
+    if (abs(dir.y) < 1.0e-7) dir.y = 1.0e-7;
+
+    vec2 local = ro.xz - uGridOrigin;
+    vec2 cell = floor(local / uCellSize);
+    vec2 stepDir = sign(dir);
+    vec2 invDir2 = 1.0 / dir;
+    // Distance along the ray to the next cell boundary on each axis, and how
+    // much further each later one is.
+    vec2 tMax = (((cell + max(stepDir, 0.0)) * uCellSize) - local) * invDir2;
+    vec2 tDelta = abs(vec2(uCellSize) * invDir2);
+
+    for (int step = 0; step < ${MAX_CELL_STEPS}; step++) {
+        if (cell.x < 0.0 || cell.y < 0.0 || cell.x >= uGridDims.x || cell.y >= uGridDims.y) break;
+
+        float tExit = min(tMax.x, tMax.y);
+        vec2 list = cellListAt(cell);
+
+        for (int k = 0; k < ${MAX_CELL_BOXES}; k++) {
+            if (float(k) >= list.y) break;
+            float row = boxIndexAt(list.x + float(k));
+            vec4 a = sceneTexel(row, 0.0);
+            vec4 b = sceneTexel(row, 1.0);
+            gTests += 1.0;
+            float tNear;
+            vec3 lo;
+            if (!slab(ro, invDir, a.xyz, b.xyz, tNear, lo)) continue;
+            if (tNear <= EPS || tNear >= bestT) continue;
+            bestT = tNear; bestRow = row; bestLo = lo;
+            if (anyHit) return true;
+        }
+
+        // The whole point: once the nearest hit so far lies inside the cell we
+        // are standing in, nothing in a cell further along the ray can beat it.
+        if (bestRow >= 0.0 && bestT <= tExit) break;
+        if (tExit >= maxDist) break;
+
+        if (tMax.x < tMax.y) { cell.x += stepDir.x; tMax.x += tDelta.x; }
+        else { cell.y += stepDir.y; tMax.y += tDelta.y; }
+    }
+    return bestRow >= 0.0;
+}
+
+// Nearest hit, with the surface it belongs to. Only the geometry is read while
+// searching — two texels a box — and the material is fetched once, after, for
+// the box that won.
+bool traceScene(vec3 ro, vec3 rd, out float bestT, out vec3 normal,
+                out vec3 albedo, out vec3 emissive, out float material) {
+    vec3 bestLo;
+    float bestRow;
+    if (!traverse(ro, rd, INF, false, bestT, bestLo, bestRow)) return false;
     normal = faceNormal(bestLo, rd);
     material = sceneTexel(bestRow, 0.0).w;
     albedo = sceneTexel(bestRow, 2.0).rgb;
@@ -3666,21 +3913,12 @@ bool traceScene(vec3 ro, vec3 rd, out float bestT, out vec3 normal,
     return true;
 }
 
-// A shadow ray only has to answer yes or no, so it stops at the first thing in
-// the way instead of looking for the nearest.
+// A shadow ray only has to answer yes or no.
 bool occluded(vec3 ro, vec3 rd, float maxDist) {
-    vec3 invDir = 1.0 / rd;
-    for (int i = 0; i < ${MAX_BOXES}; i++) {
-        if (float(i) >= uBoxCount) break;
-        float row = float(i);
-        vec4 a = sceneTexel(row, 0.0);
-        vec4 b = sceneTexel(row, 1.0);
-        float tNear;
-        vec3 lo;
-        if (!slab(ro, invDir, a.xyz, b.xyz, tNear, lo)) continue;
-        if (tNear > EPS && tNear < maxDist) return true;
-    }
-    return false;
+    float t;
+    vec3 lo;
+    float row;
+    return traverse(ro, rd, maxDist, true, t, lo, row);
 }
 
 // --- Sampling -------------------------------------------------------------
@@ -3804,8 +4042,15 @@ vec3 debugView(vec3 ro, vec3 rd) {
 
 void main() {
     gSeed = hash12(gl_FragCoord.xy) * 443.0 + uFrame * 7.919;
+    gTests = 0.0;
 
-    if (uDebug > 0.5) {
+    // Only the views that answer a question about a *single* hit return here.
+    // Modes 5 and 6 are about the whole path, so they have to wait until it has
+    // been traced — catching them in this block was a bug of mine that made the
+    // cost view report the cost of one ray and the unaccumulated view report
+    // direct light, both of which looked plausible and neither of which was
+    // what the label said.
+    if (uDebug > 0.5 && uDebug < 4.5) {
         vec2 dndc = (gl_FragCoord.xy / uResolution) * 2.0 - 1.0;
         vec3 drd = normalize(uCamForward
             + uCamRight * (dndc.x * uTanHalfFov * uAspect)
@@ -3825,6 +4070,17 @@ void main() {
         + uCamUp * (ndc.y * uTanHalfFov));
 
     vec3 colour = trace(uCamPos, rd);
+
+    // Mode 6: what the pixel cost, as box tests over the whole path — primary
+    // ray, bounces and shadow rays. Scaled so that white is 256 tests, which
+    // also makes the number readable back out of the buffer by multiplying.
+    // This is the one measurement of the grid that does not depend on what
+    // hardware it ran on.
+    if (uDebug > 5.5) {
+        float cost = gTests / 256.0;
+        gl_FragColor = vec4(cost, cost, cost, 1.0);
+        return;
+    }
 
     // Mode 5: the full path, but written straight out without averaging. It is
     // the one thing that separates "the tracer is wrong" from "the accumulation
@@ -3889,6 +4145,7 @@ void main() {
 // to. Standing still, the blend is 1/n and the image is a true running average.
 // Moving, it is held at a floor: the result is a touch of ghosting instead of a
 // full reset to raw noise every frame, and ghosting is far easier to look at.
+
 
 
 
@@ -4009,6 +4266,31 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     const packed = packScene(level.boxes);
     const sceneTexture = dataTexture(gl, { ...packed, precision: "float" });
 
+    // The acceleration grid: a plan of the building chopped into cells, so a
+    // ray tests the few boxes in the cells it actually crosses instead of all
+    // of them. Two textures: the per-cell (start, count) and the flat list of
+    // box indices they point into.
+    let grid = null;
+    let cellTexture = null;
+    let indexTexture = null;
+
+    // Rebuildable, so the resolution can be swept without reloading. Finer
+    // cells hold fewer boxes but take more steps to cross, and where that
+    // trades off is a question for measurement rather than for taste.
+    function makeGrid(cells) {
+        if (cellTexture) gl.deleteTexture(cellTexture);
+        if (indexTexture) gl.deleteTexture(indexTexture);
+        grid = buildGrid(level.boxes, { cells });
+        cellTexture = dataTexture(gl, {
+            width: grid.cellWidth, height: grid.cellHeight, data: grid.cellData, precision: "float",
+        });
+        indexTexture = dataTexture(gl, {
+            width: grid.indexWidth, height: grid.indexHeight, data: grid.indexData, precision: "float",
+        });
+        return grid;
+    }
+    makeGrid(GRID_CELLS);
+
     // Lights travel as uniforms rather than in the scene texture: there are at
     // most a handful and the shader needs them as a list it can pick from, not
     // as boxes it would have to search for.
@@ -4039,6 +4321,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     let bounces = 3;
     let exposure = 1.0;
     let debug = 0;
+    let useGrid = true;
     let samples = 0;
     let shift = 1;            // cuánto se movió la imagen este fotograma
     let smoothing = 1;        // 0 = sin suavizado al mover, 1 = todo el que haya
@@ -4078,6 +4361,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     ]));
 
     const kRes = kv("Resolución de trazado");
+    const kGrid = kv("Rejilla");
     const kBoxes = kv("Cajas en escena");
     const kLights = kv("Luces");
     const kPrecision = kv("Acumulador");
@@ -4114,12 +4398,14 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         [2, "Albedo"],
         [3, "Distancia"],
         [4, "Solo luz directa"],
+        [6, "Coste (cajas probadas)"],
     ], { value: 0, apply: (v) => { debug = +v; resetAccumulation(); } });
 
     const settings = el("div", { className: "settings" }, [
         el("h2", { textContent: "Trazado de rayos" }),
         scaleCtl.row, bounceCtl.row, smoothCtl.row, exposureCtl.row, viewCtl.row,
-        kRes.row, kBoxes.row, kLights.row, kPrecision.row,
+        kRes.row, kBoxes.row, kLights.row, kGrid.row, kPrecision.row,
+        button("Rejilla de aceleración: activada", () => toggleGrid()),
         button("Reiniciar acumulación", () => resetAccumulation()),
         hint("Cada fotograma lanza un rayo por píxel y lo sigue por los rebotes. "
             + "Quedate quieto y la imagen se limpia sola: es el promedio de todas las muestras. "
@@ -4163,7 +4449,17 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         settings.classList.toggle("show", on);
     }
 
+    function toggleGrid(on = !useGrid) {
+        useGrid = on;
+        // The button is the second-to-last child of the settings card; find it
+        // by what it says rather than by counting.
+        const label = settings.querySelector("button");
+        if (label) label.textContent = `Rejilla de aceleración: ${useGrid ? "activada" : "apagada"}`;
+        resetAccumulation();
+    }
+
     function refreshStats() {
+        kGrid.v.textContent = `${grid.cells}×${grid.cells} · ${grid.averageCell.toFixed(1)}/celda + ${grid.bigCount}`;
         kRes.v.textContent = `${traceWidth()} × ${traceHeight()}`;
         kBoxes.v.textContent = String(level.boxes.length);
         kLights.v.textContent = String(lights.length);
@@ -4304,6 +4600,15 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 uScene: sceneTexture,
                 uSceneSize: [packed.width, packed.height],
                 uBoxCount: level.boxes.length,
+                uCells: cellTexture,
+                uIndices: indexTexture,
+                uGridOrigin: [grid.origin.x, grid.origin.z],
+                uGridDims: [grid.cells, grid.cells],
+                uCellSize: grid.cellSize,
+                uIndexDims: [grid.indexWidth, grid.indexHeight],
+                uUseGrid: useGrid ? 1 : 0,
+                uBigBoxes: grid.bigData,
+                uBigCount: grid.bigCount,
                 uLightMin: lightMin,
                 uLightMax: lightMax,
                 uLightColor: lightColor,
@@ -4337,7 +4642,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         setScale: (i) => { scaleIndex = i; makeTargets(); refreshStats(); },
         get traceSize() { return [targets[0].width, targets[0].height]; },
         get precision() { return precision; },
-        resetAccumulation, toggleSettings,
+        resetAccumulation, toggleSettings, toggleGrid,
+        get grid() { return grid; },
+        setGrid(cells) { makeGrid(cells); refreshStats(); resetAccumulation(); return grid; },
+        get useGrid() { return useGrid; },
+        set useGrid(v) { useGrid = !!v; resetAccumulation(); },
         get shift() { return shift; },
         get blend() { return lastBlend; },
         get smoothing() { return smoothing; },
