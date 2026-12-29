@@ -1,4 +1,4 @@
-// Raptor 0.10.0 — GENERADO por tools/build.mjs, no editar a mano.
+// Raptor 0.11.0 — GENERADO por tools/build.mjs, no editar a mano.
 // Fuente: raptor.js y sus dependencias (64 módulos).
 
 // ===== components/render/projection.js =====
@@ -7199,7 +7199,7 @@ class Engine {
 // generated single-file pages (engine.html, dyno.html, …) come from
 // `node tools/build.mjs`, which also emits dist/raptor.js for consumers.
 
-const VERSION = "0.10.0";
+const VERSION = "0.11.0";
 
 export {
     AI_STATE,
