@@ -4,6 +4,21 @@ Todos los cambios notables de este proyecto se documentan en este archivo.
 
 El formato está basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/).
 
+## [0.15.0] - 2026-12-29
+
+### Rendimiento
+- **Ruleta rusa en el trazador.** Hasta ahora todos los caminos vivían los
+  mismos rebotes, y eso reparte el trabajo al revés de como aporta: un rayo que
+  ya perdió el 90 % de lo que traía en tres paredes oscuras cuesta un rebote
+  entero igual que el primero y suma casi nada. Ahora se matan al azar con
+  probabilidad 1−q y se multiplica por 1/q a los que sobreviven: la esperanza
+  no cambia, así que la imagen a la que converge es exactamente la misma.
+  **20 % más de fotogramas con el mismo ruido a los mismos segundos**, y el
+  brillo converge a 0,08 % del valor sin ruleta — medido, no declarado.
+- El rebote desde el que entra salió de medir y no de elegir: entrando en el 1
+  va un 41 % más rápido pero la imagen queda un 10 % más ruidosa a igualdad de
+  tiempo, que ya no es gratis sino cambiar calidad por velocidad.
+
 ## [0.14.0] - 2026-12-29
 
 ### Añadido

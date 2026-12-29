@@ -218,6 +218,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // cajitas.
     const photons = createPhotons();
     let sparkCount = 0;
+    let roulette = true;
     let glowOn = true;
     // Cuántas veces se le ha preguntado al automático. Es lo que hace
     // comprobable la regla de que una ráfaga no le llega: lo que se mira es
@@ -967,6 +968,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 uLightColor: lightColor,
                 uLightCount: litCount,
                 uSparkCount: sparkCount,
+                uRoulette: roulette ? 1 : 0,
                 uTorchPos: torchAt(right, up),
                 uTorchDir: [forward.x, forward.y, forward.z],
                 uTorchColor: torchOn && (!torchHold || flashing)
@@ -1102,6 +1104,8 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         // Sólo para medir: separa lo que cuesta ver las chispas de lo que
         // cuesta que alumbren. Son dos pases distintos y conviene saber cuál.
         get litCount() { return litCount; },
+        get roulette() { return roulette; },
+        set roulette(v) { roulette = !!v; resetAccumulation(); },
         get autoSteps() { return autoSteps; },
         // Olvidar el techo aprendido. Sin esto, una prueba que sube la
         // resolución a mano choca con el tope que el automático aprendió un

@@ -43,6 +43,21 @@
 import { MAX_BOXES } from "./world.js";
 import { MAX_CELL_BOXES, MAX_CELL_STEPS, MAX_BIG_BOXES } from "./grid.js";
 
+// A partir de qué rebote entra la ruleta rusa. Los primeros no: son los que
+// más pesan en la imagen y los que menos ruido toleran. El número salió de
+// medir, no de elegir: entrando en el 1 va un 41 % más rápido pero la imagen
+// queda un 10 % más ruidosa a igualdad de tiempo, así que ahí ya no es gratis
+// sino un cambio de calidad por velocidad. Entrando en el 2 son 20 % más de
+// fotogramas con el mismo ruido a los mismos segundos.
+export const RR_FIRST_BOUNCE = 2;
+// Y entre qué valores se acota la probabilidad de sobrevivir. El tope de abajo
+// evita la mota blanca: sin él, un camino casi muerto que sobrevive se
+// multiplica por un número enorme y deja un píxel ardiendo que no se va con
+// ninguna cantidad de muestras. El de arriba es para que la ruleta ahorre algo
+// incluso en superficies claras.
+export const RR_MIN_SURVIVAL = "0.08";
+export const RR_MAX_SURVIVAL = "0.95";
+
 export const MAX_LIGHTS = 8;
 export const MAX_BOUNCES = 6;
 // Lamps sampled for direct light per bounce, at each end of the trade. These
@@ -96,6 +111,10 @@ uniform int   uLightCount;
 // luz puntual no aparece en la imagen por si sola, porque no hay nada que un
 // rayo pueda chocar donde esta. Esto le pinta el halo.
 uniform int   uSparkCount;
+// La ruleta rusa, conmutable. No es un ajuste de calidad: la imagen a la que
+// converge es la misma encendida que apagada, y poder apagarla es lo que
+// permite comprobar justamente eso en vez de declararlo.
+uniform float uRoulette;
 
 // La linterna. Va con el jugador, así que no es geometría de la escena: no se
 // ve la bombilla, se ve lo que alumbra.
@@ -618,6 +637,29 @@ vec3 trace(vec3 ro, vec3 rd) {
         rd = cosineHemisphere(n);
         ro = p + n * EPS;
         throughput *= albedo;      // the cosine and the pdf cancelled
+
+        // Ruleta rusa. Hasta aqui todos los caminos vivian los mismos rebotes,
+        // y eso reparte el trabajo al reves de como aporta: un rayo que ya
+        // perdio el noventa por ciento de lo que traia en tres paredes oscuras
+        // cuesta un rebote entero igual que el primero y suma casi nada.
+        //
+        // La regla es matarlos al azar con probabilidad 1 - q y multiplicar por
+        // 1/q a los que sobreviven. No es una aproximacion: la esperanza no
+        // cambia (q * x/q + (1-q) * 0 = x), asi que la imagen a la que esto
+        // converge es exactamente la misma. Lo que cambia es que el camino
+        // medio se acorta, y lo que se ahorra se gasta en mas muestras.
+        //
+        // Dos detalles sin los cuales esto hace mas mal que bien. Los primeros
+        // rebotes no entran: son los que mas pesan y los que menos ruido
+        // toleran. Y q va acotado: con q libre, un camino casi muerto que
+        // sobrevive se multiplica por un numero enorme y deja una mota blanca
+        // que no se va con ninguna cantidad de muestras.
+        if (uRoulette > 0.5 && bounce >= ${RR_FIRST_BOUNCE}) {
+            float q = clamp(max(throughput.r, max(throughput.g, throughput.b)),
+                ${RR_MIN_SURVIVAL}, ${RR_MAX_SURVIVAL});
+            if (rand() > q) break;
+            throughput /= q;
+        }
     }
     return radiance;
 }

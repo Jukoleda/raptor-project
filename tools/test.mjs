@@ -2507,6 +2507,51 @@ suite("salas", async () => {
         api.resetAccumulation();
         return { bajas, arriba, vivas, techo };
     });
+    // La ruleta rusa mata caminos al azar y multiplica por 1/q a los que
+    // sobreviven. Lo que la hace legítima no es que sea más rápida sino que la
+    // esperanza no cambia: q·x/q + (1−q)·0 = x. Esa es la afirmación que hay
+    // que comprobar, porque una ruleta mal compensada también va más rápida —
+    // y oscurece la imagen, que es un fallo que se ve como una decisión de
+    // iluminación.
+    const ruleta = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        const antes = { rr: api.roulette, lamps: api.lamps, denoise: api.denoise,
+            hold: api.torchHold, tope: api.maxSamples };
+        api.clearFlares();
+        api.clearBurst();
+        api.lamps = true;          // con luz de verdad, que es donde se nota
+        api.torchHold = false;
+        api.denoise = 0;           // el filtro taparía justo lo que se mide
+
+        const converger = async (rr) => {
+            api.roulette = rr;
+            api.resetAccumulation();
+            const hasta = Date.now() + 40000;
+            while (api.samples < 40 && Date.now() < hasta) {
+                await new Promise((r) => setTimeout(r, 150));
+            }
+            const px = api.readShown();
+            let s = 0;
+            for (let k = 0; k < px.length; k += 4) s += px[k] + px[k + 1] + px[k + 2];
+            return { brillo: s / (px.length / 4), muestras: api.samples };
+        };
+
+        const sin = await converger(false);
+        const con = await converger(true);
+
+        api.roulette = antes.rr; api.lamps = antes.lamps;
+        api.denoise = antes.denoise; api.torchHold = antes.hold;
+        api.maxSamples = antes.tope;
+        api.resetAccumulation();
+        return { sin, con };
+    });
+    const desvio = Math.abs(ruleta.con.brillo - ruleta.sin.brillo) / ruleta.sin.brillo;
+    ok("la ruleta rusa no cambia la imagen a la que converge",
+        ruleta.sin.muestras >= 40 && ruleta.con.muestras >= 40 && desvio < 0.02,
+        `${ruleta.sin.brillo.toFixed(4)} sin ruleta contra ${ruleta.con.brillo.toFixed(4)} con ella, `
+        + `con ${ruleta.sin.muestras} y ${ruleta.con.muestras} muestras: difieren un `
+        + `${(100 * desvio).toFixed(2)} %`);
+
     ok("una chispa alumbra en todas las direcciones, no sólo hacia abajo",
         rafaga.bajas === rafaga.vivas && rafaga.vivas > 0 && rafaga.arriba > 0.002,
         `las ${rafaga.bajas} chispas por debajo del techo de la sala (${rafaga.techo.toFixed(2)} m) `

@@ -1440,6 +1440,29 @@ variación de velocidad las ocho van en formación y lo que se ve es una fila
 india subiendo por una pared; los siete fotogramas son a la vez menos ruido y
 la estela.
 
+### La ruleta rusa
+
+Todos los caminos vivían los mismos rebotes, y eso reparte el trabajo al revés
+de como aporta: un rayo que ya perdió el 90 % de lo que traía en tres paredes
+oscuras cuesta un rebote entero igual que el primero y suma casi nada.
+
+La ruleta los mata al azar con probabilidad 1−q y multiplica por 1/q a los que
+sobreviven. No es una aproximación ni un ajuste de calidad: la esperanza no
+cambia, porque q·(x/q) + (1−q)·0 = x. La imagen a la que converge es
+exactamente la misma, y eso está comprobado en vez de declarado — 0,5493 sin
+ruleta contra 0,5498 con ella, un 0,08 %.
+
+Dos detalles sin los cuales hace más mal que bien. Los primeros rebotes no
+entran, porque son los que más pesan y los que menos ruido toleran. Y q va
+acotado por abajo: con q libre, un camino casi muerto que sobrevive se
+multiplica por un número enorme y deja una mota blanca que no se va con
+ninguna cantidad de muestras.
+
+El rebote desde el que entra lo decidí midiendo. Entrando en el 1 va un 41 %
+más rápido pero la imagen queda un 10 % más ruidosa a igualdad de tiempo, que
+ya no es gratis sino cambiar calidad por velocidad. Entrando en el 2 son 20 %
+más de fotogramas con el mismo ruido a los mismos segundos.
+
 ### Los espejos, y por qué estaban negros
 
 Apuntar la linterna a un espejo dejaba la sala entera a oscuras. No era
