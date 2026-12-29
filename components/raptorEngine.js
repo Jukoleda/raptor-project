@@ -27,28 +27,50 @@ export function shortRendererName(raw) {
     const crudo = String(raw || "").trim();
     if (!crudo) return "";
 
-    // "ANGLE (fabricante, dispositivo, driver)": el del medio es el que nombra
-    // el aparato. Hay paréntesis anidados dentro, así que las comas hay que
-    // partirlas contando profundidad y no con split.
+    // ANGLE envuelve el nombre del aparato en capas, y a veces se envuelve a sí
+    // mismo: en Android lo normal es
+    //   ANGLE (Samsung Electronics Co., Ltd., ANGLE ((Samsung Xclipse 540) on Vulkan 1.3.304), OpenGL ES 3.2)
+    // o sea un ANGLE dentro de otro, y el fabricante con una coma en medio del
+    // nombre, que es justo lo que rompe partir por comas. Se busca el ANGLE más
+    // hondo, que es el que lleva el aparato, y se cuentan los paréntesis.
     let name = crudo;
-    const angle = /^ANGLE \((.*)\)$/s.exec(name);
-    if (angle) {
+    for (;;) {
+        const desde = name.lastIndexOf("ANGLE (");
+        if (desde < 0) break;
+        const abre = desde + "ANGLE ".length;
+        let hondo = 0;
+        let cierra = -1;
+        for (let i = abre; i < name.length; i++) {
+            if (name[i] === "(") hondo++;
+            else if (name[i] === ")" && --hondo === 0) { cierra = i; break; }
+        }
+        if (cierra < 0) break;
+        name = name.slice(abre + 1, cierra).trim();
+    }
+
+    // "(Samsung Xclipse 540) on Vulkan 1.3.304": el aparato va delante del "on".
+    const onApi = /^\((.+)\)\s+on\s+\S/is.exec(name);
+    if (onApi) {
+        name = onApi[1].trim();
+    } else {
+        // "fabricante, aparato, api": el del medio. Las comas hay que partirlas
+        // contando profundidad, no con split.
         const partes = [];
         let hondo = 0;
         let desde = 0;
-        for (let i = 0; i < angle[1].length; i++) {
-            const c = angle[1][i];
+        for (let i = 0; i < name.length; i++) {
+            const c = name[i];
             if (c === "(") hondo++;
             else if (c === ")") hondo--;
-            else if (c === "," && hondo === 0) { partes.push(angle[1].slice(desde, i)); desde = i + 1; }
+            else if (c === "," && hondo === 0) { partes.push(name.slice(desde, i)); desde = i + 1; }
         }
-        partes.push(angle[1].slice(desde));
-        name = (partes.length >= 2 ? partes[1] : partes[0]).trim();
+        partes.push(name.slice(desde));
+        if (partes.length >= 3) name = partes[1].trim();
+        // Y el aparato puede ir anidado una capa más, detrás de la API:
+        // "Vulkan 1.3.0 (SwiftShader Device (Subzero))".
+        const trasApi = /^(?:OpenGL(?: ES)?|Vulkan|Metal|Direct3D)\s*[\d.]*\s*\((.+)\)$/is.exec(name);
+        if (trasApi) name = trasApi[1].trim();
     }
-    // Y a veces el dispositivo va anidado una capa más adentro, detrás de la
-    // API y su versión: "Vulkan 1.3.0 (SwiftShader Device (Subzero))".
-    const anidado = /^(?:OpenGL(?: ES)?|Vulkan|Metal|Direct3D)\s*[\d.]*\s*\((.+)\)$/is.exec(name);
-    if (anidado) name = anidado[1].trim();
 
     const limpio = name
         .replace(/^ANGLE Metal Renderer:\s*/i, "")
@@ -60,8 +82,8 @@ export function shortRendererName(raw) {
         .trim();
 
     // Nunca vacío: un limpiador demasiado entusiasta que se lleva el nombre
-    // entero es peor que no limpiar nada, porque deja la fila sin información
-    // y sin forma de notarlo.
+    // entero es peor que no limpiar nada, porque deja la fila sin información y
+    // sin forma de notarlo.
     return (limpio || name || crudo).slice(0, 52);
 }
 

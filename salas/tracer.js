@@ -91,6 +91,11 @@ uniform vec3  uLightMin[${MAX_LIGHTS}];
 uniform vec3  uLightMax[${MAX_LIGHTS}];
 uniform vec3  uLightColor[${MAX_LIGHTS}];
 uniform int   uLightCount;
+// Cuántas de las luces de arriba son chispas de una ráfaga. Van siempre las
+// primeras, y lo unico que las distingue es que ademas de alumbrar se ven: una
+// luz puntual no aparece en la imagen por si sola, porque no hay nada que un
+// rayo pueda chocar donde esta. Esto le pinta el halo.
+uniform int   uSparkCount;
 
 // La linterna. Va con el jugador, así que no es geometría de la escena: no se
 // ve la bombilla, se ve lo que alumbra.
@@ -429,7 +434,13 @@ vec3 sampleLights(vec3 p, vec3 n, vec3 torchPos, vec3 torchDir, bool clearLine) 
         // dot((0,-1,0), -toLight) = +toLight.y. Getting this sign backwards
         // makes every direct sample zero, which looks exactly like a scene with
         // no lights in it rather than like a bug.
-        float cosLight = toLight.y;
+        //
+        // Salvo las chispas de una rafaga, que no son paneles de techo sino
+        // puntos: emiten en todas las direcciones. Con la regla del panel una
+        // chispa solo alumbraba lo que tuviera debajo, y media sala se quedaba
+        // a oscuras con una luz flotando en medio.
+        bool spark = i < uSparkCount;
+        float cosLight = spark ? 1.0 : toLight.y;
         if (cosSurface <= 0.0 || cosLight <= 0.0) continue;
 
         float area = (lmax.x - lmin.x) * (lmax.z - lmin.z);
@@ -458,6 +469,20 @@ vec3 sampleLights(vec3 p, vec3 n, vec3 torchPos, vec3 torchDir, bool clearLine) 
     for (int s = 0; s < ${LIGHT_SAMPLES}; s++) {
         float pick = min(rand(), 0.999999) * totalWeight;
         float running = 0.0;
+
+        // Pase dos, parte A: elegir una luz y reunir sus numeros. Aqui no se
+        // traza nada. El bucle recorre indices, y en una GPU los pixeles de un
+        // mismo grupo eligen luces distintas, asi que el cuerpo se ejecuta en
+        // todos los indices que alguno de ellos haya elegido. Un rayo de
+        // sombra metido aqui dentro se paga una vez por cada luz que alguien
+        // del grupo pidio, no una por muestra: con dos luces no se nota y con
+        // ocho —una rafaga— el fotograma se cae por un precipicio. Medido:
+        // 5,6 fotogramas por segundo contra 0,8.
+        vec3 toLight = vec3(0.0);
+        vec3 emission = vec3(0.0);
+        float dist = 0.0;
+        float contribution = 0.0;
+
         for (int i = 0; i < ${MAX_LIGHTS}; i++) {
             if (i >= uLightCount) break;
             running += weight[i];
@@ -465,26 +490,47 @@ vec3 sampleLights(vec3 p, vec3 n, vec3 torchPos, vec3 torchDir, bool clearLine) 
 
             vec3 lmin = uLightMin[i];
             vec3 lmax = uLightMax[i];
+            bool spark = i < uSparkCount;
             // A different point on the underside of the panel each sample,
-            // which is what makes the shadow edge soft rather than hard.
-            vec3 lp = vec3(mix(lmin.x, lmax.x, rand()), lmin.y, mix(lmin.z, lmax.z, rand()));
-            vec3 toLight = lp - p;
-            float dist2 = dot(toLight, toLight);
-            float dist = sqrt(dist2);
-            toLight /= dist;
+            // which is what makes the shadow edge soft rather than hard. Una
+            // chispa es una esfera chica y emite en redondo, asi que se
+            // muestrea en cualquiera de sus tres ejes, no solo en la cara de
+            // abajo.
+            vec3 lp = spark
+                ? vec3(mix(lmin.x, lmax.x, rand()), mix(lmin.y, lmax.y, rand()), mix(lmin.z, lmax.z, rand()))
+                : vec3(mix(lmin.x, lmax.x, rand()), lmin.y, mix(lmin.z, lmax.z, rand()));
+            vec3 away = lp - p;
+            float dist2 = dot(away, away);
+            float d = sqrt(dist2);
+            away /= d;
 
-            float cosSurface = dot(n, toLight);
-            float cosLight = toLight.y;
+            float cosSurface = dot(n, away);
+            float cosLight = spark ? 1.0 : away.y;
             if (cosSurface <= 0.0 || cosLight <= 0.0) break;
-            // Every cheap test is done; this is the expensive one, and now
-            // there is one of it per sample instead of one per lamp.
-            if (occluded(p + n * EPS, toLight, dist - 2.0 * EPS)) break;
 
-            float area = (lmax.x - lmin.x) * (lmax.z - lmin.z);
-            float geometry = cosSurface * cosLight * area / max(dist2, 1.0e-4);
+            float area = spark
+                ? (lmax.x - lmin.x) * (lmax.y - lmin.y)
+                : (lmax.x - lmin.x) * (lmax.z - lmin.z);
+            // Una chispa recien disparada esta a medio metro del ojo, y a esa
+            // distancia una fuente casi puntual le mete un 1/d^2 enorme a todo
+            // lo que tenga delante y deja la sala lavada de blanco. El mismo
+            // tope de cerca que lleva la linterna, por el mismo motivo: por
+            // debajo de medio metro una luz puntual deja de ser un modelo util.
+            float near = spark ? 0.25 : 1.0e-4;
+            float geometry = cosSurface * cosLight * area / max(dist2, near);
             float prob = weight[i] / totalWeight;
-            total += uLightColor[i] * geometry * INV_PI / prob;
+
+            toLight = away;
+            dist = d;
+            emission = uLightColor[i];
+            contribution = geometry * INV_PI / prob;
             break;
+        }
+
+        // Parte B: el rayo de sombra, fuera del bucle. Uno por muestra, cueste
+        // lo que cueste la escena y haya las luces que haya.
+        if (contribution > 0.0 && !occluded(p + n * EPS, toLight, dist - 2.0 * EPS)) {
+            total += emission * contribution;
         }
     }
     return torch + total / float(${LIGHT_SAMPLES});
@@ -643,6 +689,7 @@ void main() {
 
     vec3 colour = trace(uCamPos, rd);
 
+
     // Mode 6: what the pixel cost, as box tests over the whole path — primary
     // ray, bounces and shadow rays. Scaled so that white is 256 tests, which
     // also makes the number readable back out of the buffer by multiplying.
@@ -681,6 +728,59 @@ varying vec2 vUv;
 uniform sampler2D uImage;
 uniform float uExposure;
 
+// Las chispas de una rafaga se dibujan aqui, despues de acumular y despues de
+// filtrar, y no dentro del trazador donde nacen. El motivo es que el filtro que
+// quita el ruido se guia por normales y profundidad: delante de una pared lisa
+// todos los pixeles son el mismo pixel para el, asi que repartia el nucleo de
+// la chispa por la pared entera y lo que quedaba era una mancha. Y repartirlo
+// no era un fallo del filtro sino su trabajo.
+//
+// El halo no tiene ruido que quitar: es una formula cerrada, no una muestra.
+// Lo que no tiene ruido no pasa por el quitarruidos.
+uniform sampler2D uGuide;      // normal en xyz, distancia del primer choque en a
+uniform vec2  uResolution;
+uniform vec3  uCamPos;
+uniform vec3  uCamForward;
+uniform vec3  uCamRight;
+uniform vec3  uCamUp;
+uniform float uTanHalfFov;
+uniform float uAspect;
+uniform vec3  uSparkPos[${MAX_LIGHTS}];
+uniform vec3  uSparkColor[${MAX_LIGHTS}];
+uniform int   uSparkCount;
+
+// El halo de una chispa, visto de frente. No es transporte de luz: es lo que se
+// ve de una fuente puntual mirandola, que si no fuera por esto seria nada.
+// Solo para el rayo primario, y solo hasta donde ese rayo choca, para que una
+// chispa detras de una pared no se vea a traves de ella.
+vec3 sparkGlow(vec3 ro, vec3 rd, float maxT) {
+    vec3 glow = vec3(0.0);
+    for (int i = 0; i < ${MAX_LIGHTS}; i++) {
+        if (i >= uSparkCount) break;
+        vec3 centre = uSparkPos[i];
+        vec3 toward = centre - ro;
+        float along = dot(toward, rd);
+        if (along <= 0.0 || along > maxT) continue;
+        // Distancia del centro a la recta del rayo, al cuadrado, por Pitagoras:
+        // la hipotenusa es toward y el cateto que va sobre el rayo es along.
+        float perp2 = max(0.0, dot(toward, toward) - along * along);
+        // Un nucleo apretado y un halo suave alrededor. Con una sola curva
+        // hay que elegir entre una chispa del tamano de un pixel o una mancha
+        // de medio metro; con dos, el nucleo mide centimetros y el halo se
+        // apaga a un palmo. perp2 esta en metros, asi que una chispa lejana se
+        // encoge sola, que es lo que hace un punto de luz.
+        // La escala separa lo que la chispa ALUMBRA de lo que la chispa SE VE.
+        // Lo primero es fisica y sale de su potencia; lo segundo es cuanto
+        // ocupa en la imagen una fuente que, siendo un punto, no ocuparia
+        // nada. Atadas con el mismo numero, subir una quema la otra.
+        glow += uSparkColor[i] * 0.055
+            * (1.0 / (1.0 + perp2 * 2000.0) + 0.25 / (1.0 + perp2 * 60.0));
+    }
+    return glow;
+}
+
+
+
 // Narkowicz's fit of the ACES filmic curve: cheap, and it rolls the highlights
 // off instead of clipping a bright lamp to a white rectangle.
 vec3 aces(vec3 x) {
@@ -689,6 +789,19 @@ vec3 aces(vec3 x) {
 
 void main() {
     vec3 colour = texture2D(uImage, vUv).rgb * uExposure;
+
+    if (uSparkCount > 0) {
+        vec2 ndc = vUv * 2.0 - 1.0;
+        vec3 rd = normalize(uCamForward
+            + uCamRight * (ndc.x * uTanHalfFov * uAspect)
+            + uCamUp * (ndc.y * uTanHalfFov));
+        // La distancia del primer choque la tiene la guia del quitarruidos,
+        // que ya esta dibujada y no cambia mientras la geometria no se mueva.
+        // Sin ella una chispa detras de una pared se veria a traves de ella.
+        float depth = texture2D(uGuide, vUv).a;
+        colour += sparkGlow(uCamPos, rd, depth < 0.0 ? 1.0e6 : depth) * uExposure;
+    }
+
     colour = aces(colour);
     gl_FragColor = vec4(pow(colour, vec3(1.0 / 2.2)), 1.0);
 }

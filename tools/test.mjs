@@ -1665,6 +1665,173 @@ suite("muro", async () => {
 // Lo que se comprueba no es "sale una imagen" sino las tres cosas de las que
 // depende que sea trazado de rayos y no una mancha: que los rayos encuentren el
 // edificio, que acumular promedie de verdad, y que los rebotes aporten luz.
+// --- La política de resolución automática, simulada ------------------------
+
+suite("ráfaga", async () => {
+    const { createPhotons } = await import("../salas/photons.js");
+    const { buildWindow, spawnPoint } = await import("../salas/world.js");
+
+    const seed = 20261229;
+    const inicio = spawnPoint(seed);
+    const mundo = buildWindow({ seed, centre: { c: 0, r: 0 }, radius: 3, lamps: false });
+    const ojo = { x: inicio.x, y: inicio.y + 1.6, z: inicio.z };
+
+    // Una semilla propia: con Math.random la misma prueba mide algo distinto
+    // cada vez, y una que falla una de cada veinte veces es peor que ninguna.
+    let semilla = 7;
+    const dado = () => { semilla = (semilla * 1103515245 + 12345) % 2147483648; return semilla / 2147483648; };
+
+    const correr = (dir, segundos) => {
+        const ph = createPhotons({ random: dado });
+        ph.fire(ojo, dir, {});
+        const paso = 1 / 60;
+        for (let t = 0; t < segundos; t += paso) ph.update(paso, mundo.boxes);
+        return ph;
+    };
+
+    const ph = createPhotons({ random: dado });
+    const salidas = ph.fire(ojo, { x: 1, y: 0, z: 0 }, {});
+    ok("una ráfaga sale del ojo con todas sus chispas", salidas === 8 && ph.count === 8,
+        `${salidas} chispas, todas vivas`);
+
+    // Lo que de verdad importa: que reboten en las paredes y no las atraviesen.
+    // Un fotón que se cuela por una pared no se nota mirando —sigue brillando—
+    // pero alumbra la sala de al lado desde dentro del muro.
+    const vuelo = correr({ x: 1, y: 0, z: 0 }, 1.2);
+    const rebotes = vuelo.all.reduce((a, p) => a + p.bounces, 0);
+    const dentro = vuelo.all.every((p) => {
+        const sala = mundo.boxes.some((b) => b.passable !== true
+            && p.pos.x > b.min.x && p.pos.x < b.max.x
+            && p.pos.y > b.min.y && p.pos.y < b.max.y
+            && p.pos.z > b.min.z && p.pos.z < b.max.z);
+        return !sala;
+    });
+    ok("las chispas rebotan en las paredes y no las atraviesan",
+        rebotes > 0 && dentro,
+        `${rebotes} rebotes en 1,2 s y ninguna de las ${vuelo.count} acabó dentro de un muro`);
+
+    // Se apagan solas: una ráfaga que no muere es una lámpara que te seguiría
+    // por el edificio entero, y encima ocupando el presupuesto de luces.
+    const muerta = correr({ x: 1, y: 0, z: 0 }, 4);
+    ok("y se apagan solas cuando se les acaba la vida",
+        muerta.count === 0, "a los 4 segundos no queda ninguna");
+
+    // Mismo disparo, mismo vuelo. Las chispas no son parte del edificio —son
+    // lo único aquí que no sale del hash— pero dentro de una partida tienen
+    // que ser repetibles o no hay forma de medir nada sobre ellas.
+    semilla = 7; const a = correr({ x: 0.3, y: 0, z: 1 }, 0.8);
+    semilla = 7; const b = correr({ x: 0.3, y: 0, z: 1 }, 0.8);
+    const iguales = a.count === b.count && a.all.every((p, i) =>
+        Math.abs(p.pos.x - b.all[i].pos.x) < 1e-12 && Math.abs(p.pos.z - b.all[i].pos.z) < 1e-12);
+    ok("y dos ráfagas iguales vuelan igual", iguales,
+        `${a.count} chispas en las mismas coordenadas, bit a bit`);
+
+    // El brillo baja con cada pared. Sin esto una chispa que lleva seis
+    // rebotes alumbra como recién salida, que es una luz que no pierde nada.
+    const gastada = correr({ x: 1, y: 0, z: 0 }, 1.5);
+    const conRebotes = gastada.all.filter((p) => p.bounces > 0);
+    const pierde = conRebotes.every((p) => p.energy < 1);
+    ok("y lo que queda de una chispa baja en cada rebote",
+        conRebotes.length > 0 && pierde,
+        `${conRebotes.length} con rebotes, la más gastada en ${
+            Math.min(...conRebotes.map((p) => +p.energy.toFixed(2)))}`);
+});
+
+suite("nombre del renderer", async () => {
+    const { shortRendererName } = await import("../components/raptorEngine.js");
+    // Cadenas reales. La de Samsung es la que falló en un teléfono de verdad:
+    // ANGLE anidado dentro de ANGLE, y un fabricante con una coma en medio del
+    // nombre, que es justo lo que rompe partir por comas.
+    const casos = [
+        ["ANGLE (Samsung Electronics Co., Ltd., ANGLE ((Samsung Xclipse 540) on Vulkan 1.3.304), OpenGL ES 3.2)",
+            "Samsung Xclipse 540"],
+        ["ANGLE (Qualcomm, Adreno (TM) 730, OpenGL ES 3.2)", "Adreno (TM) 730"],
+        ["ANGLE (ARM, Mali-G78 MP24, OpenGL ES 3.2)", "Mali-G78 MP24"],
+        ["ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 Direct3D11 vs_5_0 ps_5_0, D3D11)", "NVIDIA GeForce RTX 3080"],
+        ["ANGLE (Apple, ANGLE Metal Renderer: Apple M2 Pro, Unspecified Version)", "Apple M2 Pro"],
+        ["ANGLE (AMD, AMD Radeon RX 6800 XT (0x000073BF) Direct3D11 vs_5_0 ps_5_0, D3D11)", "AMD Radeon RX 6800 XT"],
+        ["ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)",
+            "SwiftShader (Subzero)"],
+        ["WebKit WebGL", "WebKit WebGL"],
+    ];
+    const mal = casos.filter(([crudo, esperado]) => shortRendererName(crudo) !== esperado)
+        .map(([crudo, esperado]) => `${esperado} → ${shortRendererName(crudo)}`);
+    ok("el nombre de la tarjeta se recorta a lo que nombra el aparato",
+        mal.length === 0,
+        mal.length === 0 ? `${casos.length} cadenas reales, todas` : mal.join(" · "));
+
+    // Y nunca vacío: un limpiador que se lleva el nombre entero deja la fila
+    // sin información y sin forma de notarlo.
+    const raros = ["", "   ", "ANGLE (", "ANGLE ()", "Vulkan 1.3.0", "(((", "ANGLE (Google, Vulkan 1.3.0, x)"];
+    const vacios = raros.filter((r) => r.trim() && !shortRendererName(r));
+    ok("y nunca se lleva el nombre entero por delante",
+        vacios.length === 0,
+        `${raros.length} cadenas rotas o raras, ninguna acaba en vacío`);
+});
+
+suite("auto-resolución", async () => {
+    const { createAutoScale } = await import("../salas/autoScale.js");
+    const ALTURAS = [144, 200, 288, 360, 480, 600, 720, 900];
+
+    // Simula una máquina entera: dado un modelo de lo que cuesta cada altura,
+    // dejar correr la política y ver dónde acaba. Lo que importa no es dónde
+    // acaba sino si se queda quieta: una regla así falla oscilando, y una
+    // oscilación tarda segundos en aparecer, no sale en una captura y se
+    // confunde con "a veces va mal".
+    const correr = (coste, { arranque = 3, ticks = 400 } = {}) => {
+        const auto = createAutoScale({ levels: ALTURAS });
+        let i = arranque;
+        const cambios = [];
+        for (let t = 0; t < ticks; t++) {
+            const antes = i;
+            i = auto.step(i, coste(ALTURAS[i]), 0.5, ALTURAS.length - 1);
+            if (i !== antes) cambios.push({ t, alto: ALTURAS[i] });
+        }
+        return {
+            alto: ALTURAS[i],
+            fps: coste(ALTURAS[i]),
+            cambios,
+            // Cambios en la segunda mitad: si sigue moviéndose después de
+            // 100 segundos, es que no va a parar.
+            tarde: cambios.filter((c) => c.t >= ticks / 2).length,
+        };
+    };
+
+    // El teléfono de la captura: 900p daba 36 fps, y el coste va con los
+    // píxeles. Antes se quedaba ahí, porque 36 caía dentro de la banda muerta.
+    const telefono = correr((h) => 36 * (900 / h));
+    ok("en un teléfono que no da 900p, se queda donde sí va fluido",
+        telefono.fps >= 45 && telefono.tarde === 0,
+        `acaba en ${telefono.alto}p a ${Math.round(telefono.fps)} fps, `
+        + `${telefono.cambios.length} cambios y ninguno pasados los 100 s`);
+
+    // El caso que rompe una banda muerta sola: una máquina donde un escalón
+    // cruza la banda entera de un salto. 480p da 58 (invita a subir) y 600p da
+    // 40 (obliga a bajar), así que sin techo aprendido sube y baja para
+    // siempre, reconstruyendo las texturas y tirando lo acumulado cada vez.
+    const filo = correr((h) => (h >= 600 ? 40 : 58));
+    ok("y no se persigue la cola cuando un escalón cruza la banda entera",
+        filo.tarde === 0 && filo.cambios.length <= 3,
+        `probó ${filo.alto === 480 ? "600p, no dio, y volvió a 480p" : filo.alto + "p"}: `
+        + `${filo.cambios.length} cambios en total, ninguno pasados los 100 s`);
+
+    // Y una máquina a la que le sobra todo: sube hasta arriba y se queda.
+    const bestia = correr(() => 300, { arranque: 0 });
+    ok("en una máquina que le sobra, sube hasta el tope y se para ahí",
+        bestia.alto === 900 && bestia.tarde === 0,
+        `de 144p a ${bestia.alto}p en ${bestia.cambios.length} pasos, y ahí se queda`);
+
+    // El techo aprendido se olvida cuando cambia lo que cuesta un fotograma
+    // por razones ajenas a la resolución: otra ventana, otro número de rebotes.
+    const auto = createAutoScale({ levels: ALTURAS });
+    for (let t = 0; t < 10; t++) auto.step(5, 10, 0.5, ALTURAS.length - 1);
+    const aprendido = auto.cap;
+    auto.forget();
+    ok("y lo aprendido se olvida cuando cambia el coste de un fotograma",
+        aprendido < ALTURAS.length - 1 && auto.cap === ALTURAS.length - 1,
+        `aprendió un techo de ${ALTURAS[aprendido]}p y al olvidarlo vuelve a ${ALTURAS[auto.cap]}p`);
+});
+
 suite("salas", async () => {
     // --- El mundo infinito, sin navegador ---
     const W = await import("../salas/world.js");
@@ -2277,6 +2444,155 @@ suite("salas", async () => {
         destello.disparo === true && destello.conBengala > destello.sueltaDespues * 20,
         `con la linterna suelta: ${destello.sueltaDespues.toFixed(5)} sin bengala contra `
         + `${destello.conBengala.toFixed(4)} con una clavada`);
+
+    // ------------------------------------------------------------------
+    // La ráfaga, dentro del trazador.
+    //
+    // Lo que se comprueba aquí no es que se vea bonita: es que una chispa
+    // emite en redondo. El muestreo de luces de esta demo estaba escrito para
+    // paneles de techo, que miran hacia abajo, y la fórmula lleva el coseno en
+    // el eje Y metido a mano. Una chispa que hereda esa regla alumbra lo que
+    // tiene debajo y nada más, y el resultado —una luz flotando en una sala
+    // medio a oscuras— parece una decisión artística y no un fallo.
+    const rafaga = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        const espera = (ms) => new Promise((r) => setTimeout(r, ms));
+        const dentro = api.player.position;
+        const pose = { x: dentro.x, z: dentro.z, yaw: api.player.yaw, pitch: api.player.pitch };
+        api.clearFlares();
+        api.clearBurst();
+        const antes = { lamps: api.lamps, denoise: api.denoise };
+        api.torchHold = true;      // linterna apagada: la única luz es la ráfaga
+        api.lamps = false;
+
+        const mirar = async (pitch, ms) => {
+            api.player.pitch = pitch;
+            api.resetAccumulation();
+            await espera(ms);
+            const px = api.readShown();
+            let s = 0;
+            for (let k = 0; k < px.length; k += 4) s += px[k] + px[k + 1] + px[k + 2];
+            return s / (px.length / 4);
+        };
+
+        // Al suelo, para que ninguna chispa acabe arriba. Lo que hace válido
+        // lo que viene después es que TODAS estén por debajo del techo que se
+        // va a medir: la sala más baja de este edificio mide 2,7 m, así que
+        // 2,4 lo garantiza. Contarlas por debajo del ojo era más estricto de
+        // lo necesario y en una máquina lenta, donde en un segundo entran dos
+        // fotogramas, la prueba fallaba por no haberles dado tiempo a caer.
+        api.player.pitch = -70;
+        api.fireBurst();
+        await espera(1200);
+        const bajas = api.photons.all.filter((p) => p.pos.y < 2.4).length;
+
+        // Y ahora al techo. Con la regla del panel esto sería negro.
+        const arriba = await mirar(62, 1400);
+        const vivas = api.photons.count;
+
+        // Y dejarlo todo como estaba. Una chispa que se queda volando capa el
+        // contador de muestras de la siguiente prueba, que entonces mide una
+        // media móvil creyendo que mide una media.
+        api.clearFlares();
+        api.clearBurst();
+        api.player.pitch = pose.pitch;
+        api.player.yaw = pose.yaw;
+        api.torchHold = false;
+        api.lamps = antes.lamps;
+        api.resetAccumulation();
+        return { bajas, arriba, vivas };
+    });
+    ok("una chispa alumbra en todas las direcciones, no sólo hacia abajo",
+        rafaga.bajas === rafaga.vivas && rafaga.vivas > 0 && rafaga.arriba > 0.002,
+        `las ${rafaga.bajas} chispas por debajo de 2,4 m, bajo un techo de 2,7 como mínimo, `
+        + `y ese techo a ${rafaga.arriba.toFixed(4)} (con la regla del panel sería exactamente 0)`);
+
+    // Y el punto de arquitectura: el halo se dibuja DESPUÉS del quitarruidos.
+    // Dentro, el filtro —que se guía por normales y profundidad— ve una pared
+    // lisa, decide que todos esos píxeles son el mismo píxel y reparte el
+    // núcleo por la pared entera. Repartir no es un fallo suyo: es su trabajo.
+    // Lo que no tiene ruido no tiene por qué pasar por él.
+    const previo = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        const antes = { denoise: api.denoise, yaw: api.player.yaw, pitch: api.player.pitch };
+        api.clearFlares();
+        api.clearBurst();
+        api.torchHold = true;
+        api.denoise = 1;           // el filtro a tope, que es el caso malo
+        api.player.pitch = -4;
+        api.fireBurst();
+        await new Promise((r) => setTimeout(r, 1400));
+        return antes;
+    });
+    // La imagen final no se puede leer desde la página: un canvas de WebGL sin
+    // preserveDrawingBuffer se vacía al componer, y tanto readPixels como
+    // drawImage devuelven ceros. La captura de Playwright sí la ve, así que se
+    // la devuelvo a la página, que es donde hay un decodificador de PNG.
+    const foto = (await page.screenshot()).toString("base64");
+    const nitidez = await page.evaluate(async ({ b64, antes }) => {
+        const api = window.raptorSalas;
+        const bmp = await createImageBitmap(await (await fetch("data:image/png;base64," + b64)).blob());
+        const c = document.createElement("canvas");
+        c.width = bmp.width; c.height = bmp.height;
+        const ctx = c.getContext("2d");
+        ctx.drawImage(bmp, 0, 0);
+        const d = ctx.getImageData(0, 0, c.width, c.height).data;
+        let suma = 0, nucleo = 0; const n = d.length / 4;
+        for (let k = 0; k < d.length; k += 4) {
+            const l = (d[k] + d[k + 1] + d[k + 2]) / 3;
+            suma += l;
+            if (l > 200) nucleo++;
+        }
+        const vivas = api.photons.count;
+        api.clearFlares();
+        api.clearBurst();
+        api.denoise = antes.denoise;
+        api.torchHold = false;
+        api.player.yaw = antes.yaw; api.player.pitch = antes.pitch;
+        api.resetAccumulation();
+        return { medio: suma / n, nucleoPct: (100 * nucleo) / n, vivas };
+    }, { b64: foto, antes: previo });
+    ok("y las chispas se ven como puntos, no como manchas, con el filtro a tope",
+        nitidez.nucleoPct > 0.004 && nitidez.nucleoPct < 4 && nitidez.vivas > 0,
+        `${nitidez.nucleoPct.toFixed(3)} % de la pantalla por encima de 200 sobre un fondo de `
+        + `${nitidez.medio.toFixed(1)}: núcleos, no una pared lavada`);
+
+    // Y una regla de ritmo: el automático no reacciona a una ráfaga. Cuesta lo
+    // mismo que encender las lámparas, pero dura dos segundos y medio; bajar
+    // la resolución por eso significa tardar otros cinco en devolverla, así
+    // que lo que se ve al disparar es la resolución cayéndose sola.
+    const congelada = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        const espera = (ms) => new Promise((r) => setTimeout(r, ms));
+        const antes = { auto: api.autoScale, yaw: api.player.yaw, pitch: api.player.pitch };
+        api.clearFlares();
+        api.clearBurst();
+        api.autoScale = true;
+
+        // Lo que se mide no es que la resolución no cambie —en una máquina ya
+        // en el suelo no podría cambiar, y el test pasaría sin probar nada—
+        // sino que al automático no se le pregunte mientras vuelan chispas.
+        // Primero, que preguntar sí ocurre cuando no las hay.
+        const a0 = api.autoSteps;
+        await espera(2500);
+        const sinRafaga = api.autoSteps - a0;
+
+        api.fireBurst();
+        const a1 = api.autoSteps;
+        await espera(2500);
+        const conRafaga = api.autoSteps - a1;
+        const vivas = api.photons.count;
+
+        api.clearBurst();
+        api.autoScale = antes.auto;
+        api.player.yaw = antes.yaw; api.player.pitch = antes.pitch;
+        api.resetAccumulation();
+        return { sinRafaga, conRafaga, vivas };
+    });
+    ok("y al automático no se le pregunta mientras vuelan chispas",
+        congelada.sinRafaga > 0 && congelada.conRafaga === 0 && congelada.vivas > 0,
+        `${congelada.sinRafaga} consultas en 2,5 s quieto y ${congelada.conRafaga} con `
+        + `${congelada.vivas} chispas volando`);
 
     // Y lo que de verdad la separa de un efecto: que siga ahí cuando vuelvas.
     // Una bengala no sale del hash como todo lo demás, porque no se deduce de

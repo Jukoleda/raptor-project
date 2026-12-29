@@ -36,6 +36,8 @@ import {
     traceFragment, PRESENT_FRAGMENT, MAX_LIGHTS, MOVING_LIGHT_SAMPLES, STILL_LIGHT_SAMPLES,
 } from "./tracer.js";
 import { ATROUS_FRAGMENT, ATROUS_PASSES } from "./denoise.js";
+import { createAutoScale } from "./autoScale.js";
+import { createPhotons, MAX_PHOTONS } from "./photons.js";
 
 const STYLES = `
     html, body { height: 100%; overflow: hidden; }
@@ -156,11 +158,20 @@ const TRACE_HEIGHTS = [144, 200, 288, 360, 480, 600, 720, 900];
 // Objetivo de fotogramas por segundo del modo automático, con una banda muerta
 // ancha: subir y bajar tienen que estar bien separados o la resolución oscila
 // entre dos valores para siempre, que se ve peor que quedarse en el malo.
-const AUTO_FLOOR = 26;
-const AUTO_CEILING = 52;
-const AUTO_PATIENCE = 1.2;     // segundos de aguante antes de mover nada
+// Apuntar a fluido, no a jugable: en un teléfono a 60 Hz quedarse en 36 se
+// nota en cada giro de cabeza, y nadie mira una pared con lupa mientras corre.
+const AUTO_FLOOR = 45;
+const AUTO_CEILING = 56;
+// Rápido para bajar, lento para volver a subir. Bajar protege la fluidez, que
+// es lo que se nota; subir la arriesga a cambio de un detalle que, sobre una
+// imagen que ya viene ampliada, casi no se ve.
+const AUTO_DROP_PATIENCE = 1.2;
+const AUTO_CLIMB_PATIENCE = 5;
 // Rebotes como mucho mientras la cámara se mueve.
 const MOVING_BOUNCES = 2;
+// Sobre cuántos fotogramas se promedia mientras vuelan chispas: es a la vez
+// menos ruido y la estela que deja una. Corto y parpadea, largo y se arrastra.
+const SPARK_TRAIL = 7;
 
 App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     const gl = app.gl;
@@ -199,6 +210,23 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // No son del plano, así que no salen del hash: viven aquí y se vuelven a
     // meter en cada ventana que se arma.
     let flares = [];
+    // La ráfaga: un puñado de chispas que salen del ojo, rebotan en lo que
+    // encuentran y se apagan. Van como luces y no como geometría porque una
+    // luz son tres uniformes que se escriben gratis cada fotograma, y meterlas
+    // en la escena obligaría a rehacer textura, rejilla y empaquetado en cada
+    // uno: 4,5 ms en un teléfono, un cuarto del presupuesto, para mover ocho
+    // cajitas.
+    const photons = createPhotons();
+    let sparkCount = 0;
+    let glowOn = true;
+    // Cuántas veces se le ha preguntado al automático. Es lo que hace
+    // comprobable la regla de que una ráfaga no le llega: lo que se mira es
+    // si se le pregunta, no si cambia de opinión.
+    let autoSteps = 0;
+    // El halo de las chispas se dibuja en el pase de presentación, después del
+    // quitarruidos, así que necesita sus centros y sus colores por su cuenta.
+    const sparkPos = new Float32Array(MAX_LIGHTS * 3);
+    const sparkColor = new Float32Array(MAX_LIGHTS * 3);
     const TORCH_TINT = [1.0, 0.93, 0.78];
     const TORCH_INNER = 16;     // grados: el centro del haz
     const TORCH_OUTER = 27;     // grados: donde se apaga del todo
@@ -260,17 +288,35 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     let litCount = 0;
 
     function pickLights() {
-        const near = nearestLights(world.lights, player ? player.position : world.middle,
-            Math.min(MAX_LIGHTS, LIT_ROOMS));
+        // Las chispas primero y sin pasar por el sorteo de cercanía. Son pocas,
+        // duran un instante y son lo único de la escena que se mueve: son justo
+        // las que no pueden quedarse fuera del reparto. Y van las primeras
+        // porque el shader distingue cuáles llevan halo por el índice.
+        const sparks = photons.lights();
+        sparkCount = Math.min(sparks.length, MAX_LIGHTS);
+        const sitio = MAX_LIGHTS - sparkCount;
+        const near = sitio > 0
+            ? nearestLights(world.lights, player ? player.position : world.middle,
+                Math.min(sitio, LIT_ROOMS))
+            : [];
+        const todas = [...sparks.slice(0, sparkCount), ...near];
         lightMin.fill(0);
         lightMax.fill(0);
         lightColor.fill(0);
-        near.forEach((light, i) => {
+        sparkPos.fill(0);
+        sparkColor.fill(0);
+        sparks.slice(0, sparkCount).forEach((spark, i) => {
+            sparkPos[i * 3] = (spark.min.x + spark.max.x) / 2;
+            sparkPos[i * 3 + 1] = (spark.min.y + spark.max.y) / 2;
+            sparkPos[i * 3 + 2] = (spark.min.z + spark.max.z) / 2;
+            sparkColor.set(spark.emissive, i * 3);
+        });
+        todas.forEach((light, i) => {
             lightMin.set([light.min.x, light.min.y, light.min.z], i * 3);
             lightMax.set([light.max.x, light.max.y, light.max.z], i * 3);
             lightColor.set(light.emissive, i * 3);
         });
-        litCount = near.length;
+        litCount = todas.length;
     }
 
     // --- The player -------------------------------------------------------
@@ -305,7 +351,13 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // Automático por defecto: no sé qué GPU tenés, y preguntártelo a ti o
     // adivinarlo yo son las dos peores opciones. Mide y se acomoda.
     let autoScale = true;
-    let autoSince = 0;
+    const auto = createAutoScale({
+        levels: TRACE_HEIGHTS,
+        floor: AUTO_FLOOR,
+        ceiling: AUTO_CEILING,
+        dropPatience: AUTO_DROP_PATIENCE,
+        climbPatience: AUTO_CLIMB_PATIENCE,
+    });
     let bounces = 3;
     let exposure = 1.0;
     let debug = 0;
@@ -388,6 +440,23 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         return true;
     }
 
+    // Dispara una ráfaga. El mismo gesto que la bengala, pero en vez de clavar
+    // una brasa suelta un cono de chispas que se van por su cuenta: lo que se
+    // ve no es el dibujo de un rayo, es la pared iluminada por él mientras
+    // pasa. Una chispa que se cuela por una puerta alumbra la sala de al lado.
+    function fireBurst() {
+        if (!player) return 0;
+        const eye = {
+            x: player.position.x,
+            y: player.position.y + player.eyeHeight,
+            z: player.position.z,
+        };
+        const n = photons.fire(eye, player.direction, { count: MAX_PHOTONS });
+        pickLights();
+        resetAccumulation();
+        return n;
+    }
+
     // Donde va la linterna: un poco por debajo y al costado del ojo. Justo en
     // el ojo no se vería una sola sombra —cada una queda escondida detrás de lo
     // que la proyecta— y el edificio saldría plano.
@@ -423,7 +492,12 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         guideStale = true;
     }
 
-    app.on("resize", () => { makeTargets(); });
+    app.on("resize", () => {
+        // Otra ventana es otro coste, así que lo que se aprendió de la anterior
+        // ya no vale.
+        auto.forget();
+        makeTargets();
+    });
 
     // --- Overlay ----------------------------------------------------------
     const fpsLabel = el("span", { textContent: "—" });
@@ -455,7 +529,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         apply: (v) => {
             autoScale = v < 0;
             if (!autoScale) heightIndex = v;
-            autoSince = 0;
+            auto.forget();
             makeTargets();
             refreshStats();
         },
@@ -463,7 +537,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     const bounceCtl = slider("Rebotes", {
         min: 1, max: 6, step: 1, value: bounces,
         format: (v) => String(v),
-        apply: (v) => { bounces = v; resetAccumulation(); },
+        apply: (v) => {
+            bounces = v;
+            auto.forget();   // otro coste por rayo, otro techo que aprender
+            resetAccumulation();
+        },
     });
     const smoothCtl = slider("Suavizado al mover", {
         min: 0, max: 1, step: 0.05, value: 1,
@@ -617,7 +695,8 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         .on("Tab", () => toggleSettings())
         .on("f", () => app.toggleFullscreen())
         .on("r", () => resetAccumulation())
-        .on("e", () => fireFlare());
+        .on("e", () => fireFlare())
+        .on("q", () => fireBurst());
 
     // El ratón: izquierdo sostenido es el fogonazo, derecho dispara una
     // bengala. El izquierdo es también el que pide la captura del puntero, así
@@ -628,6 +707,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         if (e.pointerType !== "mouse") return;
         if (e.button === 0) mouseFlash = true;
         else if (e.button === 2) { e.preventDefault(); fireFlare(); }
+        else if (e.button === 1) { e.preventDefault(); fireBurst(); }
     });
     // En window y no en el canvas: soltar el botón fuera del lienzo tiene que
     // apagar la luz igual, o se queda encendida para siempre.
@@ -665,9 +745,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // mantener de acuerdo.
     const flashBtn = app.touch.button("flash", "LUZ", "small label");
     const flareBtn = app.touch.button("flare", "BENGALA", "small label");
-    app.touch.pad("right", [[flareBtn, flashBtn]], { touchOnly: true });
+    const burstBtn = app.touch.button("burst", "RÁFAGA", "small label");
+    app.touch.pad("right", [[burstBtn, flareBtn, flashBtn]], { touchOnly: true });
     app.touch.pedal(flashBtn, " ");
     app.touch.tap(flareBtn, () => fireFlare());
+    app.touch.tap(burstBtn, () => fireBurst());
 
     // A screen that reports a mouse as well as a touch panel does not match
     // `pointer: coarse`, so the first real touch shows them anyway.
@@ -701,6 +783,21 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         // set que el teclado, así que aquí se preguntan las dos a la vez sin
         // saber cuál fue. Encender o apagar cambia toda la luz de la escena, y
         // lo acumulado hasta ahora es de la otra: hay que tirarlo.
+        // Las chispas se mueven, así que lo acumulado hasta ahora es de una
+        // escena con la luz en otro sitio. Hay que tirarlo — pero sin marcar la
+        // guía del denoiser, porque la geometría no se ha movido ni un milímetro
+        // y volver a trazarla sería pagar un rayo por píxel para nada.
+        if (photons.update(dt, world.boxes)) {
+            pickLights();
+            // Lo acumulado es de una escena con la luz en otro sitio, pero
+            // tirarlo entero (samples = 0) deja la imagen en una sola muestra
+            // para siempre mientras dure la ráfaga, y una sola muestra con el
+            // quitarruidos a tope es una mancha. Un tope corto es lo correcto:
+            // promedia los últimos fotogramas, que es a la vez menos ruido y
+            // la estela de la chispa.
+            samples = Math.min(samples, SPARK_TRAIL);
+        }
+
         const quiereLuz = mouseFlash || app.keyboard.isDown(" ");
         if (quiereLuz !== flashing) {
             flashing = quiereLuz;
@@ -767,21 +864,24 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             // dispara a sí mismo: bajás porque ibas a 25, subís porque ahora
             // vas a 40, volvés a bajar. Eso es peor que quedarse en el malo,
             // porque cada cambio reconstruye las texturas y tira lo acumulado.
-            if (autoScale) {
-                const lento = fps < AUTO_FLOOR && heightIndex > 0;
-                const sobra = fps > AUTO_CEILING && heightIndex < TRACE_HEIGHTS.length - 1
-                    && TRACE_HEIGHTS[heightIndex] < canvas.height;
-                if (lento || sobra) {
-                    autoSince += ventana;
-                    if (autoSince >= AUTO_PATIENCE) {
-                        heightIndex += lento ? -1 : 1;
-                        autoSince = 0;
-                        makeTargets();
-                        refreshStats();
-                        scaleCtl.refresh();
-                    }
-                } else {
-                    autoSince = 0;
+            // Mientras vuelan chispas no se toca la resolución. Una ráfaga
+            // dura dos segundos y medio y cuesta lo que cuesta una sala con
+            // las lámparas encendidas: dejar que el automático reaccione es
+            // bajar la resolución por un fuego artificial y tardar cinco
+            // segundos en devolverla. Lo que esta regla tiene que medir es el
+            // reposo, no un transitorio que ya sabemos que se termina solo.
+            if (autoScale && !photons.alive) {
+                // No trazar más alto que el lienzo: el detalle de más lo tira
+                // el blit final, y se paga igual.
+                let tope = TRACE_HEIGHTS.length - 1;
+                while (tope > 0 && TRACE_HEIGHTS[tope] > canvas.height) tope--;
+                autoSteps += 1;
+                const siguiente = auto.step(heightIndex, fps, ventana, tope);
+                if (siguiente !== heightIndex) {
+                    heightIndex = siguiente;
+                    makeTargets();
+                    refreshStats();
+                    scaleCtl.refresh();
                 }
             }
         }
@@ -866,6 +966,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 uLightMax: lightMax,
                 uLightColor: lightColor,
                 uLightCount: litCount,
+                uSparkCount: sparkCount,
                 uTorchPos: torchAt(right, up),
                 uTorchDir: [forward.x, forward.y, forward.z],
                 uTorchColor: torchOn && (!torchHold || flashing)
@@ -938,7 +1039,20 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             lastShown = shown;
 
             RenderTarget.unbind(gl, canvas);
-            present.set({ uImage: shown, uExposure: exposure });
+            present.set({
+                uImage: shown,
+                uExposure: exposure,
+                uGuide: guideTarget,
+                uCamPos: [player.position.x, player.position.y + player.eyeHeight, player.position.z],
+                uCamForward: [forward.x, forward.y, forward.z],
+                uCamRight: [right.x, right.y, right.z],
+                uCamUp: [up.x, up.y, up.z],
+                uTanHalfFov: Math.tan((CAMERA_FOV * Math.PI) / 360),
+                uAspect: width / height,
+                uSparkPos: sparkPos,
+                uSparkColor: sparkColor,
+                uSparkCount: glowOn ? sparkCount : 0,
+            });
             present.draw(null);
 
             read = 1 - read;
@@ -961,10 +1075,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         set bounces(v) { bounces = v; resetAccumulation(); },
         get traceHeight() { return TRACE_HEIGHTS[heightIndex]; },
         get autoScale() { return autoScale; },
+        get autoCap() { return TRACE_HEIGHTS[auto.cap]; },
         setScale: (i) => {
             autoScale = i < 0;
             if (!autoScale) heightIndex = Math.max(0, Math.min(TRACE_HEIGHTS.length - 1, i));
-            autoSince = 0;
+            auto.forget();
             makeTargets();
             refreshStats();
         },
@@ -981,6 +1096,19 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         get lamps() { return lamps; },
         set lamps(v) { lamps = !!v; rebuildWorld(windowCell); },
         fireFlare,
+        fireBurst,
+        photons,
+        clearBurst() { photons.clear(); pickLights(); resetAccumulation(); },
+        // Sólo para medir: separa lo que cuesta ver las chispas de lo que
+        // cuesta que alumbren. Son dos pases distintos y conviene saber cuál.
+        get litCount() { return litCount; },
+        get autoSteps() { return autoSteps; },
+        // Olvidar el techo aprendido. Sin esto, una prueba que sube la
+        // resolución a mano choca con el tope que el automático aprendió un
+        // momento antes, y el automático no vuelve a subir nunca.
+        autoForget() { auto.forget(); },
+        get glow() { return glowOn; },
+        set glow(v) { glowOn = !!v; },
         get flares() { return flares; },
         clearFlares() { flares = []; rebuildWorld(windowCell); },
         get torchHold() { return torchHold; },
