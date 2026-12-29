@@ -44,6 +44,7 @@ const PAGES = [
     { out: "assets.html", title: "Raptor — Carga de assets", entry: "assets/assetsDemo.js" },
     { out: "bosque.html", title: "El Bosque — juego hecho con Raptor", entry: "game/main.js" },
     { out: "muro.html", title: "El Muro — juego hecho con Raptor", entry: "muro/main.js" },
+    { out: "salas.html", title: "Las Salas — trazado de rayos en tiempo real", entry: "salas/main.js" },
 
     // --- 3D -------------------------------------------------------------
     { out: "shapes3d.html", title: "Raptor 3D — Formas", entry: "demos3d/shapes3d.js" },
@@ -141,11 +142,89 @@ function stripModuleSyntax(code) {
 // collision report, never hide one.
 const DECL_RE = /^(?:export\s+(?:default\s+)?)?(const|let|var|class|function|async\s+function)\s+([A-Za-z_$][\w$]*)/gm;
 
+// Blanks out the inside of strings, template literals and comments, keeping the
+// newlines so line structure survives. Without this the scanner reads shader
+// source as JavaScript: a GLSL `const float EPS = 0.002;` sitting at column 0
+// inside a template literal looks exactly like a top-level declaration named
+// `float`, and the build refuses to produce a page over a collision that is not
+// there. The existing shaders were only safe because they happened to be
+// indented.
+function maskLiterals(code) {
+    let out = "";
+    let i = 0;
+    // Inside a template literal, `${` drops back into code; the stack counts
+    // braces so the matching `}` returns to the template.
+    const stack = [];
+    let state = "code";
+    let depth = 0;
+
+    const keep = (ch) => { out += ch; };
+    const blank = (ch) => { out += ch === "\n" ? "\n" : " "; };
+
+    while (i < code.length) {
+        const ch = code[i];
+        const next = code[i + 1];
+
+        if (state === "code") {
+            if (ch === "/" && next === "/") { state = "line"; blank(ch); i++; continue; }
+            if (ch === "/" && next === "*") { state = "block"; blank(ch); i++; continue; }
+            if (ch === "'" || ch === '"') { state = ch; keep(ch); i++; continue; }
+            if (ch === "`") { state = "template"; keep(ch); i++; continue; }
+            if (ch === "}" && stack.length > 0 && depth === 0) {
+                state = stack.pop();
+                blank(ch);
+                i++;
+                continue;
+            }
+            if (ch === "{") depth++;
+            if (ch === "}") depth--;
+            keep(ch);
+            i++;
+            continue;
+        }
+
+        if (state === "line") {
+            if (ch === "\n") state = "code";
+            blank(ch);
+            i++;
+            continue;
+        }
+        if (state === "block") {
+            if (ch === "*" && next === "/") { state = "code"; blank(ch); blank(next); i += 2; continue; }
+            blank(ch);
+            i++;
+            continue;
+        }
+        if (state === "'" || state === '"') {
+            if (ch === "\\") { blank(ch); blank(next ?? ""); i += 2; continue; }
+            if (ch === state) { state = "code"; keep(ch); i++; continue; }
+            blank(ch);
+            i++;
+            continue;
+        }
+        // template
+        if (ch === "\\") { blank(ch); blank(next ?? ""); i += 2; continue; }
+        if (ch === "`") { state = "code"; keep(ch); i++; continue; }
+        if (ch === "$" && next === "{") {
+            stack.push("template");
+            state = "code";
+            depth = 0;
+            blank(ch); blank(next);
+            i += 2;
+            continue;
+        }
+        blank(ch);
+        i++;
+    }
+    return out;
+}
+
 function topLevelNames(code) {
     const names = [];
+    const masked = maskLiterals(code);
     DECL_RE.lastIndex = 0;
     let m;
-    while ((m = DECL_RE.exec(code)) !== null) names.push({ kind: m[1], name: m[2] });
+    while ((m = DECL_RE.exec(masked)) !== null) names.push({ kind: m[1], name: m[2] });
     return names;
 }
 

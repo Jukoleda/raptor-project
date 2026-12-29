@@ -4,6 +4,40 @@ Todos los cambios notables de este proyecto se documentan en este archivo.
 
 El formato está basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/).
 
+## [0.10.0] - 2026-12-29
+
+Un mundo 3D que no rasteriza nada.
+
+### Añadido
+- **Las Salas** (`salas.html`) — un complejo de habitaciones recorrible en
+  primera persona, renderizado entero por un **path tracer** en el fragment
+  shader. Por cada píxel se lanza un rayo desde el ojo y se sigue rebotando
+  hasta seis veces, con muestreo directo de las lámparas (que son rectángulos,
+  no puntos). De ahí salen solas las sombras suaves, el color que rebota de una
+  pared a otra, la oclusión ambiental y los reflejos del espejo. El resultado se
+  promedia en un búfer de coma flotante fotograma tras fotograma: quedarse
+  quieto converge a una imagen limpia, moverse muestra la basta.
+- **`components/render/RenderTarget`** — dibujar fuera de pantalla y poder leer
+  lo dibujado. Pide float, cae a medio float y por último a bytes, y dice cuál
+  consiguió: acumular en 8 bits no converge, se bandea.
+- **`components/render/ScreenPass`** y `dataTexture` — un fragment shader sobre
+  cada píxel, con los uniformes descubiertos del programa enlazado en vez de
+  declarados dos veces, y una forma de mandarle a la GPU más datos de los que
+  caben en uniformes.
+- **`components/controls/FirstPerson`** — caminar desde dentro: captura del
+  ratón, cabeceo recortado antes de la vertical, movimiento normalizado antes de
+  escalar (dos teclas no pueden correr más que una) y colisión eje a eje, que es
+  lo que hace que te deslices por una pared en vez de quedarte pegado.
+- **`components/audio/wavUrl`** se publica también desde el barrel del audio.
+
+### Corregido
+- **El escáner de nombres duplicados del build leía GLSL como JavaScript.** Un
+  `const float EPS = 0.002;` en columna 0 dentro de un template literal parece
+  una declaración de nivel superior llamada `float`, y el build se negaba a
+  generar la página por un choque que no existía. Ahora enmascara cadenas,
+  literales de plantilla y comentarios antes de escanear. Los shaders anteriores
+  solo se libraban por estar indentados.
+
 ## [0.9.0] - 2026-10-11
 
 Un segundo juego, y las dos piezas del framework que hacían falta para hacerlo.

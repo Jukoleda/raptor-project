@@ -94,6 +94,7 @@ suite("pages", async () => {
         ["dyno.html", "raptorDyno"], ["drive.html", "raptorDrive"],
         ["sprites.html", "raptorSprites"], ["assets.html", "raptorAssets"],
         ["bosque.html", "raptorBosque"], ["muro.html", "raptorMuro"],
+        ["salas.html", "raptorSalas"],
     ];
     for (const [file, handle] of pages) {
         const { page, errors } = await open(file, null, { expect: EXPECTED_404 });
@@ -110,7 +111,7 @@ suite("pages", async () => {
             ok(`${file} expone window.${handle}`, await page.evaluate((h) => !!window[h], handle));
             // The game runs full-bleed with no side panel; everything else has one.
             // The two games run full-bleed with no side panel; everything else has one.
-            if (file !== "bosque.html" && file !== "muro.html") {
+            if (file !== "bosque.html" && file !== "muro.html" && file !== "salas.html") {
                 ok(`${file} construye el panel`, shape.cards > 0, `${shape.cards} tarjetas`);
             }
         }
@@ -1657,6 +1658,181 @@ suite("muro", async () => {
 
     ok("muro: sin errores", errors.length === 0, errors.join(" | "));
     await page.close();
+});
+
+// --- Las Salas: trazado de rayos ------------------------------------------
+//
+// Lo que se comprueba no es "sale una imagen" sino las tres cosas de las que
+// depende que sea trazado de rayos y no una mancha: que los rayos encuentren el
+// edificio, que acumular promedie de verdad, y que los rebotes aporten luz.
+suite("salas", async () => {
+    // --- Las reglas, sin navegador ---
+    const level = await import("../salas/level.js");
+    const a = level.buildComplex({ cells: 3, seed: 20261229, extraDoors: 3 });
+    const b = level.buildComplex({ cells: 3, seed: 20261229, extraDoors: 3 });
+    const c = level.buildComplex({ cells: 3, seed: 99, extraDoors: 3 });
+    ok("el mismo plano sale siempre igual",
+        JSON.stringify(a.boxes) === JSON.stringify(b.boxes), `${a.boxes.length} cajas`);
+    ok("otra semilla da otro edificio",
+        JSON.stringify(a.boxes) !== JSON.stringify(c.boxes));
+    ok("el edificio entra en el presupuesto del trazador",
+        a.boxes.length <= level.MAX_BOXES, `${a.boxes.length} de ${level.MAX_BOXES}`);
+    // Un árbol de expansión sobre 9 salas necesita 8 puertas; las de más son
+    // los bucles que lo convierten en edificio y no en laberinto.
+    ok("todas las salas quedan conectadas",
+        a.doorways >= a.cells * a.cells - 1, `${a.doorways} puertas`);
+    ok("hay luces y hay espejo",
+        a.lights.length > 0 && a.boxes.some((x) => x.material === level.MATERIAL.MIRROR),
+        `${a.lights.length} luces`);
+
+    // --- La página ---
+    const { page, errors } = await open("salas.html");
+    await page.waitForFunction(() => !!window.raptorSalas, { timeout: 25000 });
+    // Rasterizador por software: trazar pequeño o cada fotograma tarda eones.
+    await page.evaluate(() => { window.raptorSalas.setScale(0); window.raptorSalas.bounces = 2; });
+    await page.waitForTimeout(600);
+
+    ok("el acumulador tiene precisión de coma flotante",
+        ["float", "half"].includes(await page.evaluate(() => window.raptorSalas.precision)),
+        await page.evaluate(() => window.raptorSalas.precision));
+
+    // Estadísticas de un búfer: media y máximo de la suma RGB.
+    const measure = (mode, bounces, settle = 2600) => page.evaluate(async ([m, bn, ms]) => {
+        const api = window.raptorSalas;
+        api.bounces = bn;
+        api.debug = m;
+        await new Promise((r) => setTimeout(r, ms));
+        const px = api.readTarget();
+        let sum = 0, max = 0, nonZero = 0;
+        for (let i = 0; i < px.length; i += 4) {
+            const v = px[i] + px[i + 1] + px[i + 2];
+            sum += v;
+            if (v > max) max = v;
+            if (v > 1e-6) nonZero++;
+        }
+        const n = px.length / 4;
+        return { mean: sum / n, max, nonZero: nonZero / n, samples: api.samples };
+    }, [mode, bounces, settle]);
+
+    // Modo 1: la normal de la cara golpeada. Si los rayos no encontraran el
+    // edificio esto sería cielo, no geometría.
+    const normals = await measure(1, 2, 1200);
+    ok("los rayos encuentran el edificio en toda la pantalla",
+        normals.nonZero > 0.99, JSON.stringify(normals));
+
+    // El que importa. Acumular tiene que *promediar*: la media de muchas
+    // muestras debe coincidir con la esperanza de una sola. Cuando el búfer de
+    // historia se leía negro —una textura float con filtro lineal sin la
+    // extensión que lo permite queda incompleta y se muestrea en negro— el
+    // resultado era color/n, y la imagen se oscurecía cuanto más convergía.
+    const oneSample = await measure(5, 1, 2600);      // camino completo, sin mezclar
+    const averaged = await measure(0, 1, 2600);       // el mismo camino, acumulado
+    const ratio = averaged.mean / oneSample.mean;
+    ok("acumular promedia en vez de dividir",
+        ratio > 0.8 && ratio < 1.25,
+        `media 1 muestra ${oneSample.mean.toFixed(4)} · acumulada ${averaged.mean.toFixed(4)} · razón ${ratio.toFixed(2)}`);
+    // Y promediar tiene que *servir*: el máximo de una muestra suelta está lleno
+    // de luciérnagas que el promedio aplana.
+    ok("promediar aplana las luciérnagas",
+        averaged.max < oneSample.max * 0.8,
+        `máx 1 muestra ${oneSample.max.toFixed(2)} · acumulado ${averaged.max.toFixed(2)}`);
+
+    // Luz indirecta: con un rebote solo hay luz directa, así que el techo —que
+    // mira hacia abajo, lejos del panel— queda negro. Con más, se ilumina.
+    const direct = await measure(0, 1, 2600);
+    const bounced = await measure(0, 3, 2600);
+    ok("más rebotes traen más luz",
+        bounced.mean > direct.mean * 1.15,
+        `1 rebote ${direct.mean.toFixed(4)} · 3 rebotes ${bounced.mean.toFixed(4)}`);
+
+    // Moverse invalida lo acumulado: eran estimaciones de lo que veía otra
+    // cámara. Con una tecla de verdad y no moviendo al jugador por fuera de su
+    // `update`, que es como lo hice primero — el código no tiene forma de ver
+    // un cambio que nadie le contó, y el test fallaba por eso y no por el bug
+    // que pretendía buscar.
+    const moving = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        api.debug = 0;
+        api.resetAccumulation();
+        await new Promise((r) => setTimeout(r, 2000));
+        const quieto = api.samples;
+
+        api.app.keyboard.press("w");
+        await new Promise((r) => setTimeout(r, 900));
+        const andando = api.samples;
+        const movido = { x: api.player.position.x, z: api.player.position.z };
+
+        api.app.keyboard.release("w");
+        await new Promise((r) => setTimeout(r, 1500));
+        return { quieto, andando, despues: api.samples, movido };
+    });
+    ok("andando no se acumula, parado sí",
+        moving.quieto > 3 && moving.andando <= 2 && moving.despues > moving.andando,
+        JSON.stringify(moving));
+    ok("y la tecla mueve al jugador de verdad",
+        Math.hypot(moving.movido.x, moving.movido.z) > 0.2, JSON.stringify(moving.movido));
+
+    ok("salas: sin errores", errors.length === 0, errors.join(" | "));
+    await page.close();
+});
+
+// --- Primera persona ------------------------------------------------------
+
+suite("primera persona", async () => {
+    const { default: FirstPerson } = await import("../components/controls/firstPerson.js");
+
+    // Mirar: el cabeceo se recorta antes de la vertical, donde la matriz de
+    // vista colapsa y el mundo gira entero en un fotograma.
+    const player = new FirstPerson({ position: { x: 0, y: 0, z: 0 }, yaw: 0 });
+    player.look(0, -10000);
+    ok("el cabeceo se recorta antes de la vertical",
+        player.pitch === 87, String(player.pitch));
+    player.look(0, 20000);
+    ok("y por abajo también", player.pitch === -87, String(player.pitch));
+
+    // La derecha del jugador. A yaw 0 mira hacia +Z, y en un sistema a derechas
+    // con +Y arriba eso pone +X a su izquierda: la derecha es −X. Equivocar el
+    // signo hace que D desplace a la izquierda.
+    player.pitch = 0;
+    player.yaw = 0;
+    const f = player.forward;
+    const r = player.right;
+    ok("adelante a yaw 0 es +Z", Math.abs(f.z - 1) < 1e-9 && Math.abs(f.x) < 1e-9, JSON.stringify(f));
+    ok("la derecha es −X, no +X", r.x < -0.99, JSON.stringify(r));
+    ok("adelante y derecha son perpendiculares",
+        Math.abs(f.x * r.x + f.z * r.z) < 1e-9);
+
+    // Dos teclas a la vez no pueden ser más rápidas que una.
+    const straight = new FirstPerson({ position: { x: 0, y: 0, z: 0 }, speed: 10 });
+    straight.update(1, { move: { x: 0, z: 1 }, solids: [] });
+    const onlyForward = Math.hypot(straight.position.x, straight.position.z);
+    const diagonal = new FirstPerson({ position: { x: 0, y: 0, z: 0 }, speed: 10 });
+    diagonal.update(1, { move: { x: 1, z: 1 }, solids: [] });
+    const bothKeys = Math.hypot(diagonal.position.x, diagonal.position.z);
+    ok("correr en diagonal no es más rápido",
+        Math.abs(bothKeys - onlyForward) < 1e-6,
+        `recto ${onlyForward.toFixed(3)} · diagonal ${bothKeys.toFixed(3)}`);
+
+    // Colisión: una pared detiene el eje bloqueado y deja pasar el otro, que es
+    // lo que significa deslizarse por una pared en vez de quedarse pegado.
+    const wall = [{ min: { x: 1, y: 0, z: -10 }, max: { x: 2, y: 3, z: 10 } }];
+    const slider = new FirstPerson({ position: { x: 0, y: 0, z: 0 }, speed: 10, radius: 0.3 });
+    slider.update(1, { move: { x: 0, z: 0 }, solids: wall });
+    slider.position.x = 0.5;
+    slider.position.z = 0;
+    // Empujando en diagonal contra la pared: x bloqueado, z libre.
+    slider.yaw = 0;
+    slider.update(0.1, { move: { x: -1, z: 1 }, solids: wall });   // −x local = hacia +X mundo
+    ok("una pared frena su eje y deja libre el otro",
+        slider.position.x <= 0.7001 && slider.position.z > 0.05,
+        JSON.stringify(slider.position));
+
+    // Un dintel a la altura de la cabeza no es una pared: se pasa por debajo.
+    const lintel = [{ min: { x: -5, y: 2.3, z: 1 }, max: { x: 5, y: 3.2, z: 2 } }];
+    const walker = new FirstPerson({ position: { x: 0, y: 0, z: 0 }, speed: 10, eyeHeight: 1.62 });
+    walker.update(0.2, { move: { x: 0, z: 1 }, solids: lintel });
+    ok("se puede pasar por debajo de un dintel",
+        walker.position.z > 1.5, String(walker.position.z.toFixed(2)));
 });
 
 // --- Phone ---------------------------------------------------------------

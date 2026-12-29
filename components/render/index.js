@@ -7,3 +7,5 @@ export {
     viewHalfExtents, aspectOf, projectionFor,
 } from "./projection.js";
 export { clientToNdc, ndcToCanvasPixels, toClientPixels } from "./screen.js";
+export { default as RenderTarget } from "./renderTarget.js";
+export { default as ScreenPass, dataTexture } from "./screenPass.js";

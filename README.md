@@ -97,6 +97,7 @@ sprites.html               # GENERADO: sprites, texturas y animación, doble cli
 assets.html                # GENERADO: carga de assets con manifiesto, doble clic
 bosque.html                # GENERADO: El Bosque, un juego completo, doble clic
 muro.html                  # GENERADO: El Muro, un rompeladrillos, doble clic
+salas.html                 # GENERADO: Las Salas, trazado de rayos, doble clic
 shapes3d.html              # GENERADO: formas 3D con luz y cámara orbital
 editor3d.html              # GENERADO: editor 3D
 tanks3d.html               # GENERADO: cañón vs blindaje en 3D
@@ -155,6 +156,10 @@ muro/                      # El Muro: un rompeladrillos
   endScene.js              # Resultado y mejor marca de la sesión
   level.js                 # Las reglas: muros por nivel, puntuación, velocidad
   art.js                   # Los seis sonidos, sintetizados al arrancar
+salas/                     # Las Salas: trazado de rayos en primera persona
+  main.js                  # Arranque, pasadas de pantalla, acumulación, HUD
+  tracer.js                # El path tracer: GLSL de trazado y de tono
+  level.js                 # El edificio como cajas: salas, puertas, luces
 components/
   index.js                 # Barrel de barrels: toda la superficie pública
   app.js                   # App: arranque, canvas, panel, entrada, ciclo de vida
@@ -245,6 +250,7 @@ motor embebidos, funcionan incluso offline vía `file://`:
 - `assets.html` — carga de assets: manifiesto, progreso y errores (ver abajo).
 - `bosque.html` — **El Bosque**: un juego completo con menú (ver abajo).
 - `muro.html` — **El Muro**: un rompeladrillos a pantalla completa (ver abajo).
+- `salas.html` — **Las Salas**: trazado de rayos en tiempo real (ver abajo).
 
 **Online:** publicado con GitHub Pages en
 <https://jukoleda.github.io/raptor-project/>. El workflow
@@ -1177,6 +1183,81 @@ conviene hacer a propósito y no por descuido.
 - **No se pisa consigo mismo.** Dos `go()` a la vez —una tecla y un clic en el
   mismo botón— harían dos desmontajes y dos montajes entrelazados. El segundo
   espera.
+
+## Las Salas: trazado de rayos en tiempo real
+
+`salas.html` es un complejo de habitaciones que se recorre en primera persona, y
+**no rasteriza nada**. No hay triángulos, ni búfer de profundidad, ni modelo de
+sombreado aproximado: por cada píxel se lanza un rayo desde el ojo, se busca qué
+encuentra, y desde ahí se sigue — rebotando, preguntándole a las lámparas si
+ven ese punto, y rebotando otra vez. La luz de la imagen es luz que de verdad
+recorrió un camino desde una lámpara hasta la cámara. De ahí el nombre: *path
+tracer*.
+
+Mové con **WASD**, mirá con el ratón (hacé clic para capturarlo, **Esc** lo
+suelta), **Tab** abre los ajustes y **F** va a pantalla completa.
+
+### Qué se ve, que un rasterizador no da gratis
+
+- **Sombras suaves.** Las lámparas son rectángulos, no puntos. Cada muestra
+  apunta a un sitio al azar del panel, así que el borde de una sombra es difuso
+  en proporción a lo grande que se vea la lámpara desde ahí. Nadie lo ajustó:
+  sale solo.
+- **Color que sangra.** Un rayo que rebota en una pared roja lleva rojo a donde
+  caiga después. Parate en un vano entre la sala roja y la verde y el suelo se
+  parte por la mitad.
+- **Oclusión ambiental**, en el sentido literal: un rincón está más oscuro
+  porque menos rayos de los que salen de él consiguen escapar hasta una lámpara.
+- **Reflejos de verdad.** La pared espejada refleja la sala que tenés detrás,
+  incluidas las partes que están fuera de pantalla, porque el rayo reflejado se
+  traza como cualquier otro. Un reflejo en espacio de pantalla no puede hacer
+  eso por definición.
+
+Lo más claro es mover el deslizador de **rebotes**. Con uno solo hay luz
+directa: el techo queda **negro** —mira hacia abajo, no le llega nada del panel
+que tiene pegado— y la sala de al lado también. Con tres o cuatro, la luz
+rebotada los ilumina.
+
+### El precio: ruido, y el tiempo como solución
+
+Una muestra por píxel es un camino al azar, y el promedio de una muestra es una
+estimación muy basta. El arreglo es tiempo: el resultado se promedia en un búfer
+de coma flotante fotograma tras fotograma, así que **quedarse quieto converge a
+una imagen limpia en cosa de un segundo** y moverse muestra la basta. Eso no es
+un atajo que esquive el trazado de rayos en tiempo real — es *cómo funciona* el
+trazado de rayos en tiempo real, menos el eliminador de ruido por hardware.
+
+Mientras caminás la mezcla se fija en un suelo (un tercio de cada fotograma es
+nuevo), lo que da un promedio exponencial de unos tres fotogramas: algo de
+estela en vez de ruido crudo, que es mucho más fácil de mirar.
+
+### Cómo está hecho
+
+Todo se traza contra **cajas alineadas a los ejes** con el método de las
+rebanadas, que es exacto y cuesta unas veinte operaciones. Un edificio son
+cajas, así que no hay malla, ni BVH, ni un solo test de triángulo. El paso
+siguiente obvio, si el edificio creciera, es una rejilla o un BVH: ahora mismo
+cada rayo prueba todas las cajas.
+
+El edificio viaja a la GPU **como una textura**, no como uniformes:
+`MAX_FRAGMENT_UNIFORM_VECTORS` es 4096 en un escritorio y puede ser 224 en un
+teléfono, y un edificio no entra en 224 en ninguna parte.
+
+Tres piezas del framework nacieron aquí:
+
+| Pieza | Para qué |
+| --- | --- |
+| `components/render/RenderTarget` | Dibujar fuera de pantalla, y **leer lo que dibujaste**. Pide float, cae a medio float y por último a bytes, y dice cuál consiguió: promediar mil muestras en 8 bits son mil muestras cuantizadas a 8 bits, y el bandeado no se va nunca. |
+| `components/render/ScreenPass` | Un fragment shader corrido sobre cada píxel, con los uniformes descubiertos del programa ya enlazado en vez de declarados dos veces. |
+| `components/controls/FirstPerson` | Caminar desde dentro: captura del ratón, cabeceo recortado, movimiento normalizado antes de escalar, y colisión eje a eje para deslizarse por una pared en vez de quedarse pegado. |
+
+### Rendimiento, con honestidad
+
+Las cifras que puedo medir aquí salen de un rasterizador **por software**
+(SwiftShader), que para esto es entre dos y tres órdenes de magnitud más lento
+que una GPU: 20 fps a 225×155. No sirven para predecir lo que vas a ver. Por eso
+el panel trae deslizadores de **resolución de trazado** (del 25% al 100% del
+lienzo) y de **rebotes**: si va lento, bajá la resolución primero.
 
 ## El Muro: el segundo juego
 
