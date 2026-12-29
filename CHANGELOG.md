@@ -4,6 +4,58 @@ Todos los cambios notables de este proyecto se documentan en este archivo.
 
 El formato está basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/).
 
+## [0.14.0] - 2026-12-29
+
+### Añadido
+- **La ráfaga**: clic central, `Q` o el botón RÁFAGA sueltan ocho chispas que
+  salen del ojo, viajan, rebotan en lo que encuentran y se apagan. Cada una es
+  una luz de verdad, así que lo que se ve no es el dibujo de un rayo sino la
+  pared iluminada por él mientras pasa — y una chispa que se cuela por una
+  puerta alumbra la sala de al lado, que no sabe nada de chispas.
+- `salas/photons.js`: el sistema, aparte y probado sin navegador. Las chispas
+  van como luces y no como geometría a propósito: una luz son tres uniformes
+  que se escriben gratis cada fotograma, y meterlas en la escena obligaría a
+  rehacer textura, rejilla y empaquetado en cada uno — 4,5 ms en un teléfono,
+  un cuarto del presupuesto a 60 por segundo, para mover ocho cajitas.
+- **El tope de resolución automática se aprende y se puede simular**: la regla
+  de subir y bajar salió del bucle de dibujo a `salas/autoScale.js`, que es una
+  función pura. Enterrada en un closure no había forma de probar que no
+  oscilara, y oscilar es su único modo de fallo serio.
+
+### Rendimiento
+- **El rayo de sombra salió de dentro del bucle de luces.** El comentario decía
+  que había uno por muestra y no uno por lámpara, y en una lane suelta es
+  cierto; en una GPU los píxeles de un mismo grupo eligen luces distintas, así
+  que el cuerpo del bucle se ejecuta en todos los índices que alguno pidió. Con
+  dos luces no se nota; con ocho, el fotograma se cae por un precipicio.
+  Medido, con una ráfaga viva: **0,80 a 1,50 fotogramas por segundo**. La
+  elección se queda dentro del bucle y el rayo se tira una sola vez, después.
+- **El automático no reacciona a una ráfaga.** Cuesta lo mismo que encender las
+  lámparas (1,48 contra 1,57 aquí) pero dura dos segundos y medio: bajar la
+  resolución por eso es tardar otros cinco en devolverla.
+
+### Arreglado
+- **Una chispa alumbraba sólo hacia abajo.** El muestreo de luces de esta demo
+  estaba escrito para paneles de techo y lleva el coseno del eje Y metido a
+  mano; una fuente puntual que hereda esa regla deja media sala a oscuras con
+  una luz flotando en medio, que parece una decisión artística y no un fallo.
+  Las chispas se muestrean ahora en sus tres ejes y emiten en redondo.
+- **El quitarruidos se comía las chispas.** El halo se sumaba dentro del
+  trazador, y el filtro —que se guía por normales y profundidad— ve una pared
+  lisa, decide que todos esos píxeles son el mismo píxel y reparte el núcleo
+  por la pared entera. Repartir no es un fallo suyo: es su trabajo. Lo que no
+  tiene ruido no pasa por él, así que el halo se dibuja ahora después, en el
+  pase de presentación, recortado por la profundidad de la guía para que una
+  chispa detrás de una pared no se vea a través de ella.
+- **El nombre de la tarjeta gráfica fallaba en teléfonos reales.** Un Samsung
+  informa `ANGLE ((Samsung Xclipse 540) on Vulkan 1.3.304)` dentro de otro
+  `ANGLE (...)`, y el fabricante lleva una coma en medio del nombre. El
+  recortador desenvolvía una sola capa y partía por comas.
+- **La banda muerta de la resolución automática era demasiado permisiva**: 36
+  fotogramas por segundo caían dentro, así que subía hasta el tope y se
+  quedaba ahí. Simulado contra un modelo del teléfono que lo destapó, ahora
+  acaba en 600p a 54 en vez de 900p a 36.
+
 ## [0.13.0] - 2026-12-29
 
 ### Arreglado

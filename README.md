@@ -1375,6 +1375,71 @@ en las mismas coordenadas bit a bit.
 El tope es de diez, y no es estético: cada bengala es una caja y una luz, y las
 dos cosas tienen un sitio contado en el shader.
 
+### La ráfaga
+
+Clic central, `Q`, o el botón RÁFAGA: ocho chispas salen del ojo en un cono,
+viajan, rebotan en lo que encuentran y se van apagando. Cada una es una luz de
+verdad, así que lo que se ve no es el dibujo de un rayo sino la pared iluminada
+por él mientras pasa, y una chispa que se cuela por una puerta alumbra la sala
+de al lado — que no sabe nada de chispas.
+
+Van como **luces y no como geometría**, y eso es la decisión entera. Una luz
+son tres uniformes que se escriben cada fotograma y no cuestan nada; meterlas
+en la escena obligaría a rehacer la textura, la rejilla y el empaquetado en
+cada fotograma, que en un teléfono son 4,5 ms — un cuarto del presupuesto a 60
+por segundo — para mover ocho cajitas. Verse se ven igual, porque el halo se
+dibuja aparte.
+
+Tres cosas salieron de mirarlo, y las tres eran de verdad.
+
+**Una chispa alumbraba sólo hacia abajo.** El muestreo de luces de esta demo
+está escrito para paneles de techo: muestrea la cara de abajo y lleva el coseno
+del eje Y metido a mano. Una fuente puntual que hereda esa regla deja media
+sala a oscuras con una luz flotando en medio, y eso no se lee como un fallo
+sino como una decisión artística, que es lo que lo hace difícil de ver.
+
+**El quitarruidos se comía las chispas.** El halo se sumaba dentro del
+trazador, antes de filtrar. El filtro se guía por normales y profundidad: ante
+una pared lisa todos esos píxeles son el mismo píxel para él, así que repartía
+el núcleo por la pared entera y lo que quedaba era una mancha. Repartir no es
+un fallo suyo, es su trabajo — el halo no es ruido, es una fórmula cerrada, y
+lo que no tiene ruido no tiene por qué pasar por el quitarruidos. Ahora se
+dibuja después, en el pase de presentación, recortado por la profundidad que ya
+guarda la guía del filtro para que una chispa detrás de una pared no se vea a
+través de ella. La diferencia, medida sobre la imagen final: de una pantalla
+lavada a un 0,36 % de píxeles por encima de 200 sobre un fondo de 32.
+
+**Y lo que la chispa alumbra está atado a su potencia, pero lo que la chispa
+*se ve* no.** Son dos preguntas distintas —una es física, la otra es cuánto
+ocupa en la imagen algo que, siendo un punto, no ocuparía nada— y con un solo
+número subir una quemaba la otra.
+
+Lo que cuesta tenía una sorpresa. La primera medición decía que una ráfaga se
+llevaba el 79 % del fotograma, y era verdad y no significaba nada: el edificio
+a oscuras no tiene **ninguna** luz de área —sólo la linterna, que va por otro
+camino— así que la ráfaga no multiplicaba ese trabajo, lo estrenaba. Contra la
+comparación justa, una sala con las lámparas encendidas, la ráfaga cuesta
+1,48 fotogramas por segundo contra 1,57: lo mismo.
+
+Pero buscando esa cifra apareció un cuello de botella de verdad, y viejo. El
+rayo de sombra estaba **dentro** del bucle que elige lámpara, con un comentario
+mío que decía que así hay uno por muestra y no uno por lámpara. En una lane
+suelta es cierto. En una GPU, los píxeles de un mismo grupo eligen luces
+distintas, así que el cuerpo del bucle se ejecuta en todos los índices que
+alguno de ellos pidió: con dos luces no se nota y con ocho el fotograma se cae
+por un precipicio. Sacarlo fuera —elegir dentro, trazar una vez después— llevó
+la ráfaga de 0,80 a 1,50, y también abarató las salas con lámparas.
+
+Y un número que decidí midiendo en vez de a ojo: bajar de ocho chispas a dos
+sólo compra un 22 % (1,46 contra 1,78). El coste está en que haya muestreo de
+luces, no en cuántas haya. Se quedan las ocho.
+
+Lo demás es ritmo: el cono abre 22°, cada chispa sale un poco más rápida o más
+lenta que la de al lado, y la imagen promedia sobre siete fotogramas. Sin la
+variación de velocidad las ocho van en formación y lo que se ve es una fila
+india subiendo por una pared; los siete fotogramas son a la vez menos ruido y
+la estela.
+
 ### Los espejos, y por qué estaban negros
 
 Apuntar la linterna a un espejo dejaba la sala entera a oscuras. No era
