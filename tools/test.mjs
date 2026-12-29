@@ -1668,19 +1668,50 @@ suite("muro", async () => {
 suite("salas", async () => {
     // --- Las reglas, sin navegador ---
     const level = await import("../salas/level.js");
-    const a = level.buildComplex({ cells: 3, seed: 20261229, extraDoors: 3 });
-    const b = level.buildComplex({ cells: 3, seed: 20261229, extraDoors: 3 });
-    const c = level.buildComplex({ cells: 3, seed: 99, extraDoors: 3 });
+    const a = level.buildComplex({ cells: 4, seed: 20261229, extraDoors: 3 });
+    const b = level.buildComplex({ cells: 4, seed: 20261229, extraDoors: 3 });
+    const c = level.buildComplex({ cells: 4, seed: 99, extraDoors: 3 });
     ok("el mismo plano sale siempre igual",
         JSON.stringify(a.boxes) === JSON.stringify(b.boxes), `${a.boxes.length} cajas`);
     ok("otra semilla da otro edificio",
         JSON.stringify(a.boxes) !== JSON.stringify(c.boxes));
     ok("el edificio entra en el presupuesto del trazador",
         a.boxes.length <= level.MAX_BOXES, `${a.boxes.length} de ${level.MAX_BOXES}`);
-    // Un árbol de expansión sobre 9 salas necesita 8 puertas; las de más son
+    // Un árbol de expansión sobre N salas necesita N−1 puertas; las de más son
     // los bucles que lo convierten en edificio y no en laberinto.
     ok("todas las salas quedan conectadas",
-        a.doorways >= a.cells * a.cells - 1, `${a.doorways} puertas`);
+        a.doorways >= a.rooms.length - 1, `${a.doorways} puertas para ${a.rooms.length} salas`);
+    // El plano es irregular a propósito: salas de tamaños y alturas distintas.
+    ok("las salas tienen tamaños distintos",
+        new Set(a.rooms.map((r) => r.cells.length)).size > 1,
+        a.rooms.map((r) => r.cells.length).sort((x, y) => y - x).join(","));
+    ok("y alturas de techo distintas",
+        Math.max(...a.rooms.map((r) => r.height)) - Math.min(...a.rooms.map((r) => r.height)) > 0.8,
+        a.rooms.map((r) => r.height.toFixed(1)).join(" "));
+    // Una sala fusionada puede salir en L, y el centro de la caja envolvente de
+    // una L cae en la muesca: en la sala de al lado o dentro de un muro. Ahí
+    // es donde colgaba la lámpara.
+    let fuera = 0;
+    let lamparas = 0;
+    for (const seed of [20261229, 7, 99, 1234, 55]) {
+        const plan = level.buildComplex({ cells: 4, seed });
+        plan.rooms.forEach((room, i) => {
+            if (!room.light) return;
+            lamparas++;
+            const cx = (room.light.min.x + room.light.max.x) / 2;
+            const cz = (room.light.min.z + room.light.max.z) / 2;
+            if (plan.roomAt(cx, cz) !== i + 1) fuera++;
+        });
+    }
+    ok("cada lámpara cuelga dentro de su propia sala",
+        fuera === 0, `${fuera} fuera de ${lamparas}`);
+
+    // Empezar a oscuras es empezar mirando una pantalla negra.
+    ok("se empieza en una sala con luz",
+        a.rooms.some((r) => r.light
+            && a.spawn.x >= r.minX && a.spawn.x <= r.maxX
+            && a.spawn.z >= r.minZ && a.spawn.z <= r.maxZ),
+        JSON.stringify(a.spawn));
     ok("hay luces y hay espejo",
         a.lights.length > 0 && a.boxes.some((x) => x.material === level.MATERIAL.MIRROR),
         `${a.lights.length} luces`);
@@ -1704,7 +1735,7 @@ suite("salas", async () => {
     // El suelo y el techo cubren todo el plano: en la rejilla estarían en cada
     // celda y se probarían una vez por celda cruzada en vez de una por rayo.
     ok("las cajas que cubren todo el plano salen de la rejilla",
-        g.bigCount >= 2 && g.bigCount <= gridMod.MAX_BIG_BOXES, `${g.bigCount} grandes`);
+        g.bigCount >= 1 && g.bigCount <= gridMod.MAX_BIG_BOXES, `${g.bigCount} grandes`);
 
     // --- La página ---
     const { page, errors } = await open("salas.html");
@@ -1732,7 +1763,23 @@ suite("salas", async () => {
             if (v > 1e-6) nonZero++;
         }
         const n = px.length / 4;
-        return { mean: sum / n, max, nonZero: nonZero / n, samples: api.samples };
+        // Ruido, medido como diferencia media entre píxeles vecinos. Ni el
+        // máximo ni la cola sirven: los dos están dominados por sitios que son
+        // legítimamente brillantes —un panel, el suelo justo debajo— y que
+        // salen igual de brillantes con una muestra que con mil. El ruido, en
+        // cambio, es exactamente lo que hace que dos vecinos difieran cuando la
+        // imagen de verdad es suave, y es lo único que promediar quita.
+        const [ancho, alto] = api.traceSize;
+        const valor = (x, y) => {
+            const i = (y * ancho + x) * 4;
+            return px[i] + px[i + 1] + px[i + 2];
+        };
+        let aspereza = 0;
+        let pares = 0;
+        for (let y = 0; y < alto; y++) {
+            for (let x = 0; x + 1 < ancho; x++) { aspereza += Math.abs(valor(x, y) - valor(x + 1, y)); pares++; }
+        }
+        return { mean: sum / n, max, aspereza: aspereza / pares, nonZero: nonZero / n, samples: api.samples };
     }, [mode, bounces, settle]);
 
     // Modo 1: la normal de la cara golpeada. Si los rayos no encontraran el
@@ -1748,8 +1795,16 @@ suite("salas", async () => {
     // resultado era color/n, y la imagen se oscurecía cuanto más convergía.
     // Con tres rebotes, no con uno: las luciérnagas —el píxel suelto que vuelve
     // cien veces más brillante que sus vecinos— nacen de los caminos
-    // indirectos, así que con luz directa sola no hay nada que aplanar y la
-    // comprobación no diría nada.
+    // indirectos, así que con luz directa sola no hay nada que aplanar.
+    //
+    // Y mirando al suelo, sin ninguna lámpara en cuadro: el brillo de un panel
+    // emisivo no tiene azar, así que sale idéntico en una muestra y en mil y
+    // se come el máximo, que es justo la cifra que esto quiere comparar.
+    await page.evaluate(() => {
+        const api = window.raptorSalas;
+        api.player.pitch = -32;
+        api.resetAccumulation();
+    });
     const oneSample = await measure(5, 3, 2600);      // camino completo, sin mezclar
     const averaged = await measure(0, 3, 2600);       // el mismo camino, acumulado
     const ratio = averaged.mean / oneSample.mean;
@@ -1758,12 +1813,23 @@ suite("salas", async () => {
         `media 1 muestra ${oneSample.mean.toFixed(4)} · acumulada ${averaged.mean.toFixed(4)} · razón ${ratio.toFixed(2)}`);
     // Y promediar tiene que *servir*: el máximo de una muestra suelta está lleno
     // de luciérnagas que el promedio aplana.
-    ok("promediar aplana las luciérnagas",
-        averaged.max < oneSample.max * 0.8,
-        `máx 1 muestra ${oneSample.max.toFixed(2)} · acumulado ${averaged.max.toFixed(2)}`);
+    ok("promediar quita el ruido",
+        averaged.aspereza < oneSample.aspereza * 0.5,
+        `diferencia media entre vecinos: ${oneSample.aspereza.toFixed(3)} en una muestra contra ${averaged.aspereza.toFixed(3)} acumulado`);
 
     // Luz indirecta: con un rebote solo hay luz directa, así que el techo —que
     // mira hacia abajo, lejos del panel— queda negro. Con más, se ilumina.
+    //
+    // Mirando al frente y no al suelo: el suelo justo debajo de una lámpara ya
+    // recibe casi toda su luz de forma directa, así que ahí los rebotes añaden
+    // poco y la comparación no mide lo que dice medir. La prueba anterior dejó
+    // la cámara apuntando hacia abajo, y eso bastó para que esta pasara de
+    // 1,44× a 1,08×.
+    await page.evaluate(() => {
+        const api = window.raptorSalas;
+        api.player.pitch = 0;
+        api.resetAccumulation();
+    });
     const direct = await measure(0, 1, 2600);
     const bounced = await measure(0, 3, 2600);
     ok("más rebotes traen más luz",

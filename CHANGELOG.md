@@ -48,6 +48,14 @@ Un mundo 3D que no rasteriza nada.
   los ajustes, porque una mejora que no se puede desactivar es una mejora que
   hay que creerse.
 - **Vista de coste** en el selector de vistas: cuántas cajas costó cada píxel.
+- **Plano generado sobre una retícula irregular.** Columnas y filas de anchos
+  distintos, y salas que ocupan varias celdas: galerías largas, gabinetes
+  cuadrados, salas en L, cada una con su altura de techo. Un plano típico son 8
+  a 11 salas de 4×6 a 16×13 metros, con techos de 2,7 a 4,6 m y tres sin
+  lámpara. Las puertas son un árbol de expansión sobre las salas más unos
+  bucles. Subir el presupuesto de cajas de 96 a 176 solo es asumible gracias a
+  la rejilla: un rayo prueba las pocas cajas de las celdas que cruza, así que el
+  total dejó de ser lo que paga cada rayo.
 
 ### Corregido
 - **Los modos de depuración 5 y 6 no hacían lo que decía su etiqueta.** El
@@ -55,6 +63,12 @@ Un mundo 3D que no rasteriza nada.
   trazar el camino completo, así que «sin acumular» mostraba luz directa y la
   vista de coste medía un rayo en vez de todo el camino. Las dos cosas se veían
   plausibles y ninguna era lo anunciado.
+- **Las lámparas de las salas en L colgaban fuera de la sala.** El centro de la
+  caja envolvente de una L cae en la muesca, que es la sala de al lado o un
+  muro. Ahora cuelgan del centro de la celda más grande de la sala, que sí está
+  dentro. Y se empieza en una sala **con** luz: la primera versión elegía la más
+  cercana al origen, que resultó ser una sin lámpara y con una sola puerta, así
+  que la demo abría en negro.
 - **Girar la cámara emborronaba la imagen entera.** La mezcla temporal se fijaba
   en un tercio siempre que hubiera movimiento, y eso trata igual dos cosas que
   no lo son: un paso desplaza una pared de cuatro metros un grado o dos, un

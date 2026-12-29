@@ -3215,274 +3215,419 @@ function randomRange(random, min, max) {
 // ===== salas/level.js =====
 // Las Salas — the building, with nothing on screen.
 //
-// A grid of rooms joined by doorways, built out of axis-aligned boxes and
-// nothing else. That is not a simplification, it is the point: the renderer
-// that goes with this traces rays against boxes analytically, so a world made
-// of boxes is a world it can light exactly rather than approximately. Walls,
-// floor, ceiling, lintels, pillars and the light panels themselves are all the
-// same primitive.
+// A plan drawn on an **irregular lattice**. The columns and rows are different
+// widths, and a room may take several cells, so the result is rooms of
+// genuinely different sizes and proportions — long galleries, square cabinets,
+// L-shaped halls — rather than the grid of identical boxes this started as.
+//
+// Why a lattice at all and not a BSP tree, which is the usual way to get varied
+// rooms: because every wall then lies on a lattice line, and two things fall
+// out of that for free. A wall between two cells of the *same* room simply is
+// not emitted, which is what makes a merged room read as one space. And the
+// renderer's acceleration grid, which sorts boxes by where they are on the
+// plan, stays perfectly aligned with the geometry it is sorting.
 //
 // Everything here is a pure function of the seed, so the same seed is the same
 // building every time — learnable, and testable without a browser.
-//
-// The layout is a maze: a random spanning tree over the grid, so every room is
-// reachable from every other, plus a few extra doorways knocked through so it
-// is a *complex* rather than one long corridor. A spanning tree alone gives
-// exactly one path between any two rooms, which reads as a maze; the extra
-// doors are what make it read as a building.
 
-const ROOM = 7.0;        // inside size of a room, in metres
-const WALL = 0.32;       // wall thickness
-const HEIGHT = 3.2;      // floor to ceiling
-const PITCH = ROOM + WALL;
-
+const WALL = 0.3;        // wall thickness
 const DOOR_WIDTH = 2.0;
 const DOOR_HEIGHT = 2.3;
+
+// Cell sizes are drawn from this range, which is what makes one room a corridor
+// and the next a hall.
+const MIN_CELL = 4.2;
+const MAX_CELL = 9.0;
+
+// Ceiling heights, per room. A low room next to a tall one is the cheapest way
+// to make a building feel built rather than generated, and it costs the tracer
+// nothing: light simply has further to fall.
+const MIN_HEIGHT = 2.7;
+const MAX_HEIGHT = 4.6;
 
 // What a surface is made of, as the shader reads it.
 const MATERIAL = { DIFFUSE: 0, MIRROR: 1 };
 
-// The renderer traces every box for every ray, so this is the budget the
-// building has to fit in. Checked when the level is built rather than left to
-// show up as the far half of the world quietly missing.
-const MAX_BOXES = 96;
+// The renderer traces every box in a cell for every ray, so this is the budget
+// the building has to fit in. Checked when the level is built rather than left
+// to show up as the far half of the world quietly missing.
+//
+// It used to be 96, which an irregular plan does not fit in. Raising it is only
+// affordable *because* of the acceleration grid: a ray tests the few boxes in
+// the cells it crosses, so the total stopped being what every ray pays.
+const MAX_BOXES = 176;
 
-// Room hues. Strong colours on purpose: bounced light carries the colour of
-// what it bounced off, and that is the single most recognisable thing a path
-// tracer does that a rasteriser does not. Pale walls would hide it.
+// How many rooms get a lamp. Each light costs a shadow ray per bounce per
+// pixel, so this is a performance decision and not a dressing one. Named apart
+// from the shader's own ceiling (tracer.js) because they answer different
+// questions, and because making level.js import it would be a cycle.
+const LIT_ROOMS = 7;
+
 const ROOM_COLORS = [
-    [0.72, 0.18, 0.16],   // rojo
-    [0.20, 0.52, 0.28],   // verde
+    [0.70, 0.20, 0.17],   // rojo
+    [0.21, 0.52, 0.29],   // verde
     [0.22, 0.34, 0.68],   // azul
-    [0.70, 0.56, 0.16],   // ocre
+    [0.70, 0.56, 0.17],   // ocre
     [0.52, 0.22, 0.58],   // violeta
-    [0.18, 0.54, 0.56],   // turquesa
+    [0.17, 0.54, 0.56],   // turquesa
+    [0.64, 0.33, 0.20],   // teja
+    [0.30, 0.44, 0.24],   // oliva
 ];
 
-const NEUTRAL = [0.62, 0.60, 0.57];
-const TRIM = [0.40, 0.39, 0.37];
+const FLOOR_COLOR = [0.55, 0.53, 0.50];
+const CEILING_COLOR = [0.42, 0.41, 0.39];
 
-// Light colours, warm and cool, so two lights in neighbouring rooms meet in a
-// doorway and the split is visible on the floor.
 const LIGHT_COLORS = [
     [1.00, 0.86, 0.62],
     [0.66, 0.80, 1.00],
     [1.00, 0.72, 0.52],
     [0.74, 1.00, 0.82],
+    [0.92, 0.78, 1.00],
 ];
 
-const box = (min, max, { albedo = NEUTRAL, emissive = [0, 0, 0], material = MATERIAL.DIFFUSE, passable = false } = {}) => ({
+const box = (min, max, { albedo = FLOOR_COLOR, emissive = [0, 0, 0], material = MATERIAL.DIFFUSE, passable = false } = {}) => ({
     min: { x: min[0], y: min[1], z: min[2] },
     max: { x: max[0], y: max[1], z: max[2] },
     albedo, emissive, material, passable,
 });
 
-// Where room (col, row) sits. The grid is centred on the origin so the player
-// spawns in the middle of the world rather than in a corner of it.
-function roomCentre(col, row, cells) {
-    const span = cells * PITCH;
-    return {
-        x: (col + 0.5) * PITCH - span / 2,
-        z: (row + 0.5) * PITCH - span / 2,
-    };
+// --- The lattice ----------------------------------------------------------
+
+// Edge positions for one axis: `cells` spans of random width, centred on zero.
+function lattice(cells, random) {
+    const widths = [];
+    for (let i = 0; i < cells; i++) widths.push(MIN_CELL + random() * (MAX_CELL - MIN_CELL));
+    const total = widths.reduce((sum, w) => sum + w, 0);
+    const edges = [-total / 2];
+    for (const w of widths) edges.push(edges[edges.length - 1] + w);
+    return edges;
 }
 
-// --- The maze ------------------------------------------------------------
+// --- Rooms, by merging cells ---------------------------------------------
 
-// Randomised depth-first search: the standard way to get a spanning tree whose
-// corridors wander instead of fanning out from one point. Returns the set of
-// open doorways as "col,row,dir" keys, dir 0 = east, 1 = south.
-function carve(cells, random, extraDoors) {
-    const open = new Set();
-    const seen = new Set();
-    const key = (c, r) => `${c},${r}`;
-    const stack = [[0, 0]];
-    seen.add(key(0, 0));
+// Union-find, which is the whole of "these cells are one room now".
+function makeUnion(count) {
+    const parent = Array.from({ length: count }, (_, i) => i);
+    const find = (i) => {
+        while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; }
+        return i;
+    };
+    return { find, union: (a, b) => { parent[find(a)] = find(b); } };
+}
 
-    while (stack.length > 0) {
-        const [c, r] = stack[stack.length - 1];
-        const neighbours = [];
-        if (c + 1 < cells && !seen.has(key(c + 1, r))) neighbours.push([c + 1, r, `${c},${r},0`]);
-        if (c - 1 >= 0 && !seen.has(key(c - 1, r))) neighbours.push([c - 1, r, `${c - 1},${r},0`]);
-        if (r + 1 < cells && !seen.has(key(c, r + 1))) neighbours.push([c, r + 1, `${c},${r},1`]);
-        if (r - 1 >= 0 && !seen.has(key(c, r - 1))) neighbours.push([c, r - 1, `${c},${r - 1},1`]);
+// Merges neighbouring cells into bigger rooms, capped so the plan keeps a mix
+// of sizes instead of collapsing into one hall.
+function mergeRooms(cells, random, { maxCells = 3 } = {}) {
+    // Drawn per plan, so one building is mostly small rooms and the next has
+    // two or three halls in it.
+    const share = 0.3 + random() * 0.3;
+    const count = cells * cells;
+    const union = makeUnion(count);
+    const size = new Array(count).fill(1);
 
-        if (neighbours.length === 0) { stack.pop(); continue; }
-        const [nc, nr, door] = neighbours[Math.floor(random() * neighbours.length)];
-        open.add(door);
-        seen.add(key(nc, nr));
-        stack.push([nc, nr]);
-    }
-
-    // Extra doorways: a spanning tree has exactly one route between any two
-    // rooms, which feels like a maze. A handful of loops makes it a building.
-    const candidates = [];
-    for (let c = 0; c < cells; c++) {
-        for (let r = 0; r < cells; r++) {
-            if (c + 1 < cells && !open.has(`${c},${r},0`)) candidates.push(`${c},${r},0`);
-            if (r + 1 < cells && !open.has(`${c},${r},1`)) candidates.push(`${c},${r},1`);
+    const pairs = [];
+    for (let r = 0; r < cells; r++) {
+        for (let c = 0; c < cells; c++) {
+            if (c + 1 < cells) pairs.push([r * cells + c, r * cells + c + 1]);
+            if (r + 1 < cells) pairs.push([r * cells + c, (r + 1) * cells + c]);
         }
     }
-    for (let i = 0; i < extraDoors && candidates.length > 0; i++) {
-        open.add(candidates.splice(Math.floor(random() * candidates.length), 1)[0]);
+    // Shuffled, so which cells join is not a function of their index order.
+    for (let i = pairs.length - 1; i > 0; i--) {
+        const j = Math.floor(random() * (i + 1));
+        [pairs[i], pairs[j]] = [pairs[j], pairs[i]];
     }
+
+    let merges = Math.floor(count * share);
+    for (const [a, b] of pairs) {
+        if (merges <= 0) break;
+        const ra = union.find(a);
+        const rb = union.find(b);
+        if (ra === rb) continue;
+        if (size[ra] + size[rb] > maxCells) continue;
+        union.union(ra, rb);
+        size[union.find(a)] = size[ra] + size[rb];
+        merges--;
+    }
+    return union;
+}
+
+// --- Doorways -------------------------------------------------------------
+
+// A spanning tree over the *rooms*, so every room is reachable, plus a few
+// extra doors so the plan is a building and not a maze with one route through.
+function connectRooms(cells, roomOf, random, extraDoors) {
+    // Every place two different rooms meet is a possible doorway.
+    const candidates = [];
+    for (let r = 0; r < cells; r++) {
+        for (let c = 0; c < cells; c++) {
+            const here = roomOf(r * cells + c);
+            if (c + 1 < cells && roomOf(r * cells + c + 1) !== here) {
+                candidates.push({ key: `v:${c}:${r}`, a: here, b: roomOf(r * cells + c + 1) });
+            }
+            if (r + 1 < cells && roomOf((r + 1) * cells + c) !== here) {
+                candidates.push({ key: `h:${c}:${r}`, a: here, b: roomOf((r + 1) * cells + c) });
+            }
+        }
+    }
+    for (let i = candidates.length - 1; i > 0; i--) {
+        const j = Math.floor(random() * (i + 1));
+        [candidates[i], candidates[j]] = [candidates[j], candidates[i]];
+    }
+
+    // Kruskal: take an edge whenever it joins two parts that were not joined.
+    const ids = [...new Set(candidates.flatMap((e) => [e.a, e.b]))];
+    const index = new Map(ids.map((id, i) => [id, i]));
+    const union = makeUnion(ids.length);
+    const open = new Set();
+    const spare = [];
+    for (const edge of candidates) {
+        const a = union.find(index.get(edge.a));
+        const b = union.find(index.get(edge.b));
+        if (a === b) { spare.push(edge); continue; }
+        union.union(a, b);
+        open.add(edge.key);
+    }
+    for (let i = 0; i < extraDoors && i < spare.length; i++) open.add(spare[i].key);
     return open;
 }
 
-// --- Walls ---------------------------------------------------------------
+// --- Walls ----------------------------------------------------------------
 
-// One wall segment, with or without a hole in it. A doorway is three boxes:
-// the piece either side and the lintel over the top — which is also why the
-// player's collision has to ignore boxes above head height, or the lintel is a
-// wall.
-function wallSegment(out, { axis, centre, from, to, albedo, material, doorway }) {
+// One stretch of wall, solid or with a doorway punched through it. A doorway is
+// the pieces either side plus the lintel over the top — which is also why the
+// player's collision ignores boxes above head height, or the lintel is a wall.
+function wallRun(out, { axis, centre, from, to, height, albedo, material, doorway }) {
     const half = WALL / 2;
-    const push = (a0, a1) => {
-        if (a1 - a0 < 1e-4) return;
-        if (axis === "x") out.push(box([centre - half, 0, a0], [centre + half, HEIGHT, a1], { albedo, material }));
-        else out.push(box([a0, 0, centre - half], [a1, HEIGHT, centre + half], { albedo, material }));
+    const push = (a0, a1, y0, y1) => {
+        if (a1 - a0 < 1e-4 || y1 - y0 < 1e-4) return;
+        if (axis === "x") out.push(box([centre - half, y0, a0], [centre + half, y1, a1], { albedo, material }));
+        else out.push(box([a0, y0, centre - half], [a1, y1, centre + half], { albedo, material }));
     };
 
-    if (!doorway) { push(from, to); return; }
+    if (!doorway || to - from < DOOR_WIDTH + 0.6) { push(from, to, 0, height); return; }
 
     const mid = (from + to) / 2;
-    const left = mid - DOOR_WIDTH / 2;
-    const right = mid + DOOR_WIDTH / 2;
-    push(from, left);
-    push(right, to);
-
-    // The lintel: above the opening, the full width of it.
-    if (axis === "x") {
-        out.push(box([centre - half, DOOR_HEIGHT, left], [centre + half, HEIGHT, right], { albedo, material }));
-    } else {
-        out.push(box([left, DOOR_HEIGHT, centre - half], [right, HEIGHT, centre + half], { albedo, material }));
-    }
+    push(from, mid - DOOR_WIDTH / 2, 0, height);
+    push(mid + DOOR_WIDTH / 2, to, 0, height);
+    // The lintel, from the top of the opening to the top of the wall. The two
+    // sides can be rooms of different heights, so the wall runs to the taller.
+    push(mid - DOOR_WIDTH / 2, mid + DOOR_WIDTH / 2, DOOR_HEIGHT, height);
 }
 
-// --- The building --------------------------------------------------------
+// --- The building ---------------------------------------------------------
 
-function buildComplex({ cells = 3, seed = 20261229, extraDoors = 3 } = {}) {
+function buildComplex({ cells = 4, seed = 20261229, extraDoors = 3 } = {}) {
     const random = createRandom(seed);
-    const span = cells * PITCH;
-    const half = span / 2;
-    const open = carve(cells, random, extraDoors);
+    const colEdges = lattice(cells, random);
+    const rowEdges = lattice(cells, random);
+    const union = mergeRooms(cells, random);
+    const roomOf = (cell) => union.find(cell);
 
+    // Room records, keyed by their union-find root.
+    const rooms = new Map();
+    for (let r = 0; r < cells; r++) {
+        for (let c = 0; c < cells; c++) {
+            const id = roomOf(r * cells + c);
+            if (!rooms.has(id)) {
+                rooms.set(id, { id, cells: [], height: 0, colour: null, light: null });
+            }
+            rooms.get(id).cells.push({ c, r });
+        }
+    }
+    // Deterministic order: a Map iterates in insertion order, which depends on
+    // the scan above and not on the hashing, so this is reproducible.
+    const roomList = [...rooms.values()];
+    roomList.forEach((room, i) => {
+        room.height = MIN_HEIGHT + random() * (MAX_HEIGHT - MIN_HEIGHT);
+        room.colour = ROOM_COLORS[i % ROOM_COLORS.length];
+        // Bounds of the room on the plan, for its light and its spawn point.
+        room.minX = Math.min(...room.cells.map((cell) => colEdges[cell.c]));
+        room.maxX = Math.max(...room.cells.map((cell) => colEdges[cell.c + 1]));
+        room.minZ = Math.min(...room.cells.map((cell) => rowEdges[cell.r]));
+        room.maxZ = Math.max(...room.cells.map((cell) => rowEdges[cell.r + 1]));
+        room.area = room.cells.length;
+
+        // A point guaranteed to be *inside* the room: the middle of its
+        // roomiest cell. The bounding box centre is not that — a merged room
+        // can be L-shaped, and the centre of an L's bounding box is in the
+        // notch, which is somebody else's room or a wall. Hanging the lamp
+        // there put it inside a wall, which is a dark room with a glowing
+        // rectangle embedded in the plaster next door.
+        const widest = room.cells.reduce((best, cell) => {
+            const area = (colEdges[cell.c + 1] - colEdges[cell.c]) * (rowEdges[cell.r + 1] - rowEdges[cell.r]);
+            return area > best.area ? { cell, area } : best;
+        }, { cell: room.cells[0], area: -1 }).cell;
+        room.anchor = {
+            x: (colEdges[widest.c] + colEdges[widest.c + 1]) / 2,
+            z: (rowEdges[widest.r] + rowEdges[widest.r + 1]) / 2,
+            width: colEdges[widest.c + 1] - colEdges[widest.c],
+            depth: rowEdges[widest.r + 1] - rowEdges[widest.r],
+        };
+    });
+
+    const open = connectRooms(cells, roomOf, random, extraDoors);
     const boxes = [];
     const lights = [];
 
-    // Floor and ceiling, one slab each. Neutral, so the colour on them is
-    // light that arrived from somewhere else rather than paint.
-    boxes.push(box([-half, -WALL, -half], [half, 0, half], { albedo: [0.55, 0.53, 0.50] }));
-    boxes.push(box([-half, HEIGHT, -half], [half, HEIGHT + WALL, half], { albedo: TRIM }));
+    const spanX = [colEdges[0], colEdges[cells]];
+    const spanZ = [rowEdges[0], rowEdges[cells]];
+    const tallest = Math.max(...roomList.map((room) => room.height));
 
-    const hueOf = (col, row) => ROOM_COLORS[(col * 2 + row * 3) % ROOM_COLORS.length];
+    // Floor: one slab under everything. The renderer pulls boxes this big out
+    // of the acceleration grid and tests them once per ray.
+    boxes.push(box([spanX[0] - WALL, -WALL, spanZ[0] - WALL], [spanX[1] + WALL, 0, spanZ[1] + WALL],
+        { albedo: FLOOR_COLOR }));
 
-    // One room is panelled in mirror, which is the other thing people recognise
-    // on sight: a real reflection of a room you cannot see from where you are.
-    const mirrorCol = Math.floor(random() * cells);
-    const mirrorRow = Math.floor(random() * cells);
-
-    // Walls running along Z, at every x boundary.
-    for (let i = 0; i <= cells; i++) {
-        const x = i * PITCH - half - WALL / 2 + WALL / 2;
-        for (let r = 0; r < cells; r++) {
-            const z0 = r * PITCH - half;
-            const z1 = z0 + PITCH;
-            const inner = i > 0 && i < cells;
-            const doorway = inner && open.has(`${i - 1},${r},0`);
-            const owner = i === cells ? cells - 1 : i;
-            const isMirror = inner && owner === mirrorCol && r === mirrorRow;
-            wallSegment(boxes, {
-                axis: "x", centre: i * PITCH - half, from: z0, to: z1,
-                albedo: isMirror ? [0.92, 0.93, 0.95] : hueOf(owner, r),
-                material: isMirror ? MATERIAL.MIRROR : MATERIAL.DIFFUSE,
-                doorway,
-            });
-            void x;
-        }
-    }
-
-    // Walls running along X, at every z boundary.
-    for (let j = 0; j <= cells; j++) {
+    // Ceilings: one per cell, at its room's height. Per cell rather than per
+    // room because a merged room can be L-shaped, and an L is not a box.
+    for (let r = 0; r < cells; r++) {
         for (let c = 0; c < cells; c++) {
-            const x0 = c * PITCH - half;
-            const x1 = x0 + PITCH;
-            const inner = j > 0 && j < cells;
-            const doorway = inner && open.has(`${c},${j - 1},1`);
-            const owner = j === cells ? cells - 1 : j;
-            wallSegment(boxes, {
-                axis: "z", centre: j * PITCH - half, from: x0, to: x1,
-                albedo: hueOf(c, owner),
-                material: MATERIAL.DIFFUSE,
-                doorway,
+            const room = rooms.get(roomOf(r * cells + c));
+            boxes.push(box(
+                [colEdges[c] - WALL / 2, room.height, rowEdges[r] - WALL / 2],
+                [colEdges[c + 1] + WALL / 2, room.height + WALL, rowEdges[r + 1] + WALL / 2],
+                { albedo: CEILING_COLOR },
+            ));
+        }
+    }
+
+    // One room is panelled in mirror: a real reflection of a room you cannot
+    // see from where you are is the thing people recognise on sight.
+    const mirrorRoom = roomList[Math.floor(random() * roomList.length)].id;
+
+    // Walls along Z, at every column line.
+    for (let c = 0; c <= cells; c++) {
+        for (let r = 0; r < cells; r++) {
+            const left = c > 0 ? roomOf(r * cells + c - 1) : null;
+            const right = c < cells ? roomOf(r * cells + c) : null;
+            if (left !== null && right !== null && left === right) continue;   // same room: no wall
+            const owner = rooms.get(right ?? left);
+            const other = left !== null && right !== null ? rooms.get(left) : null;
+            const isMirror = owner.id === mirrorRoom && other !== null;
+            wallRun(boxes, {
+                axis: "x",
+                centre: colEdges[c],
+                from: rowEdges[r] - WALL / 2,
+                to: rowEdges[r + 1] + WALL / 2,
+                height: Math.max(owner.height, other ? other.height : 0) + WALL,
+                albedo: isMirror ? [0.93, 0.94, 0.96] : owner.colour,
+                material: isMirror ? MATERIAL.MIRROR : MATERIAL.DIFFUSE,
+                doorway: other !== null && open.has(`v:${c - 1}:${r}`),
             });
         }
     }
 
-    // Ceiling panels. Not every room: a building where every room is lit the
-    // same is a building with no depth to it, and a dark room seen through a
-    // doorway from a bright one is most of what makes this worth tracing.
-    let colour = 0;
-    for (let c = 0; c < cells; c++) {
-        for (let r = 0; r < cells; r++) {
-            if ((c + r) % 2 === 1 && !(c === 1 && r === 1)) continue;
-            const centre = roomCentre(c, r, cells);
-            const tint = LIGHT_COLORS[colour++ % LIGHT_COLORS.length];
-            const w = 1.5;
-            const panel = {
-                min: { x: centre.x - w, y: HEIGHT - 0.12, z: centre.z - w },
-                max: { x: centre.x + w, y: HEIGHT - 0.02, z: centre.z + w },
-                albedo: [0, 0, 0],
-                emissive: [tint[0] * 7.5, tint[1] * 7.5, tint[2] * 7.5],
+    // Walls along X, at every row line.
+    for (let r = 0; r <= cells; r++) {
+        for (let c = 0; c < cells; c++) {
+            const above = r > 0 ? roomOf((r - 1) * cells + c) : null;
+            const below = r < cells ? roomOf(r * cells + c) : null;
+            if (above !== null && below !== null && above === below) continue;
+            const owner = rooms.get(below ?? above);
+            const other = above !== null && below !== null ? rooms.get(above) : null;
+            wallRun(boxes, {
+                axis: "z",
+                centre: rowEdges[r],
+                from: colEdges[c] - WALL / 2,
+                to: colEdges[c + 1] + WALL / 2,
+                height: Math.max(owner.height, other ? other.height : 0) + WALL,
+                albedo: owner.colour,
                 material: MATERIAL.DIFFUSE,
-                passable: true,
-            };
-            boxes.push(panel);
-            lights.push(panel);
+                doorway: other !== null && open.has(`h:${c}:${r - 1}`),
+            });
         }
     }
 
-    // A few things to cast shadows on each other. Without something standing on
-    // it, a floor is just a floor.
-    const props = Math.min(7, cells * cells - 2);
+    // Lights: the biggest rooms get one, sized to them, and the rest stay dark
+    // and are lit by what spills through their doorways. A building where every
+    // room is lit the same has no depth to it, and a dark room seen from a
+    // bright one is most of what makes this worth tracing.
+    const lit = [...roomList].sort((a, b) => b.area - a.area || a.id - b.id).slice(0, LIT_ROOMS);
+    lit.forEach((room, i) => {
+        const tint = LIGHT_COLORS[i % LIGHT_COLORS.length];
+        const cx = room.anchor.x;
+        const cz = room.anchor.z;
+        // Sized to the room, within reason: a hall gets a bigger panel, which
+        // also softens its shadows, because a wider lamp has a wider penumbra.
+        const w = Math.min(2.2, Math.max(0.9, room.anchor.width * 0.18));
+        const d = Math.min(2.2, Math.max(0.9, room.anchor.depth * 0.18));
+        const power = 7.0;
+        const panel = {
+            min: { x: cx - w, y: room.height - 0.12, z: cz - d },
+            max: { x: cx + w, y: room.height - 0.02, z: cz + d },
+            albedo: [0, 0, 0],
+            emissive: [tint[0] * power, tint[1] * power, tint[2] * power],
+            material: MATERIAL.DIFFUSE,
+            passable: true,
+        };
+        boxes.push(panel);
+        lights.push(panel);
+        room.light = panel;
+    });
+
+    // Something to cast shadows on. Without anything standing on it, a floor is
+    // just a floor.
+    const props = Math.min(8, roomList.length);
+    // Spawn in a *lit* room near the middle. The first version just took the
+    // room nearest the origin, which on this plan was a one-cell room with no
+    // lamp and one door: the demo opened on a black screen.
+    const spawnCandidates = roomList.filter((room) => room.light);
+    const spawnRoom = (spawnCandidates.length > 0 ? spawnCandidates : roomList).reduce((best, room) => {
+        const d = Math.hypot(room.anchor.x, room.anchor.z);
+        return d < best.d ? { room, d } : best;
+    }, { room: roomList[0], d: Infinity }).room;
+
     for (let i = 0; i < props; i++) {
-        const c = Math.floor(random() * cells);
-        const r = Math.floor(random() * cells);
-        if (c === Math.floor(cells / 2) && r === Math.floor(cells / 2)) continue;  // keep the spawn clear
-        const centre = roomCentre(c, r, cells);
-        const w = 0.35 + random() * 0.45;
-        const h = 0.5 + random() * 1.5;
-        const ox = (random() - 0.5) * (ROOM - 2.4);
-        const oz = (random() - 0.5) * (ROOM - 2.4);
-        boxes.push(box(
-            [centre.x + ox - w, 0, centre.z + oz - w],
-            [centre.x + ox + w, h, centre.z + oz + w],
-            { albedo: random() < 0.25 ? [0.95, 0.95, 0.96] : NEUTRAL,
-              material: random() < 0.25 ? MATERIAL.MIRROR : MATERIAL.DIFFUSE },
-        ));
+        const room = roomList[Math.floor(random() * roomList.length)];
+        if (room === spawnRoom) continue;
+        const w = 0.35 + random() * 0.5;
+        const h = 0.5 + random() * Math.min(1.8, room.height - 1.0);
+        const x = room.anchor.x + (random() - 0.5) * Math.max(0.2, room.anchor.width - 2.6);
+        const z = room.anchor.z + (random() - 0.5) * Math.max(0.2, room.anchor.depth - 2.6);
+        const shiny = random() < 0.25;
+        boxes.push(box([x - w, 0, z - w], [x + w, h, z + w], {
+            albedo: shiny ? [0.95, 0.95, 0.96] : [0.60, 0.58, 0.55],
+            material: shiny ? MATERIAL.MIRROR : MATERIAL.DIFFUSE,
+        }));
     }
 
     if (boxes.length > MAX_BOXES) {
         throw new Error(`Las Salas: el edificio tiene ${boxes.length} cajas y el trazador admite ${MAX_BOXES}`);
     }
 
-    const middle = roomCentre(Math.floor(cells / 2), Math.floor(cells / 2), cells);
     return {
         boxes,
         lights,
+        rooms: roomList,
         cells,
-        span,
-        spawn: { x: middle.x, y: 0, z: middle.z },
-        bounds: { minX: -half + 0.5, maxX: half - 0.5, minZ: -half + 0.5, maxZ: half - 0.5 },
+        span: Math.max(spanX[1] - spanX[0], spanZ[1] - spanZ[0]),
+        tallest,
+        spawn: { x: spawnRoom.anchor.x, y: 0, z: spawnRoom.anchor.z },
+        bounds: {
+            minX: spanX[0] + 0.6, maxX: spanX[1] - 0.6,
+            minZ: spanZ[0] + 0.6, maxZ: spanZ[1] - 0.6,
+        },
         doorways: open.size,
+        // Which room a point is in, for the HUD.
+        roomAt(x, z) {
+            for (const room of roomList) {
+                for (const cell of room.cells) {
+                    if (x >= colEdges[cell.c] && x <= colEdges[cell.c + 1]
+                        && z >= rowEdges[cell.r] && z <= rowEdges[cell.r + 1]) {
+                        return roomList.indexOf(room) + 1;
+                    }
+                }
+            }
+            return 0;
+        },
     };
 }
 
 // The boxes as the shader wants them: four RGBA texels per box, one row each.
 // Uniform arrays would be the obvious place for this, but
 // MAX_FRAGMENT_UNIFORM_VECTORS is 4096 on this desktop and as low as 224 on a
-// phone, and a building does not fit in 224 anywhere. A texture has no such
-// limit.
+// phone, and a building does not fit in 224 anywhere.
 const TEXELS_PER_BOX = 4;
 
 function packScene(boxes) {
@@ -4262,7 +4407,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     app.watchResize({ maxPixelRatio: 2 });
 
     // --- The building -----------------------------------------------------
-    const level = buildComplex({ cells: 3, seed: 20261229, extraDoors: 3 });
+    const level = buildComplex({ cells: 4, seed: 20261229, extraDoors: 3 });
     const packed = packScene(level.boxes);
     const sceneTexture = dataTexture(gl, { ...packed, precision: "float" });
 
@@ -4363,6 +4508,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     const kRes = kv("Resolución de trazado");
     const kGrid = kv("Rejilla");
     const kBoxes = kv("Cajas en escena");
+    const kRooms = kv("Salas");
     const kLights = kv("Luces");
     const kPrecision = kv("Acumulador");
 
@@ -4404,7 +4550,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     const settings = el("div", { className: "settings" }, [
         el("h2", { textContent: "Trazado de rayos" }),
         scaleCtl.row, bounceCtl.row, smoothCtl.row, exposureCtl.row, viewCtl.row,
-        kRes.row, kBoxes.row, kLights.row, kGrid.row, kPrecision.row,
+        kRes.row, kBoxes.row, kRooms.row, kLights.row, kGrid.row, kPrecision.row,
         button("Rejilla de aceleración: activada", () => toggleGrid()),
         button("Reiniciar acumulación", () => resetAccumulation()),
         hint("Cada fotograma lanza un rayo por píxel y lo sigue por los rebotes. "
@@ -4462,6 +4608,8 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         kGrid.v.textContent = `${grid.cells}×${grid.cells} · ${grid.averageCell.toFixed(1)}/celda + ${grid.bigCount}`;
         kRes.v.textContent = `${traceWidth()} × ${traceHeight()}`;
         kBoxes.v.textContent = String(level.boxes.length);
+        const alturas = level.rooms.map((r) => r.height);
+        kRooms.v.textContent = `${level.rooms.length} · techos ${Math.min(...alturas).toFixed(1)}–${Math.max(...alturas).toFixed(1)} m`;
         kLights.v.textContent = String(lights.length);
         kPrecision.v.textContent = precision === "float" ? "float 32 bits"
             : precision === "half" ? "float 16 bits" : "8 bits (sin precisión)";
@@ -4550,12 +4698,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         roomLabel.textContent = roomNameAt(player.position);
     });
 
+    // The plan is irregular now, so which room you are in is a question for the
+    // level and not for arithmetic on a lattice that no longer exists.
     function roomNameAt(p) {
-        const half = level.span / 2;
-        const pitch = level.span / level.cells;
-        const col = Math.min(level.cells - 1, Math.max(0, Math.floor((p.x + half) / pitch)));
-        const row = Math.min(level.cells - 1, Math.max(0, Math.floor((p.z + half) / pitch)));
-        return `${String.fromCharCode(65 + col)}${row + 1}`;
+        const index = level.roomAt(p.x, p.z);
+        return index > 0 ? String(index) : "—";
     }
 
     // The engine draws whatever is in its entity list, and an entity is
@@ -4664,7 +4811,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             RenderTarget.unbind(gl, canvas);
             return pixels;
         },
-        MATERIAL, HEIGHT,
+        MATERIAL,
         get state() {
             return {
                 position: { ...player.position }, yaw: player.yaw, pitch: player.pitch,

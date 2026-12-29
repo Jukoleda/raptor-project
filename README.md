@@ -1186,8 +1186,8 @@ conviene hacer a propósito y no por descuido.
 
 ## Las Salas: trazado de rayos en tiempo real
 
-`salas.html` es un complejo de habitaciones que se recorre en primera persona, y
-**no rasteriza nada**. No hay triángulos, ni búfer de profundidad, ni modelo de
+`salas.html` es un complejo de habitaciones generado, que se recorre en primera
+persona, y **no rasteriza nada**. No hay triángulos, ni búfer de profundidad, ni modelo de
 sombreado aproximado: por cada píxel se lanza un rayo desde el ojo, se busca qué
 encuentra, y desde ahí se sigue — rebotando, preguntándole a las lámparas si
 ven ese punto, y rebotando otra vez. La luz de la imagen es luz que de verdad
@@ -1199,6 +1199,32 @@ suelta), **Tab** abre los ajustes y **F** va a pantalla completa. En el teléfon
 hay **dos sticks**: el izquierdo camina, el derecho mira. Cuatro botones de
 flecha pueden decir «adelante» pero no «adelante y un poco a la izquierda», y no
 pueden decir a qué velocidad — por eso `TouchPad` ganó un stick analógico.
+
+### El plano, generado
+
+El edificio sale de una **retícula irregular**: las columnas y las filas tienen
+anchos distintos, y una sala puede ocupar varias celdas. De ahí salen salas de
+tamaños y proporciones de verdad distintas —galerías largas, gabinetes
+cuadrados, salas en L— con su propia altura de techo cada una, en vez de la
+cuadrícula de cajas idénticas con la que empezó. Un plano típico: 8 a 11 salas,
+de 4×6 a 16×13 metros, techos de 2,7 a 4,6 m, y tres de ellas sin lámpara.
+
+Retícula y no un árbol BSP, que es la forma habitual de conseguir salas
+variadas, por dos cosas que salen gratis cuando todas las paredes caen sobre
+líneas de la retícula. Una pared entre dos celdas de la **misma** sala
+sencillamente no se emite, que es lo que hace que una sala fusionada se lea como
+un solo espacio. Y la rejilla de aceleración del trazador, que ordena las cajas
+por dónde están en el plano, queda perfectamente alineada con la geometría que
+ordena.
+
+Las puertas son un árbol de expansión sobre las *salas* —así toda sala es
+alcanzable— más unas cuantas de más, porque un árbol de expansión solo tiene un
+camino entre dos puntos y eso se siente como un laberinto, no como un edificio.
+
+Las salas más grandes reciben lámpara y el resto se quedan a oscuras, iluminadas
+por lo que entra por sus vanos. Un edificio donde todas las salas están igual de
+iluminadas no tiene profundidad, y una sala oscura vista desde una luminosa es
+la mitad de la razón para trazar esto.
 
 ### Qué se ve, que un rasterizador no da gratis
 
@@ -1277,7 +1303,8 @@ rayo que cruza tres las prueba tres veces. Eran la mitad de lo que había en cad
 celda. Por eso una caja cuya huella cubre casi toda la rejilla se saca a una
 lista corta que se prueba **una vez por rayo**, antes de empezar a caminar.
 
-Medido, con 3 rebotes y 5 luces:
+Medido sobre el plano de 59 cajas con el que se desarrolló, a 3 rebotes y 5
+luces:
 
 | | cajas probadas por píxel | fps (SwiftShader) |
 | --- | --- | --- |

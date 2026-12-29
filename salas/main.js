@@ -27,7 +27,7 @@ import RenderTarget from "../components/render/renderTarget.js";
 import ScreenPass, { dataTexture } from "../components/render/screenPass.js";
 import FirstPerson from "../components/controls/firstPerson.js";
 import { clamp } from "../components/math/angles.js";
-import { buildComplex, packScene, HEIGHT, MATERIAL } from "./level.js";
+import { buildComplex, packScene, MATERIAL } from "./level.js";
 import { buildGrid, GRID_CELLS } from "./grid.js";
 import { TRACE_FRAGMENT, PRESENT_FRAGMENT, MAX_LIGHTS } from "./tracer.js";
 
@@ -139,7 +139,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     app.watchResize({ maxPixelRatio: 2 });
 
     // --- The building -----------------------------------------------------
-    const level = buildComplex({ cells: 3, seed: 20261229, extraDoors: 3 });
+    const level = buildComplex({ cells: 4, seed: 20261229, extraDoors: 3 });
     const packed = packScene(level.boxes);
     const sceneTexture = dataTexture(gl, { ...packed, precision: "float" });
 
@@ -240,6 +240,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     const kRes = kv("Resolución de trazado");
     const kGrid = kv("Rejilla");
     const kBoxes = kv("Cajas en escena");
+    const kRooms = kv("Salas");
     const kLights = kv("Luces");
     const kPrecision = kv("Acumulador");
 
@@ -281,7 +282,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     const settings = el("div", { className: "settings" }, [
         el("h2", { textContent: "Trazado de rayos" }),
         scaleCtl.row, bounceCtl.row, smoothCtl.row, exposureCtl.row, viewCtl.row,
-        kRes.row, kBoxes.row, kLights.row, kGrid.row, kPrecision.row,
+        kRes.row, kBoxes.row, kRooms.row, kLights.row, kGrid.row, kPrecision.row,
         button("Rejilla de aceleración: activada", () => toggleGrid()),
         button("Reiniciar acumulación", () => resetAccumulation()),
         hint("Cada fotograma lanza un rayo por píxel y lo sigue por los rebotes. "
@@ -339,6 +340,8 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         kGrid.v.textContent = `${grid.cells}×${grid.cells} · ${grid.averageCell.toFixed(1)}/celda + ${grid.bigCount}`;
         kRes.v.textContent = `${traceWidth()} × ${traceHeight()}`;
         kBoxes.v.textContent = String(level.boxes.length);
+        const alturas = level.rooms.map((r) => r.height);
+        kRooms.v.textContent = `${level.rooms.length} · techos ${Math.min(...alturas).toFixed(1)}–${Math.max(...alturas).toFixed(1)} m`;
         kLights.v.textContent = String(lights.length);
         kPrecision.v.textContent = precision === "float" ? "float 32 bits"
             : precision === "half" ? "float 16 bits" : "8 bits (sin precisión)";
@@ -427,12 +430,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         roomLabel.textContent = roomNameAt(player.position);
     });
 
+    // The plan is irregular now, so which room you are in is a question for the
+    // level and not for arithmetic on a lattice that no longer exists.
     function roomNameAt(p) {
-        const half = level.span / 2;
-        const pitch = level.span / level.cells;
-        const col = Math.min(level.cells - 1, Math.max(0, Math.floor((p.x + half) / pitch)));
-        const row = Math.min(level.cells - 1, Math.max(0, Math.floor((p.z + half) / pitch)));
-        return `${String.fromCharCode(65 + col)}${row + 1}`;
+        const index = level.roomAt(p.x, p.z);
+        return index > 0 ? String(index) : "—";
     }
 
     // The engine draws whatever is in its entity list, and an entity is
@@ -541,7 +543,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             RenderTarget.unbind(gl, canvas);
             return pixels;
         },
-        MATERIAL, HEIGHT,
+        MATERIAL,
         get state() {
             return {
                 position: { ...player.position }, yaw: player.yaw, pitch: player.pitch,
