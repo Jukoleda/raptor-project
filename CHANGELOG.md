@@ -4,6 +4,138 @@ Todos los cambios notables de este proyecto se documentan en este archivo.
 
 El formato está basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/).
 
+## [0.10.0] - 2026-12-29
+
+Un mundo 3D que no rasteriza nada.
+
+### Añadido
+- **Las Salas** (`salas.html`) — un complejo de habitaciones recorrible en
+  primera persona, renderizado entero por un **path tracer** en el fragment
+  shader. Por cada píxel se lanza un rayo desde el ojo y se sigue rebotando
+  hasta seis veces, con muestreo directo de las lámparas (que son rectángulos,
+  no puntos). De ahí salen solas las sombras suaves, el color que rebota de una
+  pared a otra, la oclusión ambiental y los reflejos del espejo. El resultado se
+  promedia en un búfer de coma flotante fotograma tras fotograma: quedarse
+  quieto converge a una imagen limpia, moverse muestra la basta.
+- **`components/render/RenderTarget`** — dibujar fuera de pantalla y poder leer
+  lo dibujado. Pide float, cae a medio float y por último a bytes, y dice cuál
+  consiguió: acumular en 8 bits no converge, se bandea.
+- **`components/render/ScreenPass`** y `dataTexture` — un fragment shader sobre
+  cada píxel, con los uniformes descubiertos del programa enlazado en vez de
+  declarados dos veces, y una forma de mandarle a la GPU más datos de los que
+  caben en uniformes.
+- **`components/controls/FirstPerson`** — caminar desde dentro: captura del
+  ratón, cabeceo recortado antes de la vertical, movimiento normalizado antes de
+  escalar (dos teclas no pueden correr más que una) y colisión eje a eje, que es
+  lo que hace que te deslices por una pared en vez de quedarte pegado.
+- **`TouchPad.stick()`** — un stick analógico. El knob sigue al dedo hasta el
+  borde y no más allá, captura el puntero (deslizarse fuera del disco sigue
+  dirigiendo en vez de caer a cero a mitad de giro) y tiene zona muerta. Las
+  Salas usa dos: el izquierdo camina, el derecho mira. Solo aparecen donde el
+  puntero es un dedo.
+- **`FirstPerson.turn(dYaw, dPitch)`** — girar en grados y no en píxeles de
+  ratón imaginarios, que es lo que un stick produce.
+- **`components/audio/wavUrl`** se publica también desde el barrel del audio.
+
+- **Rejilla de aceleración** (`salas/grid.js`) — antes cada rayo probaba las 59
+  cajas, para el rayo primario y otra vez por cada rayo de sombra en cada
+  rebote. Ahora el mundo está partido en celdas y el rayo las recorre con un
+  DDA, probando solo lo que hay en la celda en la que está y parando en cuanto
+  el impacto más cercano cae dentro de ella. Las cajas que cubren casi todo el
+  plano —el suelo y el techo— se sacan a una lista aparte que se prueba una vez
+  por rayo y no una por celda cruzada. **398 → 67 cajas probadas por píxel,
+  5,9× menos**; 8×8 celdas resultó ser el óptimo medido. Se puede apagar desde
+  los ajustes, porque una mejora que no se puede desactivar es una mejora que
+  hay que creerse.
+- **Vista de coste** en el selector de vistas: cuántas cajas costó cada píxel.
+- **El edificio no se acaba.** No hay plano: hay una función del lugar a lo que
+  hay ahí, y el trazador tiene una ventana de 7×7 celdas (unos 45 m, 230-300
+  cajas) alrededor del jugador que se reconstruye al cruzar a otra celda, en
+  0,4-1,7 ms. Ir a 27 km del origen y volver devuelve el mismo edificio hasta el
+  color de las paredes. La regla que lo hace posible: nada se decide mirando al
+  vecino — la retícula es `i × CELL + jitter(i)`, evaluable en tiempo constante;
+  las salas se reparten dentro de bloques de 2×2, así que una sala fusionada
+  nunca cruza un bloque; y las puertas se hashean por pared, así que las dos
+  celdas coinciden sin hablarse. Un 62 % de puertas deja el 97-99 % de las
+  celdas alcanzables desde el origen.
+- **Rejilla de 8×8 a 16×16** y topes del shader a 20 cajas por celda y 32 pasos:
+  la ventana ocupa el triple de área que el plano fijo anterior, así que las
+  celdas de 8×8 habían crecido a 5,6 m y guardaban nueve cajas cada una. Con
+  290 cajas la rejilla recorta **9,8×** las cajas probadas por rayo (eran 5,9×
+  con 59 cajas): cuanto más grande el edificio, más gana.
+- **Plano generado sobre una retícula irregular.** Columnas y filas de anchos
+  distintos, y salas que ocupan varias celdas: galerías largas, gabinetes
+  cuadrados, salas en L, cada una con su altura de techo. Un plano típico son 8
+  a 11 salas de 4×6 a 16×13 metros, con techos de 2,7 a 4,6 m y tres sin
+  lámpara. Las puertas son un árbol de expansión sobre las salas más unos
+  bucles. Subir el presupuesto de cajas de 96 a 176 solo es asumible gracias a
+  la rejilla: un rayo prueba las pocas cajas de las celdas que cruza, así que el
+  total dejó de ser lo que paga cada rayo.
+
+### Corregido
+- **Los modos de depuración 5 y 6 no hacían lo que decía su etiqueta.** El
+  bloque que atiende las vistas de un solo impacto los capturaba antes de
+  trazar el camino completo, así que «sin acumular» mostraba luz directa y la
+  vista de coste medía un rayo en vez de todo el camino. Las dos cosas se veían
+  plausibles y ninguna era lo anunciado.
+- **El jugador nacía dentro de un armario.** El spawn pedía una sala con luz y
+  se ponía en su centro, que es exactamente donde está el mueble cuando la sala
+  tiene uno: sellado dentro de una caja, sin poder dar un paso. Ahora pide una
+  sala con luz **y vacía**.
+- **Una sala a caballo del borde de la ventana se reordenaba.** Recogía sus
+  celdas según la ventana pasaba por encima, así que vista desde dos ventanas
+  distintas tenía distinta "celda más grande" y su lámpara colgaba en otro
+  sitio. El edificio cambiaba a tus espaldas mientras caminabas. Una sala tiene
+  que ser función de su identidad y de nada más.
+- **Las lámparas de las salas en L colgaban fuera de la sala.** El centro de la
+  caja envolvente de una L cae en la muesca, que es la sala de al lado o un
+  muro. Ahora cuelgan del centro de la celda más grande de la sala, que sí está
+  dentro. Y se empieza en una sala **con** luz: la primera versión elegía la más
+  cercana al origen, que resultó ser una sin lámpara y con una sola puerta, así
+  que la demo abría en negro.
+- **Girar la cámara emborronaba la imagen entera.** La mezcla temporal se fijaba
+  en un tercio siempre que hubiera movimiento, y eso trata igual dos cosas que
+  no lo son: un paso desplaza una pared de cuatro metros un grado o dos, un
+  golpe de ratón gira la vista treinta. Promediar tres fotogramas es invisible
+  en el primer caso y una estela en el segundo. Ahora la mezcla sigue cuánto se
+  movió la **imagen**, así que un giro rápido descarta la historia y vuelve
+  nítido. Hay además un deslizador de suavizado, y en 0 no reaprovecha nada.
+- **El escáner de nombres duplicados del build leía GLSL como JavaScript.** Un
+  `const float EPS = 0.002;` en columna 0 dentro de un template literal parece
+  una declaración de nivel superior llamada `float`, y el build se negaba a
+  generar la página por un choque que no existía. Ahora enmascara cadenas,
+  literales de plantilla y comentarios antes de escanear. Los shaders anteriores
+  solo se libraban por estar indentados.
+
+## [0.9.0] - 2026-10-11
+
+Un segundo juego, y las dos piezas del framework que hacían falta para hacerlo.
+
+### Añadido
+- **El Muro** (`muro.html`) — un rompeladrillos completo: menú, partida,
+  resultado, niveles generados, puntuación, vidas y mejor marca de la sesión.
+  Está aquí porque es de una forma distinta a El Bosque: sin hoja de sprites,
+  sin cámara que siga a nadie y sin mapa de casillas, usa en cambio las partes
+  que un juego cenital de recoger cosas no toca. El rebote es `collide` contra
+  el contorno real de cada ladrillo y `reflect`; la pala sigue al puntero con
+  `camera.screenToWorld`; los seis sonidos pasan por `app.audio` con el tono
+  variado por `rate`. Las reglas (`muro/level.js`) son puras y deterministas:
+  el mismo nivel es el mismo muro siempre.
+- **`components/audio/wavUrl`** — el sintetizador de WAV que vivía dentro de
+  `game/art.js`, movido a la capa de audio, que es de quien era el trabajo. El
+  Bosque lo importa ahora en vez de llevar su propia copia de la cabecera RIFF.
+- **`app.off(evento, handler)`** — se podía suscribir a los eventos de `App` y
+  no desuscribirse. Es una fuga con retardo: una escena que escucha "resize"
+  sigue redimensionando un mundo que ya no es suyo tres cambios de escena
+  después.
+
+### Cambiado
+- `app.watchResize()` y `app.toggleFullscreen()` pasan de no usarlos nadie
+  (0 y 1 de 16 páginas) a tener una página que los usa de verdad. El Muro va a
+  pantalla completa, sigue la caja CSS a la densidad del dispositivo y ajusta
+  el zoom de la cámara para que el campo entero entre en cualquier proporción
+  de ventana.
+
 ## [0.8.0] - 2026-08-07
 
 La capa de audio pasa a ser una capa.

@@ -1,0 +1,489 @@
+// Las Salas — the renderer. This is the part that answers "ray tracing".
+//
+// Nothing here rasterises. There are no triangles, no depth buffer and no
+// shading model being approximated: for every pixel the shader fires a ray out
+// of the eye, finds what it hits, and then keeps going — bouncing off what it
+// found, asking the lights whether they can see that point, and bouncing again.
+// The light in the image is light that actually travelled a path from a lamp to
+// the camera, which is where "path tracer" comes from.
+//
+// What that buys, and what no amount of rasteriser trickery gives you for free:
+//
+//   - **Soft shadows.** The lamps are rectangles, not points. A shadow ray aims
+//     at a random spot on the panel each sample, so a shadow edge is soft in
+//     proportion to how big the lamp looks from there — sharp under a small
+//     one, diffuse under a wide one. Nobody tuned that; it falls out.
+//   - **Colour bleeding.** A ray that bounces off a red wall carries red to
+//     wherever it lands next. Stand in a doorway between the red room and the
+//     green one and the floor between them splits down the middle.
+//   - **Ambient occlusion**, in the literal sense: a corner is darker because
+//     fewer of the rays leaving it escape to find a lamp.
+//   - **Real reflections.** The mirrored wall reflects the room behind you,
+//     including the parts of it off screen, because the reflected ray is traced
+//     like any other. A screen-space reflection cannot do that by definition.
+//
+// The price is noise. One sample per pixel is one random path, and the average
+// of one sample is a very rough guess. The fix is time: the result is averaged
+// into a float buffer frame after frame, so standing still converges to a clean
+// image in about a second, and moving shows the rough one. That is not a
+// shortcut around real-time ray tracing — it is how real-time ray tracing
+// works, minus the hardware denoiser.
+//
+// Everything is traced against axis-aligned boxes with the slab method, which
+// is exact and about twenty flops. A building is boxes, so there is no mesh,
+// no BVH and no triangle test anywhere in here. The obvious next step, if the
+// building got big, is a grid or a BVH: every ray currently tests every box.
+
+// Compile-time ceilings. The loops have to have constant bounds in GLSL ES 1.0,
+// so these are the maxima; `uBoxCount` and `uBounces` cut them short at run
+// time, which is what makes the quality sliders free. The box ceiling is the
+// world's to choose — it is a budget on how much building is resident at once,
+// not on the shader — so it comes from there rather than being declared twice
+// and drifting.
+import { MAX_BOXES } from "./world.js";
+import { MAX_CELL_BOXES, MAX_CELL_STEPS, MAX_BIG_BOXES } from "./grid.js";
+
+export const MAX_LIGHTS = 8;
+export const MAX_BOUNCES = 6;
+
+export const TRACE_FRAGMENT = `
+precision highp float;
+
+varying vec2 vUv;
+
+uniform vec2  uResolution;
+uniform vec3  uCamPos;
+uniform vec3  uCamForward;
+uniform vec3  uCamRight;
+uniform vec3  uCamUp;
+uniform float uTanHalfFov;
+uniform float uAspect;
+
+uniform sampler2D uScene;      // 4 texels per box: min+mat, max, albedo, emissive
+uniform vec2  uSceneSize;
+uniform float uBoxCount;
+
+// The acceleration grid: a plan of the building chopped into square cells, one
+// texel per cell saying where that cell's list of boxes starts and how long it
+// is, plus the flat list those point into.
+uniform sampler2D uCells;
+uniform sampler2D uIndices;
+uniform vec2  uGridOrigin;
+uniform vec2  uGridDims;
+uniform float uCellSize;
+uniform vec2  uIndexDims;
+uniform float uUseGrid;        // 0 = probar todas las cajas, para comparar
+// Boxes too big for the grid to sort — the floor and the ceiling — tested once
+// per ray rather than once per cell crossed.
+uniform float uBigBoxes[${MAX_BIG_BOXES}];
+uniform float uBigCount;
+
+uniform vec3  uLightMin[${MAX_LIGHTS}];
+uniform vec3  uLightMax[${MAX_LIGHTS}];
+uniform vec3  uLightColor[${MAX_LIGHTS}];
+uniform int   uLightCount;
+
+uniform sampler2D uHistory;
+uniform float uBlend;          // 1 = replace, 1/n = running average
+uniform float uFrame;
+uniform float uBounces;
+uniform vec3  uSky;
+// 0 off, 1 face normal, 2 albedo, 3 distance, 4 direct light only, 6 cost. A ray tracer
+// that comes out black has a dozen plausible causes and they all look the same;
+// being able to ask "what did the ray hit" separates geometry from shading in
+// one frame.
+uniform float uDebug;
+
+const float EPS = 0.002;
+const float INF = 1.0e9;
+const float PI = 3.14159265359;
+const float INV_PI = 0.31830988618;
+
+// --- Random ---------------------------------------------------------------
+// No bitwise operators in GLSL ES 1.0, so the usual integer hashes are out.
+// These are the float ones (Hoskins): enough decorrelation for Monte Carlo,
+// and the averaging hides what is left.
+
+float hash11(float p) {
+    p = fract(p * 0.1031);
+    p *= p + 33.33;
+    p *= p + p;
+    return fract(p);
+}
+
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+float gSeed;
+float rand() {
+    gSeed += 1.0;
+    return hash11(gSeed);
+}
+
+// --- Scene ----------------------------------------------------------------
+
+vec4 sceneTexel(float row, float col) {
+    return texture2D(uScene, vec2((col + 0.5) / uSceneSize.x, (row + 0.5) / uSceneSize.y));
+}
+
+// The slab method: clip the ray against the three pairs of parallel planes and
+// see whether anything is left. Division by a zero component gives infinity,
+// which compares correctly, so a ray exactly parallel to a face needs no case
+// of its own.
+bool slab(vec3 ro, vec3 invDir, vec3 bmin, vec3 bmax, out float tNear, out vec3 lo) {
+    vec3 t0 = (bmin - ro) * invDir;
+    vec3 t1 = (bmax - ro) * invDir;
+    lo = min(t0, t1);
+    vec3 hi = max(t0, t1);
+    tNear = max(max(lo.x, lo.y), lo.z);
+    float tFar = min(min(hi.x, hi.y), hi.z);
+    return tFar >= max(tNear, 0.0);
+}
+
+// Which of the three slabs produced the entry point is which face was hit, and
+// the face's outward normal points back along the ray.
+vec3 faceNormal(vec3 lo, vec3 rd) {
+    vec3 pick = step(lo.yzx, lo.xyz) * step(lo.zxy, lo.xyz);
+    return -sign(rd) * pick;
+}
+
+// Box tests spent on this pixel. Only read by the cost view, but counted
+// always: a counter that is only correct when you are looking at it is a
+// counter that lies the first time you need it.
+float gTests;
+
+float boxIndexAt(float slot) {
+    float width = uIndexDims.x;
+    return texture2D(uIndices, vec2(
+        (mod(slot, width) + 0.5) / width,
+        (floor(slot / width) + 0.5) / uIndexDims.y)).r;
+}
+
+vec2 cellListAt(vec2 cell) {
+    return texture2D(uCells, vec2(
+        (cell.x + 0.5) / uGridDims.x,
+        (cell.y + 0.5) / uGridDims.y)).rg;
+}
+
+// One traversal for both questions a ray asks. The anyHit flag is the
+// difference between "what is the nearest thing" and "is there anything at
+// all", and a shadow ray only ever asks the second, so it stops at the first
+// wall instead of sorting the rest of the building.
+//
+// With the grid off it is the old loop over every box, kept so the two can be
+// compared at run time — a speedup you cannot switch off is a speedup you are
+// taking on trust.
+bool traverse(vec3 ro, vec3 rd, float maxDist, bool anyHit,
+              out float bestT, out vec3 bestLo, out float bestRow) {
+    vec3 invDir = 1.0 / rd;
+    bestT = maxDist;
+    bestRow = -1.0;
+    bestLo = vec3(0.0);
+
+    if (uUseGrid < 0.5) {
+        for (int i = 0; i < ${MAX_BOXES}; i++) {
+            if (float(i) >= uBoxCount) break;
+            float row = float(i);
+            vec4 a = sceneTexel(row, 0.0);
+            vec4 b = sceneTexel(row, 1.0);
+            gTests += 1.0;
+            float tNear;
+            vec3 lo;
+            if (!slab(ro, invDir, a.xyz, b.xyz, tNear, lo)) continue;
+            if (tNear <= EPS || tNear >= bestT) continue;
+            bestT = tNear; bestRow = row; bestLo = lo;
+            if (anyHit) return true;
+        }
+        return bestRow >= 0.0;
+    }
+
+    // The few boxes that span most of the plan, paid for once. Leaving them in
+    // the grid meant testing the floor again in every cell the ray crossed.
+    for (int i = 0; i < ${MAX_BIG_BOXES}; i++) {
+        if (float(i) >= uBigCount) break;
+        float row = uBigBoxes[i];
+        vec4 a = sceneTexel(row, 0.0);
+        vec4 b = sceneTexel(row, 1.0);
+        gTests += 1.0;
+        float tNear;
+        vec3 lo;
+        if (!slab(ro, invDir, a.xyz, b.xyz, tNear, lo)) continue;
+        if (tNear <= EPS || tNear >= bestT) continue;
+        bestT = tNear; bestRow = row; bestLo = lo;
+        if (anyHit) return true;
+    }
+
+    // --- DDA through the grid ---
+    // A component of exactly zero would make the step along that axis infinite
+    // and the cell index walk off in a direction the ray is not going; nudging
+    // it keeps the arithmetic finite and the answer the same.
+    vec2 dir = rd.xz;
+    if (abs(dir.x) < 1.0e-7) dir.x = 1.0e-7;
+    if (abs(dir.y) < 1.0e-7) dir.y = 1.0e-7;
+
+    vec2 local = ro.xz - uGridOrigin;
+    vec2 cell = floor(local / uCellSize);
+    vec2 stepDir = sign(dir);
+    vec2 invDir2 = 1.0 / dir;
+    // Distance along the ray to the next cell boundary on each axis, and how
+    // much further each later one is.
+    vec2 tMax = (((cell + max(stepDir, 0.0)) * uCellSize) - local) * invDir2;
+    vec2 tDelta = abs(vec2(uCellSize) * invDir2);
+
+    for (int step = 0; step < ${MAX_CELL_STEPS}; step++) {
+        if (cell.x < 0.0 || cell.y < 0.0 || cell.x >= uGridDims.x || cell.y >= uGridDims.y) break;
+
+        float tExit = min(tMax.x, tMax.y);
+        vec2 list = cellListAt(cell);
+
+        for (int k = 0; k < ${MAX_CELL_BOXES}; k++) {
+            if (float(k) >= list.y) break;
+            float row = boxIndexAt(list.x + float(k));
+            vec4 a = sceneTexel(row, 0.0);
+            vec4 b = sceneTexel(row, 1.0);
+            gTests += 1.0;
+            float tNear;
+            vec3 lo;
+            if (!slab(ro, invDir, a.xyz, b.xyz, tNear, lo)) continue;
+            if (tNear <= EPS || tNear >= bestT) continue;
+            bestT = tNear; bestRow = row; bestLo = lo;
+            if (anyHit) return true;
+        }
+
+        // The whole point: once the nearest hit so far lies inside the cell we
+        // are standing in, nothing in a cell further along the ray can beat it.
+        if (bestRow >= 0.0 && bestT <= tExit) break;
+        if (tExit >= maxDist) break;
+
+        if (tMax.x < tMax.y) { cell.x += stepDir.x; tMax.x += tDelta.x; }
+        else { cell.y += stepDir.y; tMax.y += tDelta.y; }
+    }
+    return bestRow >= 0.0;
+}
+
+// Nearest hit, with the surface it belongs to. Only the geometry is read while
+// searching — two texels a box — and the material is fetched once, after, for
+// the box that won.
+bool traceScene(vec3 ro, vec3 rd, out float bestT, out vec3 normal,
+                out vec3 albedo, out vec3 emissive, out float material) {
+    vec3 bestLo;
+    float bestRow;
+    if (!traverse(ro, rd, INF, false, bestT, bestLo, bestRow)) return false;
+    normal = faceNormal(bestLo, rd);
+    material = sceneTexel(bestRow, 0.0).w;
+    albedo = sceneTexel(bestRow, 2.0).rgb;
+    emissive = sceneTexel(bestRow, 3.0).rgb;
+    return true;
+}
+
+// A shadow ray only has to answer yes or no.
+bool occluded(vec3 ro, vec3 rd, float maxDist) {
+    float t;
+    vec3 lo;
+    float row;
+    return traverse(ro, rd, maxDist, true, t, lo, row);
+}
+
+// --- Sampling -------------------------------------------------------------
+
+// Cosine-weighted, because a diffuse surface scatters in proportion to the
+// cosine anyway: sampling with the same shape means the weight cancels and the
+// throughput is just the albedo.
+vec3 cosineHemisphere(vec3 n) {
+    float u1 = rand();
+    float u2 = rand();
+    float r = sqrt(u1);
+    float phi = 6.28318530718 * u2;
+    vec3 up = abs(n.y) < 0.999 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 t = normalize(cross(up, n));
+    vec3 b = cross(n, t);
+    return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - u1)));
+}
+
+// Next-event estimation: rather than hope a bounce wanders into a lamp, aim at
+// one. A random point on each panel, a shadow ray to see whether it is visible,
+// and the geometry term for how much of the sky that panel covers from here.
+// Without this, a room lit by a small panel is almost entirely noise.
+//
+// Every panel is sampled, not one picked at random. Picking one and scaling by
+// the count is unbiased and half the rays, and it was the first version — but
+// with five panels and only one of them lit the room you were standing in, four
+// samples in five came back zero and the fifth came back five times too bright.
+// That is a 200% relative error per sample, and 175 frames of averaging still
+// left the walls visibly grainy. Sampling them all costs four more shadow rays
+// and removes that variance outright.
+vec3 sampleLights(vec3 p, vec3 n) {
+    vec3 total = vec3(0.0);
+
+    for (int i = 0; i < ${MAX_LIGHTS}; i++) {
+        if (i >= uLightCount) break;
+        vec3 lmin = uLightMin[i];
+        vec3 lmax = uLightMax[i];
+
+        // A point on the underside of the panel: a different one each sample,
+        // which is what makes the shadow edge soft rather than hard.
+        vec3 lp = vec3(mix(lmin.x, lmax.x, rand()), lmin.y, mix(lmin.z, lmax.z, rand()));
+        vec3 toLight = lp - p;
+        float dist2 = dot(toLight, toLight);
+        float dist = sqrt(dist2);
+        toLight /= dist;
+
+        float cosSurface = dot(n, toLight);
+        if (cosSurface <= 0.0) continue;
+        // The panel's normal points straight down, and the direction *from* the
+        // panel to the surface is -toLight, so the cosine at the light is
+        // dot((0,-1,0), -toLight) = +toLight.y. Getting this sign backwards
+        // makes every direct sample zero, which looks exactly like a scene with
+        // no lights in it rather than like a bug.
+        float cosLight = toLight.y;
+        if (cosLight <= 0.0) continue;
+        // The cheap tests are done; this is the expensive one.
+        if (occluded(p + n * EPS, toLight, dist - 2.0 * EPS)) continue;
+
+        float area = (lmax.x - lmin.x) * (lmax.z - lmin.z);
+        float geometry = cosSurface * cosLight * area / max(dist2, 1.0e-4);
+        total += uLightColor[i] * geometry * INV_PI;
+    }
+    return total;
+}
+
+// --- The path -------------------------------------------------------------
+
+vec3 trace(vec3 ro, vec3 rd) {
+    vec3 radiance = vec3(0.0);
+    vec3 throughput = vec3(1.0);
+    bool specular = true;   // the camera ray counts as one: it "saw" directly
+
+    for (int bounce = 0; bounce < ${MAX_BOUNCES}; bounce++) {
+        if (float(bounce) >= uBounces) break;
+
+        float t;
+        vec3 n, albedo, emissive;
+        float material;
+        if (!traceScene(ro, rd, t, n, albedo, emissive, material)) {
+            radiance += throughput * uSky;
+            break;
+        }
+
+        vec3 p = ro + rd * t;
+
+        // Emission counts only when the surface was reached by a straight line
+        // of sight or a mirror. After a diffuse bounce the lamps were already
+        // paid for by next-event estimation, and adding them again would make
+        // every room twice as bright as it should be.
+        if (specular) radiance += throughput * emissive;
+
+        if (material > 0.5) {
+            rd = reflect(rd, n);
+            ro = p + n * EPS;
+            throughput *= albedo;
+            specular = true;
+            continue;
+        }
+
+        specular = false;
+        radiance += throughput * albedo * sampleLights(p, n);
+
+        rd = cosineHemisphere(n);
+        ro = p + n * EPS;
+        throughput *= albedo;      // the cosine and the pdf cancelled
+    }
+    return radiance;
+}
+
+vec3 debugView(vec3 ro, vec3 rd) {
+    float t;
+    vec3 n, albedo, emissive;
+    float material;
+    if (!traceScene(ro, rd, t, n, albedo, emissive, material)) return vec3(0.0, 0.0, 0.15);
+    if (uDebug < 1.5) return n * 0.5 + 0.5;
+    if (uDebug < 2.5) return albedo + emissive * 0.1;
+    if (uDebug < 3.5) return vec3(fract(t * 0.2), clamp(t / 25.0, 0.0, 1.0), 0.0);
+    vec3 p = ro + rd * t;
+    return albedo * sampleLights(p, n);
+}
+
+void main() {
+    gSeed = hash12(gl_FragCoord.xy) * 443.0 + uFrame * 7.919;
+    gTests = 0.0;
+
+    // Only the views that answer a question about a *single* hit return here.
+    // Modes 5 and 6 are about the whole path, so they have to wait until it has
+    // been traced — catching them in this block was a bug of mine that made the
+    // cost view report the cost of one ray and the unaccumulated view report
+    // direct light, both of which looked plausible and neither of which was
+    // what the label said.
+    if (uDebug > 0.5 && uDebug < 4.5) {
+        vec2 dndc = (gl_FragCoord.xy / uResolution) * 2.0 - 1.0;
+        vec3 drd = normalize(uCamForward
+            + uCamRight * (dndc.x * uTanHalfFov * uAspect)
+            + uCamUp * (dndc.y * uTanHalfFov));
+        gl_FragColor = vec4(debugView(uCamPos, drd), 1.0);
+        return;
+    }
+
+    // Jittered inside the pixel, so the same averaging that removes the noise
+    // also antialiases the edges. A ray tracer gets that for nothing; a
+    // rasteriser needs a whole multisampling scheme for it.
+    vec2 jitter = vec2(rand(), rand()) - 0.5;
+    vec2 ndc = ((gl_FragCoord.xy + jitter) / uResolution) * 2.0 - 1.0;
+
+    vec3 rd = normalize(uCamForward
+        + uCamRight * (ndc.x * uTanHalfFov * uAspect)
+        + uCamUp * (ndc.y * uTanHalfFov));
+
+    vec3 colour = trace(uCamPos, rd);
+
+    // Mode 6: what the pixel cost, as box tests over the whole path — primary
+    // ray, bounces and shadow rays. Scaled so that white is 256 tests, which
+    // also makes the number readable back out of the buffer by multiplying.
+    // This is the one measurement of the grid that does not depend on what
+    // hardware it ran on.
+    if (uDebug > 5.5) {
+        float cost = gTests / 256.0;
+        gl_FragColor = vec4(cost, cost, cost, 1.0);
+        return;
+    }
+
+    // Mode 5: the full path, but written straight out without averaging. It is
+    // the one thing that separates "the tracer is wrong" from "the accumulation
+    // is wrong", and those two look identical on screen.
+    if (uDebug > 4.5) {
+        gl_FragColor = vec4(colour, 1.0);
+        return;
+    }
+
+    // Averaged with everything traced before it. Linear light, no tone mapping
+    // yet: squashing the range before averaging would bias the result towards
+    // whatever the bright samples happened to be.
+    vec3 previous = texture2D(uHistory, vUv).rgb;
+    gl_FragColor = vec4(mix(previous, colour, uBlend), 1.0);
+}
+`;
+
+// The second pass: the accumulation buffer is linear radiance with no ceiling,
+// and a monitor is neither. Exposure, a filmic curve and gamma, once, here —
+// doing it inside the tracer would mean tone mapping each sample separately and
+// averaging the results, which is not the same thing and looks washed out.
+export const PRESENT_FRAGMENT = `
+precision highp float;
+
+varying vec2 vUv;
+uniform sampler2D uImage;
+uniform float uExposure;
+
+// Narkowicz's fit of the ACES filmic curve: cheap, and it rolls the highlights
+// off instead of clipping a bright lamp to a white rectangle.
+vec3 aces(vec3 x) {
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+void main() {
+    vec3 colour = texture2D(uImage, vUv).rgb * uExposure;
+    colour = aces(colour);
+    gl_FragColor = vec4(pow(colour, vec3(1.0 / 2.2)), 1.0);
+}
+`;

@@ -1,0 +1,438 @@
+// Las Salas — an endless building.
+//
+// There is no plan. There is a *function* from a place to what is there, and it
+// gives the same answer every time it is asked, for ever, in every direction.
+// Walk east for an hour and the rooms keep coming; walk back and they are the
+// rooms you left, down to the colour of the walls and which door was open.
+//
+// That is the only honest way to do infinite, and it falls out of one rule:
+// **nothing is ever decided by looking at a neighbour.** Every question —
+// where is this wall, how tall is this room, is this door open, what colour is
+// it — is answered by hashing the coordinates it belongs to. No accumulation,
+// no growth from a seed point, no state. Two chunks generated an hour apart
+// agree at their seam because neither one ever consulted the other.
+//
+// The renderer cannot hold an infinite building, of course: the scene travels
+// to the GPU as a texture of a fixed size. So what it holds is a **window** of
+// cells around the player, rebuilt when the player crosses into a new cell. The
+// window is the part you can see; the function is the part that exists.
+//
+// Three things had to be designed around that:
+//
+//   - **The lattice is global.** Column line `i` is at `i × CELL + jitter(i)`,
+//     evaluated in constant time for any `i`, so a wall is in the same place
+//     whichever window it is generated in. A cumulative sum would have needed a
+//     starting point, and an infinite world has none.
+//   - **Rooms are decided inside a 2×2 block.** A hash per block chooses how
+//     its four cells are carved up — four small rooms, two dominoes, or one
+//     hall — so a merged room never straddles a block and never has to ask a
+//     cell outside it whether they are the same room.
+//   - **Doors are decided per wall**, by hashing the wall. Both cells agree
+//     because both ask about the same wall.
+
+export const CELL = 6.4;        // average cell, metres
+export const JITTER = 1.5;      // how much a lattice line may wander from its average
+export const WALL = 0.3;
+export const DOOR_WIDTH = 2.0;
+export const DOOR_HEIGHT = 2.3;
+
+const MIN_HEIGHT = 2.7;
+const MAX_HEIGHT = 4.6;
+
+// How many walls between rooms are open. Below about half, a square lattice
+// stops percolating and the building fills with sealed pockets; this is well
+// above that, and `reachableShare` in the tests measures what it actually buys.
+const DOOR_CHANCE = 0.62;
+// How many rooms get a lamp. The rest are lit by what comes through the door.
+const LIT_CHANCE = 0.62;
+
+export const MATERIAL = { DIFFUSE: 0, MIRROR: 1 };
+
+// Ceilings for the window the renderer holds. Bigger windows mean more of the
+// building is real at once and a longer rebuild when it moves.
+export const MAX_BOXES = 384;
+export const LIT_ROOMS = 7;
+
+const ROOM_COLORS = [
+    [0.70, 0.20, 0.17], [0.21, 0.52, 0.29], [0.22, 0.34, 0.68], [0.70, 0.56, 0.17],
+    [0.52, 0.22, 0.58], [0.17, 0.54, 0.56], [0.64, 0.33, 0.20], [0.30, 0.44, 0.24],
+];
+const LIGHT_COLORS = [
+    [1.00, 0.86, 0.62], [0.66, 0.80, 1.00], [1.00, 0.72, 0.52],
+    [0.74, 1.00, 0.82], [0.92, 0.78, 1.00],
+];
+const FLOOR_COLOR = [0.55, 0.53, 0.50];
+const CEILING_COLOR = [0.42, 0.41, 0.39];
+
+// --- The hash -------------------------------------------------------------
+//
+// Everything in the world comes out of this. It has to be fast, well mixed, and
+// the same for negative coordinates as for positive — a world that is only
+// infinite to the north-east is not infinite.
+
+function hash(a, b, salt, seed) {
+    let h = (seed ^ 0x9e3779b9) | 0;
+    h = Math.imul(h ^ (a | 0), 0x85ebca6b); h ^= h >>> 13;
+    h = Math.imul(h ^ (b | 0), 0xc2b2ae35); h ^= h >>> 16;
+    h = Math.imul(h ^ (salt | 0), 0x27d4eb2f); h ^= h >>> 15;
+    return (h >>> 0) / 4294967296;
+}
+
+// --- The lattice ----------------------------------------------------------
+
+// Where column line `i` sits. Constant time for any `i`, positive or negative,
+// which is what makes the lattice global rather than grown from an origin.
+export const colEdge = (i, seed) => i * CELL + (hash(i, 0, 11, seed) - 0.5) * 2 * JITTER;
+export const rowEdge = (j, seed) => j * CELL + (hash(0, j, 23, seed) - 0.5) * 2 * JITTER;
+
+// Which cell a world point is in. The lines wander by at most JITTER, so the
+// true cell is within one of the straight-line guess, and a short walk finds it.
+export function cellAt(x, z, seed) {
+    let c = Math.floor(x / CELL);
+    while (colEdge(c, seed) > x) c--;
+    while (colEdge(c + 1, seed) <= x) c++;
+    let r = Math.floor(z / CELL);
+    while (rowEdge(r, seed) > z) r--;
+    while (rowEdge(r + 1, seed) <= z) r++;
+    return { c, r };
+}
+
+// --- Rooms ----------------------------------------------------------------
+
+// How a 2×2 block of cells is carved into rooms. The index is the cell's place
+// in the block (0 = NW, 1 = NE, 2 = SW, 3 = SE) and the value is which room of
+// that block it belongs to.
+//
+// Deciding this per block rather than per cell is what keeps a merged room from
+// ever needing to ask a cell outside its own block whether they are one room —
+// which is the question that cannot be answered in an infinite world without
+// state.
+const PARTITIONS = [
+    [0, 1, 2, 3],   // cuatro salas pequeñas
+    [0, 0, 1, 1],   // dos salas anchas
+    [0, 1, 0, 1],   // dos salas profundas
+    [0, 0, 0, 0],   // una sala grande
+    [0, 0, 1, 2],   // una ancha arriba, dos pequeñas
+    [0, 1, 2, 2],   // dos pequeñas arriba, una ancha
+    [0, 1, 0, 2],   // una profunda a la izquierda
+    [0, 1, 2, 1],   // una profunda a la derecha
+];
+
+// Floor division that keeps working for negative coordinates, which `/` and
+// `%` in JavaScript famously do not.
+const blockOf = (v) => Math.floor(v / 2);
+const inBlock = (v) => ((v % 2) + 2) % 2;
+
+const partitionOf = (bc, br, seed) =>
+    PARTITIONS[Math.floor(hash(bc, br, 7, seed) * PARTITIONS.length) % PARTITIONS.length];
+
+// A stable identity for the room a cell belongs to.
+export function roomIdOf(c, r, seed) {
+    const bc = blockOf(c);
+    const br = blockOf(r);
+    const slot = partitionOf(bc, br, seed)[inBlock(r) * 2 + inBlock(c)];
+    return `${bc},${br},${slot}`;
+}
+
+// Every cell of a room, from its identity alone. This matters more than it
+// looks: the first version collected a room's cells as the window happened to
+// walk over them, so a room straddling the window edge was seen with only half
+// its cells. Its "biggest cell" was then a different cell, and its lamp hung
+// somewhere else — which meant two overlapping windows disagreed about a room
+// they both contained, and the building quietly rearranged itself behind you as
+// you walked. A room has to be a function of its id and nothing else.
+export function roomCells(id, seed) {
+    const [bc, br, slot] = id.split(",").map(Number);
+    const partition = partitionOf(bc, br, seed);
+    const cells = [];
+    for (let i = 0; i < 4; i++) {
+        if (partition[i] !== slot) continue;
+        cells.push({ c: bc * 2 + (i % 2), r: br * 2 + Math.floor(i / 2) });
+    }
+    return cells;
+}
+
+// Everything about a room, from its identity alone — so two windows that both
+// contain it describe it identically.
+export function roomInfo(id, seed) {
+    const [bc, br, slot] = id.split(",").map(Number);
+    const h = (salt) => hash(bc * 7919 + slot, br, salt, seed);
+    const cells = roomCells(id, seed);
+
+    // The middle of the room's roomiest cell. The centre of the bounding box is
+    // not that — a merged room can be L-shaped, and the centre of an L's box is
+    // in the notch, which belongs to somebody else.
+    const widest = cells.reduce((best, cell) => {
+        const area = (colEdge(cell.c + 1, seed) - colEdge(cell.c, seed))
+            * (rowEdge(cell.r + 1, seed) - rowEdge(cell.r, seed));
+        return area > best.area ? { cell, area } : best;
+    }, { cell: cells[0], area: -1 }).cell;
+
+    return {
+        id, cells,
+        height: MIN_HEIGHT + h(31) * (MAX_HEIGHT - MIN_HEIGHT),
+        colour: ROOM_COLORS[Math.floor(h(37) * ROOM_COLORS.length) % ROOM_COLORS.length],
+        lit: h(41) < LIT_CHANCE,
+        tint: LIGHT_COLORS[Math.floor(h(43) * LIGHT_COLORS.length) % LIGHT_COLORS.length],
+        mirror: h(47) < 0.1,
+        prop: h(53),
+        anchor: {
+            cell: widest,
+            x: (colEdge(widest.c, seed) + colEdge(widest.c + 1, seed)) / 2,
+            z: (rowEdge(widest.r, seed) + rowEdge(widest.r + 1, seed)) / 2,
+            width: colEdge(widest.c + 1, seed) - colEdge(widest.c, seed),
+            depth: rowEdge(widest.r + 1, seed) - rowEdge(widest.r, seed),
+        },
+    };
+}
+
+// --- Doors ----------------------------------------------------------------
+
+// Is the wall between two neighbouring cells open? Asked about the *wall*, so
+// both sides get the same answer without talking to each other. `axis` is 0 for
+// the vertical line west of (c, r) and 1 for the horizontal line north of it.
+export function hasDoor(c, r, axis, seed) {
+    return hash(c, r, axis === 0 ? 61 : 67, seed) < DOOR_CHANCE;
+}
+
+// --- Geometry -------------------------------------------------------------
+
+const box = (min, max, { albedo = FLOOR_COLOR, emissive = [0, 0, 0], material = MATERIAL.DIFFUSE, passable = false } = {}) => ({
+    min: { x: min[0], y: min[1], z: min[2] },
+    max: { x: max[0], y: max[1], z: max[2] },
+    albedo, emissive, material, passable,
+});
+
+function wallRun(out, { axis, centre, from, to, height, albedo, material, doorway }) {
+    const half = WALL / 2;
+    const push = (a0, a1, y0, y1) => {
+        if (a1 - a0 < 1e-4 || y1 - y0 < 1e-4) return;
+        if (axis === "x") out.push(box([centre - half, y0, a0], [centre + half, y1, a1], { albedo, material }));
+        else out.push(box([a0, y0, centre - half], [a1, y1, centre + half], { albedo, material }));
+    };
+
+    if (!doorway || to - from < DOOR_WIDTH + 0.6) { push(from, to, 0, height); return; }
+    const mid = (from + to) / 2;
+    push(from, mid - DOOR_WIDTH / 2, 0, height);
+    push(mid + DOOR_WIDTH / 2, to, 0, height);
+    push(mid - DOOR_WIDTH / 2, mid + DOOR_WIDTH / 2, DOOR_HEIGHT, height);
+}
+
+// --- The window -----------------------------------------------------------
+
+// The part of the endless building the renderer holds: every cell within
+// `radius` of `centre`, as boxes. Pure, and a function of the centre and the
+// seed only, so the same window built twice is identical and two overlapping
+// windows agree about everything they share.
+export function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3 } = {}) {
+    const boxes = [];
+    const lights = [];
+    const rooms = new Map();
+
+    const c0 = centre.c - radius;
+    const c1 = centre.c + radius;
+    const r0 = centre.r - radius;
+    const r1 = centre.r + radius;
+
+    const infoFor = (c, r) => {
+        const id = roomIdOf(c, r, seed);
+        if (!rooms.has(id)) rooms.set(id, roomInfo(id, seed));
+        return rooms.get(id);
+    };
+
+    // Floor, one slab under the whole window. The tracer pulls boxes this big
+    // out of its acceleration grid and tests them once per ray.
+    const west = colEdge(c0, seed) - WALL;
+    const east = colEdge(c1 + 1, seed) + WALL;
+    const north = rowEdge(r0, seed) - WALL;
+    const south = rowEdge(r1 + 1, seed) + WALL;
+    boxes.push(box([west, -WALL, north], [east, 0, south], { albedo: FLOOR_COLOR }));
+
+    // Ceilings: one per cell, at its room's height. Per cell and not per room
+    // because a merged room can be L-shaped, and an L is not a box.
+    for (let r = r0; r <= r1; r++) {
+        for (let c = c0; c <= c1; c++) {
+            const info = infoFor(c, r);
+            boxes.push(box(
+                [colEdge(c, seed) - WALL / 2, info.height, rowEdge(r, seed) - WALL / 2],
+                [colEdge(c + 1, seed) + WALL / 2, info.height + WALL, rowEdge(r + 1, seed) + WALL / 2],
+                { albedo: CEILING_COLOR },
+            ));
+        }
+    }
+
+    // Walls on the column lines. One line past the east edge, so the window is
+    // closed on that side rather than opening onto nothing.
+    for (let c = c0; c <= c1 + 1; c++) {
+        for (let r = r0; r <= r1; r++) {
+            const left = c > c0 ? infoFor(c - 1, r) : null;
+            const right = c <= c1 ? infoFor(c, r) : null;
+            if (left && right && left.id === right.id) continue;
+            const owner = right ?? left;
+            const other = left && right ? left : null;
+            const mirror = owner.mirror && other !== null;
+            wallRun(boxes, {
+                axis: "x",
+                centre: colEdge(c, seed),
+                from: rowEdge(r, seed) - WALL / 2,
+                to: rowEdge(r + 1, seed) + WALL / 2,
+                height: Math.max(owner.height, other ? other.height : 0) + WALL,
+                albedo: mirror ? [0.93, 0.94, 0.96] : owner.colour,
+                material: mirror ? MATERIAL.MIRROR : MATERIAL.DIFFUSE,
+                doorway: other !== null && hasDoor(c, r, 0, seed),
+            });
+        }
+    }
+
+    // Walls on the row lines.
+    for (let r = r0; r <= r1 + 1; r++) {
+        for (let c = c0; c <= c1; c++) {
+            const above = r > r0 ? infoFor(c, r - 1) : null;
+            const below = r <= r1 ? infoFor(c, r) : null;
+            if (above && below && above.id === below.id) continue;
+            const owner = below ?? above;
+            const other = above && below ? above : null;
+            wallRun(boxes, {
+                axis: "z",
+                centre: rowEdge(r, seed),
+                from: colEdge(c, seed) - WALL / 2,
+                to: colEdge(c + 1, seed) + WALL / 2,
+                height: Math.max(owner.height, other ? other.height : 0) + WALL,
+                albedo: owner.colour,
+                material: MATERIAL.DIFFUSE,
+                doorway: other !== null && hasDoor(c, r, 1, seed),
+            });
+        }
+    }
+
+    // Lamps and props, per room, hung inside the room's biggest cell — the
+    // centre of a merged room's bounding box can fall in the notch of an L,
+    // which is somebody else's room or a wall.
+    const roomList = [...rooms.values()];
+    for (const info of roomList) {
+        const widest = info.anchor.cell;
+
+        if (info.lit) {
+            const w = Math.min(2.2, Math.max(0.9, info.anchor.width * 0.18));
+            const d = Math.min(2.2, Math.max(0.9, info.anchor.depth * 0.18));
+            const power = 7.0;
+            const panel = {
+                min: { x: info.anchor.x - w, y: info.height - 0.12, z: info.anchor.z - d },
+                max: { x: info.anchor.x + w, y: info.height - 0.02, z: info.anchor.z + d },
+                albedo: [0, 0, 0],
+                emissive: [info.tint[0] * power, info.tint[1] * power, info.tint[2] * power],
+                material: MATERIAL.DIFFUSE,
+                passable: true,
+            };
+            lights.push(panel);
+            info.light = panel;
+        }
+
+        if (info.prop > 0.55) {
+            const w = 0.35 + (info.prop - 0.55) * 1.2;
+            const h = Math.min(info.height - 0.9, 0.6 + info.prop * 1.8);
+            const ox = (hash(widest.c, widest.r, 71, seed) - 0.5) * Math.max(0.2, info.anchor.width - 3.0);
+            const oz = (hash(widest.c, widest.r, 73, seed) - 0.5) * Math.max(0.2, info.anchor.depth - 3.0);
+            const shiny = hash(widest.c, widest.r, 79, seed) < 0.25;
+            boxes.push(box(
+                [info.anchor.x + ox - w, 0, info.anchor.z + oz - w],
+                [info.anchor.x + ox + w, h, info.anchor.z + oz + w],
+                {
+                    albedo: shiny ? [0.95, 0.95, 0.96] : [0.60, 0.58, 0.55],
+                    material: shiny ? MATERIAL.MIRROR : MATERIAL.DIFFUSE,
+                },
+            ));
+        }
+    }
+
+    // Every lamp in the window is geometry: you can look at it, and it has to
+    // be in the same place whichever window you are standing in. *Which* lamps
+    // get sampled for direct light is a different question, answered per frame
+    // by whoever is drawing, because that one depends on where the player is
+    // and not on where the window happens to be centred.
+    //
+    // Keeping the two apart matters. The first version picked the nearest few
+    // to the window's centre and only those became boxes, so two overlapping
+    // windows disagreed about which lamps existed — the building was identical
+    // but its lights moved as you walked.
+    const middle = {
+        x: (colEdge(centre.c, seed) + colEdge(centre.c + 1, seed)) / 2,
+        z: (rowEdge(centre.r, seed) + rowEdge(centre.r + 1, seed)) / 2,
+    };
+    for (const panel of lights) boxes.push(panel);
+
+    if (boxes.length > MAX_BOXES) {
+        throw new Error(`Las Salas: la ventana tiene ${boxes.length} cajas y el trazador admite ${MAX_BOXES}`);
+    }
+
+    return {
+        boxes,
+        // Every lamp in the window. The renderer picks the nearest few to the
+        // player each frame; see `nearestLights`.
+        lights,
+        rooms: roomList,
+        centre,
+        radius,
+        seed,
+        middle,
+        roomAt: (x, z) => roomIdOf(cellAt(x, z, seed).c, cellAt(x, z, seed).r, seed),
+    };
+}
+
+// The lamps worth sampling from a given point: the nearest few. A lamp three
+// rooms away through two walls lights nothing and costs a shadow ray per bounce
+// per pixel, so the budget goes to the ones that can actually be seen.
+export function nearestLights(lights, from, count = LIT_ROOMS) {
+    return [...lights]
+        .sort((a, b) => {
+            const ax = (a.min.x + a.max.x) / 2 - from.x;
+            const az = (a.min.z + a.max.z) / 2 - from.z;
+            const bx = (b.min.x + b.max.x) / 2 - from.x;
+            const bz = (b.min.z + b.max.z) / 2 - from.z;
+            return (ax * ax + az * az) - (bx * bx + bz * bz);
+        })
+        .slice(0, count);
+}
+
+// A spawn worth opening on: the middle of a lit room near the origin, with
+// nothing standing in it.
+//
+// The "with nothing standing in it" was not foresight. The first version asked
+// only for light, and the nearest lit room had a cabinet in the middle of it —
+// which is exactly where the middle of the room is. The demo opened with the
+// player sealed inside a box, unable to take a step, and the symptom was that
+// the W key did nothing.
+export function spawnPoint(seed) {
+    for (let ring = 0; ring < 8; ring++) {
+        for (let r = -ring; r <= ring; r++) {
+            for (let c = -ring; c <= ring; c++) {
+                if (Math.max(Math.abs(c), Math.abs(r)) !== ring) continue;
+                const info = roomInfo(roomIdOf(c, r, seed), seed);
+                if (!info.lit || info.prop > 0.55) continue;
+                return {
+                    x: (colEdge(c, seed) + colEdge(c + 1, seed)) / 2,
+                    y: 0,
+                    z: (rowEdge(r, seed) + rowEdge(r + 1, seed)) / 2,
+                };
+            }
+        }
+    }
+    return { x: 0, y: 0, z: 0 };
+}
+
+// The boxes as the shader wants them: four RGBA texels per box, one row each.
+export const TEXELS_PER_BOX = 4;
+
+export function packScene(boxes, into = null) {
+    const data = into && into.length >= TEXELS_PER_BOX * 4 * boxes.length
+        ? into
+        : new Float32Array(TEXELS_PER_BOX * 4 * boxes.length);
+    boxes.forEach((b, i) => {
+        const at = i * TEXELS_PER_BOX * 4;
+        data[at + 0] = b.min.x; data[at + 1] = b.min.y; data[at + 2] = b.min.z; data[at + 3] = b.material;
+        data[at + 4] = b.max.x; data[at + 5] = b.max.y; data[at + 6] = b.max.z; data[at + 7] = 0;
+        data[at + 8] = b.albedo[0]; data[at + 9] = b.albedo[1]; data[at + 10] = b.albedo[2]; data[at + 11] = 0;
+        data[at + 12] = b.emissive[0]; data[at + 13] = b.emissive[1]; data[at + 14] = b.emissive[2]; data[at + 15] = 0;
+    });
+    return { data, width: TEXELS_PER_BOX, height: boxes.length };
+}

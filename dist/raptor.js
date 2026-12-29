@@ -1,5 +1,5 @@
-// Raptor 0.8.0 — GENERADO por tools/build.mjs, no editar a mano.
-// Fuente: raptor.js y sus dependencias (60 módulos).
+// Raptor 0.10.0 — GENERADO por tools/build.mjs, no editar a mano.
+// Fuente: raptor.js y sus dependencias (64 módulos).
 
 // ===== components/render/projection.js =====
 // The projection, in one place.
@@ -1017,6 +1017,38 @@ const PAD_STYLES = `
     .tbtn.on, .tbtn.round:active { background: rgba(74, 127, 181, .8); border-color: #7fb2e6; }
     .tbtn.off { opacity: .35; }
 
+    /* An analogue stick. Buttons are fine for a tank and useless for a head:
+       looking around wants a direction and a *rate*, not on and off. */
+    .stick {
+        position: absolute; bottom: 20px; width: 124px; height: 124px; border-radius: 50%;
+        background: rgba(20, 26, 38, .34); border: 1px solid rgba(255, 255, 255, .22);
+        touch-action: none; user-select: none; -webkit-user-select: none;
+        -webkit-tap-highlight-color: transparent;
+        display: none;
+    }
+    .stick.left { left: 20px; }
+    .stick.right { right: 20px; }
+    .stick.on { background: rgba(32, 44, 66, .46); border-color: rgba(255, 255, 255, .34); }
+    .stick .knob {
+        position: absolute; left: 50%; top: 50%; width: 52px; height: 52px; margin: -26px 0 0 -26px;
+        border-radius: 50%; background: rgba(198, 212, 240, .5);
+        border: 1px solid rgba(255, 255, 255, .5);
+        -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px);
+        transition: transform .08s ease-out;
+    }
+    .stick.on .knob { transition: none; background: rgba(214, 228, 255, .72); }
+    /* Above the disc, not below it: below, the caption falls off the bottom of
+       the screen on a phone, which is exactly where these live. */
+    .stick .cap {
+        position: absolute; left: 0; right: 0; top: -17px; text-align: center;
+        font-size: 10px; letter-spacing: .09em; color: rgba(255, 255, 255, .45);
+    }
+    /* Only where a finger is the pointer. Two 124px discs on a desktop are in
+       the way of the very thing they exist to help you look at. The "shown"
+       class is the escape hatch for a touch screen that also reports a mouse. */
+    @media (pointer: coarse) { .stick { display: block; } }
+    .stick.shown { display: block; }
+
     @media (max-width: 720px) {
         .pad { gap: 8px; }
         .pad.left { left: 10px; bottom: 10px; }
@@ -1090,6 +1122,87 @@ class TouchPad {
     // Reflects state back onto a button: lit, or dimmed when unavailable.
     setActive(name, active) {
         this.get(name)?.classList.toggle("on", !!active);
+        return this;
+    }
+
+    // An analogue stick anchored to a bottom corner. Returns a live handle whose
+    // `x` and `y` are −1..1, with y positive downward to match every other
+    // pointer coordinate in the browser — a caller that wants "up is forward"
+    // negates it once, which is better than this being the one place in the
+    // framework where the axis is upside down.
+    //
+    // The knob follows the finger out to the rim and no further, and snaps back
+    // on release. The pointer is captured, so sliding off the disc keeps
+    // steering instead of dropping to neutral mid-turn.
+    stick(where = "left", { label = "", deadZone = 0.12 } = {}) {
+        const knob = el("div", { className: "knob" });
+        const node = el("div", { className: `stick ${where}` }, label ? [knob, el("div", { className: "cap", textContent: label })] : [knob]);
+        this.mount.append(node);
+
+        const handle = { node, knob, x: 0, y: 0, active: false, get magnitude() { return Math.hypot(this.x, this.y); } };
+        let pointerId = null;
+
+        const place = (dx, dy, radius) => {
+            const distance = Math.hypot(dx, dy);
+            // Clamped to the rim: past the edge it keeps the direction and stops
+            // gaining magnitude, which is what a real stick does.
+            const scale = distance > radius ? radius / distance : 1;
+            const kx = dx * scale;
+            const ky = dy * scale;
+            knob.style.transform = `translate(${kx}px, ${ky}px)`;
+
+            let nx = kx / radius;
+            let ny = ky / radius;
+            // A dead zone, because a thumb resting on the disc is not an input
+            // and a camera that drifts on its own is maddening.
+            const magnitude = Math.hypot(nx, ny);
+            if (magnitude < deadZone) { nx = 0; ny = 0; }
+            handle.x = nx;
+            handle.y = ny;
+        };
+
+        const release = () => {
+            pointerId = null;
+            handle.active = false;
+            handle.x = 0;
+            handle.y = 0;
+            knob.style.transform = "translate(0px, 0px)";
+            node.classList.remove("on");
+        };
+
+        node.addEventListener("pointerdown", (event) => {
+            event.preventDefault();
+            pointerId = event.pointerId;
+            handle.active = true;
+            node.classList.add("on");
+            if (node.setPointerCapture) {
+                try { node.setPointerCapture(event.pointerId); } catch { /* older browsers */ }
+            }
+            const rect = node.getBoundingClientRect();
+            place(event.clientX - (rect.left + rect.width / 2), event.clientY - (rect.top + rect.height / 2), rect.width / 2);
+        });
+        node.addEventListener("pointermove", (event) => {
+            if (pointerId !== event.pointerId || !handle.active) return;
+            event.preventDefault();
+            const rect = node.getBoundingClientRect();
+            place(event.clientX - (rect.left + rect.width / 2), event.clientY - (rect.top + rect.height / 2), rect.width / 2);
+        });
+        for (const name of ["pointerup", "pointercancel", "pointerleave"]) {
+            node.addEventListener(name, (event) => {
+                if (pointerId !== null && event.pointerId !== pointerId) return;
+                release();
+            });
+        }
+
+        this.sticks = this.sticks || [];
+        this.sticks.push(handle);
+        return handle;
+    }
+
+    // Forces the sticks visible on a screen that reports a mouse as well as a
+    // touch panel, where `pointer: coarse` does not match.
+    showSticks(on = true) {
+        for (const handle of this.sticks || []) handle.node.classList.toggle("shown", on);
         return this;
     }
 
@@ -2363,6 +2476,21 @@ class App {
         return this;
     }
 
+    // Subscribing without a way to unsubscribe is a leak with a delay on it:
+    // a scene that listens for "resize" keeps resizing a world it no longer
+    // owns, three scene changes later. Omit `handler` to drop them all.
+    off(event, handler = null) {
+        if (!handler) {
+            this._listeners.delete(event);
+            return this;
+        }
+        const list = this._listeners.get(event);
+        if (!list) return this;
+        const index = list.indexOf(handler);
+        if (index !== -1) list.splice(index, 1);
+        return this;
+    }
+
     _emit(event, payload) {
         for (const handler of this._listeners.get(event) || []) handler(payload);
     }
@@ -3255,6 +3383,374 @@ class Animator {
         }
         return this;
     }
+}
+
+// ===== components/render/renderTarget.js =====
+// Somewhere to draw that is not the screen.
+//
+// Everything in the framework so far has drawn straight to the canvas, which is
+// enough until you want to *read back what you drew*. A path tracer needs
+// exactly that: this frame's noisy estimate averaged with every frame before
+// it, which means last frame has to still exist somewhere. So does blur, bloom,
+// a minimap rendered in 3D, or a portal.
+//
+//     const target = new RenderTarget(gl, { width: 640, height: 360 });
+//     target.bind();          // draws now land in target.texture
+//     ...
+//     RenderTarget.unbind(gl, canvas);
+//
+// The precision matters more than it looks. An 8-bit target holds 0..1 in 256
+// steps, which is fine for a photograph and useless for *accumulating* light: a
+// thousand samples averaged into 8 bits is a thousand samples quantised into 8
+// bits, and the banding never goes away however long you wait. So this asks for
+// float first, falls back to half float, and only then to bytes — and says
+// which it got in `precision`, because a caller that needs to average should be
+// able to tell the difference rather than quietly produce stripes.
+
+const FLOAT_EXTENSIONS = ["OES_texture_float", "WEBGL_color_buffer_float"];
+const HALF_EXTENSIONS = ["OES_texture_half_float", "EXT_color_buffer_half_float"];
+
+function enable(gl, names) {
+    let any = false;
+    for (const name of names) any = !!gl.getExtension(name) || any;
+    return any;
+}
+
+class RenderTarget {
+    constructor(context, { width = 256, height = 256, precision = "float", filter = "nearest" } = {}) {
+        this.context = context;
+        this.width = Math.max(1, Math.floor(width));
+        this.height = Math.max(1, Math.floor(height));
+        this.filter = filter;
+        this.wanted = precision;
+
+        this.texture = null;
+        this.framebuffer = null;
+        this.precision = null;   // what it actually got: "float" | "half" | "byte"
+
+        this._create();
+    }
+
+    // The candidate pixel types, best first, given what was asked for. Each is
+    // tried for real — an extension being present is not the same as the driver
+    // accepting that texture as a colour attachment.
+    _candidates() {
+        const gl = this.context;
+        const list = [];
+        if (this.wanted === "float") {
+            if (enable(gl, FLOAT_EXTENSIONS)) list.push({ name: "float", type: gl.FLOAT });
+        }
+        if (this.wanted === "float" || this.wanted === "half") {
+            const half = gl.getExtension("OES_texture_half_float");
+            enable(gl, HALF_EXTENSIONS);
+            if (half) list.push({ name: "half", type: half.HALF_FLOAT_OES });
+        }
+        list.push({ name: "byte", type: gl.UNSIGNED_BYTE });
+        return list;
+    }
+
+    // Linear filtering of a float texture is its own extension, separate from
+    // being allowed to *create* one. Without it the texture is incomplete, and
+    // an incomplete texture does not fail loudly — it samples as solid black.
+    // Spent an hour on that: an accumulation buffer that reads back black makes
+    // a running average collapse to colour/n, so the picture got *dimmer* the
+    // longer it was left to converge.
+    _filterFor(type) {
+        const gl = this.context;
+        if (this.filter !== "linear") return gl.NEAREST;
+        if (type === gl.FLOAT && !gl.getExtension("OES_texture_float_linear")) return gl.NEAREST;
+        const half = gl.getExtension("OES_texture_half_float");
+        if (half && type === half.HALF_FLOAT_OES && !gl.getExtension("OES_texture_half_float_linear")) {
+            return gl.NEAREST;
+        }
+        return gl.LINEAR;
+    }
+
+    _create() {
+        const gl = this.context;
+
+        for (const candidate of this._candidates()) {
+            const filter = this._filterFor(candidate.type);
+            const texture = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, texture);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+            // Clamping, not repeat: a non-power-of-two target is the normal case
+            // here, and repeat on one of those is incomplete in WebGL 1 — it
+            // samples black and gives you nothing to debug.
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, this.width, this.height, 0,
+                gl.RGBA, candidate.type, null);
+
+            const framebuffer = gl.createFramebuffer();
+            gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+            const complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+            if (complete) {
+                this.texture = texture;
+                this.framebuffer = framebuffer;
+                this.type = candidate.type;
+                this.precision = candidate.name;
+                this.smoothed = filter === gl.LINEAR;
+                return this;
+            }
+            gl.deleteFramebuffer(framebuffer);
+            gl.deleteTexture(texture);
+        }
+        throw new Error("Raptor: ningún formato de textura sirve como destino de render");
+    }
+
+    // Draws from here on land in this target. The viewport has to move with it:
+    // leaving it on the canvas size is the classic way to render a quarter of
+    // the image into a corner and spend an afternoon on it.
+    bind() {
+        const gl = this.context;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffer);
+        gl.viewport(0, 0, this.width, this.height);
+        return this;
+    }
+
+    // Back to the canvas. `canvas` restores the viewport; without it the
+    // viewport is left wherever the last bind put it.
+    static unbind(gl, canvas = null) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        if (canvas) gl.viewport(0, 0, canvas.width, canvas.height);
+    }
+
+    // Same object, new size. The contents are gone — a resized accumulation
+    // buffer has to start over anyway, since its pixels no longer mean the same
+    // directions.
+    resize(width, height) {
+        const w = Math.max(1, Math.floor(width));
+        const h = Math.max(1, Math.floor(height));
+        if (w === this.width && h === this.height) return false;
+        const gl = this.context;
+        this.width = w;
+        this.height = h;
+        gl.bindTexture(gl.TEXTURE_2D, this.texture);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, this.type, null);
+        return true;
+    }
+
+    // Fills the target with a colour, which for an accumulation buffer is how
+    // you start over.
+    clear(red = 0, green = 0, blue = 0, alpha = 1) {
+        const gl = this.context;
+        this.bind();
+        gl.clearColor(red, green, blue, alpha);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        return this;
+    }
+
+    dispose() {
+        const gl = this.context;
+        if (this.framebuffer) gl.deleteFramebuffer(this.framebuffer);
+        if (this.texture) gl.deleteTexture(this.texture);
+        this.framebuffer = null;
+        this.texture = null;
+        return this;
+    }
+}
+
+// ===== components/render/screenPass.js =====
+// One fragment shader, run over every pixel.
+//
+// The rasteriser the rest of the framework uses asks "where does this triangle
+// land"; this asks the opposite question — for each pixel, what is there? That
+// is the shape of a post-process, a gradient, a fractal, and of a ray tracer,
+// which is why this file exists.
+//
+//     const pass = new ScreenPass(gl, FRAGMENT_SOURCE);
+//     pass.set({ uTime: t, uResolution: [w, h], uScene: sceneTexture });
+//     pass.draw(target);     // or pass.draw() for the canvas
+//
+// The geometry is two triangles covering clip space, and that is the whole
+// vertex stage: no camera, no model matrix, nothing to get wrong. `vUv` arrives
+// in the fragment shader as 0..1 across the target.
+//
+// Uniforms are discovered from the linked program rather than declared twice,
+// so `set` takes whatever names the shader actually has and the two cannot
+// drift apart. A name the shader does not use is ignored instead of throwing:
+// GLSL compilers drop uniforms that do not affect the output, so a uniform can
+// vanish for no reason worse than "you commented out the line that read it",
+// and that should not be a crash.
+
+const VERTEX_SOURCE = `
+    attribute vec2 aPosition;
+    varying vec2 vUv;
+    void main() {
+        vUv = aPosition * 0.5 + 0.5;
+        gl_Position = vec4(aPosition, 0.0, 1.0);
+    }
+`;
+
+// Two triangles over the whole of clip space.
+const QUAD = new Float32Array([
+    -1, -1, 1, -1, -1, 1,
+    -1, 1, 1, -1, 1, 1,
+]);
+
+function compileScreen(gl, type, source, label) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        const log = gl.getShaderInfoLog(shader);
+        gl.deleteShader(shader);
+        // The line numbers in the log are the ones in `source`, so give the
+        // source back numbered: hunting line 143 of a template string by eye is
+        // the worst part of writing shaders.
+        const numbered = source.split("\n").map((line, i) => `${String(i + 1).padStart(4)} | ${line}`).join("\n");
+        throw new Error(`Raptor: no compila el shader de pantalla (${label}): ${log}\n${numbered}`);
+    }
+    return shader;
+}
+
+class ScreenPass {
+    constructor(context, fragmentSource, { vertexSource = VERTEX_SOURCE } = {}) {
+        this.context = context;
+
+        const gl = context;
+        this.program = gl.createProgram();
+        gl.attachShader(this.program, compileScreen(gl, gl.VERTEX_SHADER, vertexSource, "vértices"));
+        gl.attachShader(this.program, compileScreen(gl, gl.FRAGMENT_SHADER, fragmentSource, "fragmentos"));
+        gl.linkProgram(this.program);
+        if (!gl.getProgramParameter(this.program, gl.LINK_STATUS)) {
+            throw new Error(`Raptor: no enlaza el paso de pantalla: ${gl.getProgramInfoLog(this.program)}`);
+        }
+
+        this.buffer = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer);
+        gl.bufferData(gl.ARRAY_BUFFER, QUAD, gl.STATIC_DRAW);
+        this.positionLocation = gl.getAttribLocation(this.program, "aPosition");
+
+        // Name -> { location, type, size }, read back from the linked program.
+        this.uniforms = new Map();
+        const count = gl.getProgramParameter(this.program, gl.ACTIVE_UNIFORMS);
+        for (let i = 0; i < count; i++) {
+            const info = gl.getActiveUniform(this.program, i);
+            if (!info) continue;
+            // An array uniform reports as "name[0]"; callers say "name".
+            const name = info.name.replace(/\[0\]$/, "");
+            this.uniforms.set(name, {
+                location: gl.getUniformLocation(this.program, info.name),
+                type: info.type,
+                size: info.size,
+            });
+        }
+        this._textureUnits = new Map();
+    }
+
+    get uniformNames() {
+        return [...this.uniforms.keys()];
+    }
+
+    // Sets uniforms from a plain object. A WebGLTexture value is bound to its
+    // own texture unit and the sampler is pointed at it, so a caller never has
+    // to think about unit numbers.
+    set(values) {
+        const gl = this.context;
+        gl.useProgram(this.program);
+        for (const [name, value] of Object.entries(values)) {
+            const uniform = this.uniforms.get(name);
+            if (!uniform) continue;   // optimised away, or not in this shader
+            this._apply(gl, name, uniform, value);
+        }
+        return this;
+    }
+
+    _apply(gl, name, uniform, value) {
+        const { location, type } = uniform;
+
+        if (value && typeof value === "object" && !Array.isArray(value) && !ArrayBuffer.isView(value)) {
+            // A texture: give it a stable unit so repeated sets do not shuffle.
+            if (!this._textureUnits.has(name)) this._textureUnits.set(name, this._textureUnits.size);
+            const unit = this._textureUnits.get(name);
+            gl.activeTexture(gl.TEXTURE0 + unit);
+            gl.bindTexture(gl.TEXTURE_2D, value.texture || value);
+            gl.uniform1i(location, unit);
+            return;
+        }
+
+        const array = Array.isArray(value) || ArrayBuffer.isView(value) ? value : null;
+        switch (type) {
+            case gl.FLOAT: array ? gl.uniform1fv(location, array) : gl.uniform1f(location, value); break;
+            case gl.FLOAT_VEC2: gl.uniform2fv(location, array); break;
+            case gl.FLOAT_VEC3: gl.uniform3fv(location, array); break;
+            case gl.FLOAT_VEC4: gl.uniform4fv(location, array); break;
+            case gl.INT:
+            case gl.BOOL: array ? gl.uniform1iv(location, array) : gl.uniform1i(location, value); break;
+            case gl.FLOAT_MAT3: gl.uniformMatrix3fv(location, false, array); break;
+            case gl.FLOAT_MAT4: gl.uniformMatrix4fv(location, false, array); break;
+            case gl.SAMPLER_2D: gl.uniform1i(location, value); break;
+            default: break;
+        }
+    }
+
+    // Draws the quad into `target`, or to the canvas when target is null.
+    draw(target = null) {
+        const gl = this.context;
+        if (target) target.bind();
+        else gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+        gl.useProgram(this.program);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer);
+        gl.enableVertexAttribArray(this.positionLocation);
+        gl.vertexAttribPointer(this.positionLocation, 2, gl.FLOAT, false, 0, 0);
+
+        // A full-screen pass covers every pixel and owns them outright: depth
+        // testing against whatever was there before would be the one thing it
+        // must not do.
+        const hadDepth = gl.isEnabled(gl.DEPTH_TEST);
+        const hadCull = gl.isEnabled(gl.CULL_FACE);
+        const hadBlend = gl.isEnabled(gl.BLEND);
+        gl.disable(gl.DEPTH_TEST);
+        gl.disable(gl.CULL_FACE);
+        gl.disable(gl.BLEND);
+
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+        if (hadDepth) gl.enable(gl.DEPTH_TEST);
+        if (hadCull) gl.enable(gl.CULL_FACE);
+        if (hadBlend) gl.enable(gl.BLEND);
+        gl.disableVertexAttribArray(this.positionLocation);
+        return this;
+    }
+
+    dispose() {
+        const gl = this.context;
+        gl.deleteBuffer(this.buffer);
+        gl.deleteProgram(this.program);
+        return this;
+    }
+}
+
+// A texture built from numbers rather than an image: the way to give a shader
+// more data than uniforms hold. `MAX_FRAGMENT_UNIFORM_VECTORS` is 4096 on a
+// desktop and as low as 224 on a phone, so a scene of any size has to travel
+// as pixels.
+function dataTexture(gl, { width, height, data, precision = "float" }) {
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    // NEAREST, and nothing else: these texels are numbers, and interpolating
+    // between two of them produces a value that was never in the data.
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    if (precision === "float") {
+        gl.getExtension("OES_texture_float");
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.FLOAT,
+            data instanceof Float32Array ? data : new Float32Array(data));
+    } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE,
+            data instanceof Uint8Array ? data : new Uint8Array(data));
+    }
+    return texture;
 }
 
 // ===== components/render/index.js =====
@@ -4437,6 +4933,56 @@ class World {
 
 // ===== components/ui/index.js =====
 // Barrel for the UI layer.
+
+// ===== components/audio/wav.js =====
+// Sound without files.
+//
+// The pages Raptor builds are self-contained and open from `file://`, so there
+// is nowhere to put a .wav. This builds one in memory instead — header and all —
+// and hands back a `data:` URL that the asset loader fetches like any other
+// file. That matters: the sound then travels the whole real path (fetch, bytes,
+// `decodeAudioData`) rather than a shortcut only synthesised audio could take.
+//
+//     const pickup = wavUrl(0.24, (t) => Math.sin(2 * Math.PI * 880 * t) * Math.exp(-t * 9));
+//     assets.sound("moneda", pickup);
+//
+// `sample(t)` is called once per frame with the time in seconds and returns the
+// amplitude in −1..1; anything outside is clipped rather than wrapped, because
+// a wrap is a loud buzz and a clip is just a louder note.
+//
+// Mono, 16-bit PCM. 22 050 Hz is half of CD rate: plenty for the blips and
+// thunks a game needs, and half the base64 to carry around.
+
+const DEFAULT_RATE = 22050;
+
+function wavUrl(seconds, sample, { rate = DEFAULT_RATE } = {}) {
+    const frames = Math.max(1, Math.floor(rate * seconds));
+    const bytes = new Uint8Array(44 + frames * 2);
+    const view = new DataView(bytes.buffer);
+    const ascii = (at, text) => { for (let i = 0; i < text.length; i++) view.setUint8(at + i, text.charCodeAt(i)); };
+
+    ascii(0, "RIFF");
+    view.setUint32(4, 36 + frames * 2, true);
+    ascii(8, "WAVEfmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);          // PCM
+    view.setUint16(22, 1, true);          // mono
+    view.setUint32(24, rate, true);
+    view.setUint32(28, rate * 2, true);   // byte rate
+    view.setUint16(32, 2, true);          // block align
+    view.setUint16(34, 16, true);         // bits per sample
+    ascii(36, "data");
+    view.setUint32(40, frames * 2, true);
+
+    for (let i = 0; i < frames; i++) {
+        const value = Math.max(-1, Math.min(1, sample(i / rate)));
+        view.setInt16(44 + i * 2, value * 32767, true);
+    }
+
+    let binary = "";
+    for (const byte of bytes) binary += String.fromCharCode(byte);
+    return "data:audio/wav;base64," + btoa(binary);
+}
 
 // ===== components/audio/engineSound.js =====
 // Engine note, synthesised from revs. No audio files: the pages are
@@ -5646,6 +6192,258 @@ class AutoAim {
     }
 }
 
+// ===== components/controls/firstPerson.js =====
+// Walking around from the inside.
+//
+// The framework has a tank controller (throttle and steering, hull turns in
+// place) and a chase camera, and neither is what a first-person game needs. The
+// difference is not the maths, it is where the eyes are: here the camera *is*
+// the player, the mouse turns the head rather than orbiting a subject, and
+// walking forward means the direction you are looking, flattened.
+//
+//     const player = new FirstPerson({ position: { x: 0, y: 1.6, z: 0 } });
+//     player.bindMouse(canvas);          // pointer lock + mirada
+//     player.update(dt, { keyboard, solids });
+//     camera.lookFrom(player.eye, player.lookTarget);
+//
+// Three things here are not obvious and all three are bugs if you get them
+// wrong:
+//
+//   - **Pitch is clamped just short of vertical.** Look exactly straight up and
+//     the view direction becomes parallel to "up", the look-at matrix collapses
+//     and the world spins through a whole turn in one frame.
+//   - **Movement is normalised before it is scaled.** Holding forward and left
+//     together is two unit vectors added, which is 1.41 long: diagonal running
+//     is the oldest speed exploit there is.
+//   - **Collision resolves one axis at a time.** Testing the whole move at once
+//     means a wall you brush at an angle stops you dead; axis by axis, the
+//     blocked component is dropped and the other survives, which is what
+//     sliding along a wall is.
+//
+// The world it collides against is a list of axis-aligned boxes, because that
+// is what a building is made of and because the renderer that goes with this
+// traces against the very same list.
+
+const TAU = Math.PI * 2;
+
+class FirstPerson {
+    constructor({
+        position = { x: 0, y: 0, z: 0 },   // feet, not eyes
+        yaw = 0,                           // degrees, 0 looks along +Z
+        pitch = 0,                         // degrees, positive looks up
+        eyeHeight = 1.62,
+        radius = 0.3,                      // how wide the body is, for collision
+        speed = 3.2,                       // metres per second, walking
+        runSpeed = 6.0,
+        sensitivity = 0.12,                // degrees per pixel of mouse
+        maxPitch = 87,
+        bounds = null,                     // optional { minX, maxX, minZ, maxZ }
+    } = {}) {
+        this.position = { ...position };
+        this.yaw = yaw;
+        this.pitch = pitch;
+        this.eyeHeight = eyeHeight;
+        this.radius = radius;
+        this.speed = speed;
+        this.runSpeed = runSpeed;
+        this.sensitivity = sensitivity;
+        this.maxPitch = maxPitch;
+        this.bounds = bounds;
+
+        // True on any frame the player actually moved or turned. A renderer
+        // that accumulates over time needs to know, and asking "did anything
+        // change" is cheaper for everyone than diffing a matrix.
+        this.moved = false;
+        this.velocity = { x: 0, z: 0 };
+
+        this._unbindMouse = null;
+        this._look = { x: 0, y: 0 };   // mouse delta waiting to be applied
+    }
+
+    // Where the eyes are, which is what the camera wants.
+    get eye() {
+        return { x: this.position.x, y: this.position.y + this.eyeHeight, z: this.position.z };
+    }
+
+    // Unit vector the player is looking along.
+    get direction() {
+        const yaw = this.yaw * DEG_TO_RAD;
+        const pitch = this.pitch * DEG_TO_RAD;
+        const cosPitch = Math.cos(pitch);
+        return {
+            x: Math.sin(yaw) * cosPitch,
+            y: Math.sin(pitch),
+            z: Math.cos(yaw) * cosPitch,
+        };
+    }
+
+    // The same, flattened: walking forward does not mean walking into the floor
+    // because you happened to be looking down at it.
+    get forward() {
+        const yaw = this.yaw * DEG_TO_RAD;
+        return { x: Math.sin(yaw), y: 0, z: Math.cos(yaw) };
+    }
+
+    // cross(forward, worldUp). Worth deriving rather than guessing the signs:
+    // with +Y up and a right-handed world, standing at the origin looking along
+    // +Z puts +X on your *left*, so "right" at yaw 0 is −X and not +X. Get this
+    // backwards and D strafes left, which reads as the mouse being inverted.
+    get right() {
+        const yaw = this.yaw * DEG_TO_RAD;
+        return { x: -Math.cos(yaw), y: 0, z: Math.sin(yaw) };
+    }
+
+    // A point to aim a camera at. Any distance works; one unit keeps the
+    // numbers small.
+    get lookTarget() {
+        const eye = this.eye;
+        const dir = this.direction;
+        return { x: eye.x + dir.x, y: eye.y + dir.y, z: eye.z + dir.z };
+    }
+
+    // Turns the head. `dx`/`dy` are mouse pixels, as a pointer-lock event gives
+    // them. Screen y grows downward and looking up is positive, hence the sign.
+    look(dx, dy) {
+        return this.turn(-dx * this.sensitivity, -dy * this.sensitivity);
+    }
+
+    // The same thing in degrees rather than mouse pixels. A thumbstick produces
+    // a *rate*, not a displacement, so it wants to say "twelve degrees this
+    // frame" without first converting that into imaginary pixels.
+    turn(dYaw, dPitch) {
+        this.yaw += dYaw;
+        this.pitch = clamp(this.pitch + dPitch, -this.maxPitch, this.maxPitch);
+        // Kept in (-180, 180] so a readout does not creep to 3600°.
+        this.yaw = ((((this.yaw + 180) % 360) + 360) % 360) - 180;
+        return this;
+    }
+
+    // Pointer lock on a canvas: click to capture the mouse, Escape to let go.
+    // Returns an unbind function, also kept for `unbind()`.
+    bindMouse(canvas, { onLockChange = null } = {}) {
+        const onMove = (e) => {
+            if (document.pointerLockElement !== canvas) return;
+            this._look.x += e.movementX || 0;
+            this._look.y += e.movementY || 0;
+        };
+        const onClick = () => {
+            if (document.pointerLockElement !== canvas && canvas.requestPointerLock) {
+                // Some browsers return a promise that rejects when the gesture
+                // is not trusted; there is nothing to do about it but not throw.
+                try { Promise.resolve(canvas.requestPointerLock()).catch(() => {}); } catch { /* older browsers */ }
+            }
+        };
+        const onLock = () => onLockChange && onLockChange(document.pointerLockElement === canvas);
+
+        canvas.addEventListener("mousemove", onMove);
+        canvas.addEventListener("click", onClick);
+        document.addEventListener("pointerlockchange", onLock);
+
+        if (this._unbindMouse) this._unbindMouse();
+        this._unbindMouse = () => {
+            canvas.removeEventListener("mousemove", onMove);
+            canvas.removeEventListener("click", onClick);
+            document.removeEventListener("pointerlockchange", onLock);
+            this._unbindMouse = null;
+        };
+        return this._unbindMouse;
+    }
+
+    get locked() {
+        return typeof document !== "undefined" && !!document.pointerLockElement;
+    }
+
+    unbind() {
+        if (this._unbindMouse) this._unbindMouse();
+        return this;
+    }
+
+    // One frame. `keyboard` is the framework's Keyboard; `solids` is a list of
+    // { min: {x,y,z}, max: {x,y,z} } the body cannot walk through. `move` lets a
+    // caller drive it from somewhere else entirely (a touch stick, a replay).
+    update(dt, { keyboard = null, solids = [], move = null, run = false } = {}) {
+        const before = { x: this.position.x, z: this.position.z, yaw: this.yaw, pitch: this.pitch };
+
+        // Mouse movement is collected by the event and spent here, so a frame
+        // that received three events turns once, by their sum.
+        if (this._look.x || this._look.y) {
+            this.look(this._look.x, this._look.y);
+            this._look.x = 0;
+            this._look.y = 0;
+        }
+
+        let strafe = 0;
+        let ahead = 0;
+        if (move) {
+            strafe = move.x || 0;
+            ahead = move.z || 0;
+        } else if (keyboard) {
+            strafe = keyboard.axis(["a", "ArrowLeft"], ["d", "ArrowRight"]);
+            ahead = keyboard.axis(["s", "ArrowDown"], ["w", "ArrowUp"]);
+            run = run || keyboard.isDown("Shift");
+        }
+
+        if (strafe !== 0 || ahead !== 0) {
+            const forward = this.forward;
+            const right = this.right;
+            let dx = right.x * strafe + forward.x * ahead;
+            let dz = right.z * strafe + forward.z * ahead;
+            // Normalise *then* scale: forward and left together would otherwise
+            // be 41% faster than either alone.
+            const length = Math.hypot(dx, dz) || 1;
+            const step = (run ? this.runSpeed : this.speed) * dt;
+            dx = (dx / length) * step;
+            dz = (dz / length) * step;
+            this.velocity = { x: dx / (dt || 1), z: dz / (dt || 1) };
+            this._move(dx, dz, solids);
+        } else {
+            this.velocity = { x: 0, z: 0 };
+        }
+
+        this.moved = this.position.x !== before.x || this.position.z !== before.z
+            || this.yaw !== before.yaw || this.pitch !== before.pitch;
+        return this;
+    }
+
+    // Axis at a time, so a blocked direction does not cancel the free one.
+    _move(dx, dz, solids) {
+        if (dx !== 0 && !this._blocked(this.position.x + dx, this.position.z, solids)) {
+            this.position.x += dx;
+        }
+        if (dz !== 0 && !this._blocked(this.position.x, this.position.z + dz, solids)) {
+            this.position.z += dz;
+        }
+        if (this.bounds) {
+            this.position.x = clamp(this.position.x, this.bounds.minX, this.bounds.maxX);
+            this.position.z = clamp(this.position.z, this.bounds.minZ, this.bounds.maxZ);
+        }
+    }
+
+    // The body as a square of side 2·radius, against each box. Square rather
+    // than circle on purpose: the walls are axis-aligned too, so the test is
+    // four comparisons and the error is never visible.
+    _blocked(x, z, solids) {
+        const r = this.radius;
+        const feet = this.position.y;
+        const head = this.position.y + this.eyeHeight;
+        for (const box of solids) {
+            if (box.passable) continue;
+            // A box entirely above the head or below the feet is scenery, not a
+            // wall — that is what lets you walk under a doorway lintel.
+            if (box.max.y <= feet + 0.05 || box.min.y >= head) continue;
+            if (x + r <= box.min.x || x - r >= box.max.x) continue;
+            if (z + r <= box.min.z || z - r >= box.max.z) continue;
+            return true;
+        }
+        return false;
+    }
+
+    // Degrees, 0..360, for a compass readout.
+    get heading() {
+        return ((this.yaw % 360) + 360) % 360;
+    }
+}
+
 // ===== components/controls/index.js =====
 // Barrel for the controls layer.
 
@@ -6401,7 +7199,7 @@ class Engine {
 // generated single-file pages (engine.html, dyno.html, …) come from
 // `node tools/build.mjs`, which also emits dist/raptor.js for consumers.
 
-const VERSION = "0.8.0";
+const VERSION = "0.10.0";
 
 export {
     AI_STATE,
@@ -6433,6 +7231,7 @@ export {
     coneGeometry,
     createRandom,
     cylinderGeometry,
+    dataTexture,
     DEFAULT_DEPTH,
     DEFAULT_DESIGN,
     DEFAULT_LIGHT,
@@ -6445,6 +7244,7 @@ export {
     evaluateImpact,
     exitFullscreen,
     FAR_PLANE,
+    FirstPerson,
     FOV_DEGREES,
     FOV_RADIANS,
     FULLSCREEN_STYLES,
@@ -6485,11 +7285,13 @@ export {
     Rectangle,
     reflect,
     RegularPolygon,
+    RenderTarget,
     requestFullscreen,
     resolveShot,
     Scene,
     SCENE_STYLES,
     SceneManager,
+    ScreenPass,
     select,
     Shape,
     slider,
@@ -6512,6 +7314,7 @@ export {
     Triangle,
     VERSION,
     viewHalfExtents,
+    wavUrl,
     Weapon,
     World,
     wrapDegrees,

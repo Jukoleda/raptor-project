@@ -62,6 +62,14 @@
         a.card.feature { grid-column: 1 / -1; border-color: #3d6b48; background: linear-gradient(135deg, #24352a 0%, #23262b 60%); }
         a.card.feature:hover { border-color: #4fa661; }
         a.card.feature .go { color: #7fe0a0; }
+        /* The second game gets its own colour: two identical full-width cards
+           read as one thing repeated rather than as two games. */
+        a.card.feature.brick { border-color: #3a5480; background: linear-gradient(135deg, #222c3f 0%, #23262b 60%); }
+        a.card.feature.brick:hover { border-color: #5a86c8; }
+        a.card.feature.brick .go { color: #8ab6f0; }
+        a.card.feature.ray { border-color: #5a4a80; background: linear-gradient(135deg, #2a2340 0%, #23262b 60%); }
+        a.card.feature.ray:hover { border-color: #8a72c8; }
+        a.card.feature.ray .go { color: #bfa8f0; }
         footer { margin-top: 44px; text-align: center; color: var(--muted); font-size: 13px; }
         footer a { color: var(--muted); }
         footer a:hover { color: var(--text); }
@@ -88,6 +96,12 @@
                 <span class="icon">🌲</span>
                 <h2>El Bosque — juego completo</h2>
                 <p>Menú, partida y resultado: junta las bellotas antes de que se acabe el tiempo, esquivando los árboles. Hecho entero con Raptor.</p>
+                <span class="go">Jugar →</span>
+            </a>
+            <a class="card feature brick" href="muro.html">
+                <span class="icon">🧱</span>
+                <h2>El Muro — rompeladrillos</h2>
+                <p>Tirá el muro sin que se te caiga la bola. Dónde pega en la pala decide hacia dónde sale. A pantalla completa y con sonido, también en el teléfono.</p>
                 <span class="go">Jugar →</span>
             </a>
             <a class="card" href="engine.html">
@@ -135,8 +149,14 @@
         </main>
 
         <h2 class="section">…y las mismas, en 3D</h2>
-        <p class="section-note">Mismo framework, capa de render nueva: profundidad, mallas indexadas, normales e iluminación. La simulación —balística, caja de cambios, generación del mapa, colisión— es exactamente el mismo código.</p>
+        <p class="section-note">Mismo framework, capa de render nueva: profundidad, mallas indexadas, normales e iluminación. La simulación —balística, caja de cambios, generación del mapa, colisión— es exactamente el mismo código. Y una que no rasteriza nada: <em>Las Salas</em> traza los rayos de luz.</p>
         <main class="grid">
+            <a class="card feature ray" href="salas.html">
+                <span class="icon">💡</span>
+                <h2>Las Salas — trazado de rayos en tiempo real</h2>
+                <p>Un complejo de habitaciones en primera persona, iluminado trazando los rayos de luz uno a uno: sombras suaves, color que rebota de una pared a otra y un espejo que refleja lo que no está en pantalla. Quedate quieto y la imagen se limpia sola.</p>
+                <span class="go">Entrar →</span>
+            </a>
             <a class="card feature" href="bosque3d.html">
                 <span class="icon">🌲</span>
                 <h2>El Bosque 3D</h2>

@@ -96,6 +96,8 @@ drive.html                 # GENERADO: batalla de tanques (IA + combate), doble 
 sprites.html               # GENERADO: sprites, texturas y animación, doble clic
 assets.html                # GENERADO: carga de assets con manifiesto, doble clic
 bosque.html                # GENERADO: El Bosque, un juego completo, doble clic
+muro.html                  # GENERADO: El Muro, un rompeladrillos, doble clic
+salas.html                 # GENERADO: Las Salas, trazado de rayos, doble clic
 shapes3d.html              # GENERADO: formas 3D con luz y cámara orbital
 editor3d.html              # GENERADO: editor 3D
 tanks3d.html               # GENERADO: cañón vs blindaje en 3D
@@ -147,6 +149,17 @@ game/                      # El Bosque: un juego pequeño pero completo
   endScene.js              # Resultado: victoria o derrota, y qué hacer ahora
   forest.js                # Generación del mapa y colisión con deslizamiento
   art.js                   # Hoja de sprites y sonidos, generados al arrancar
+muro/                      # El Muro: un rompeladrillos
+  main.js                  # Arranque: pantalla completa, watchResize, escenas
+  menuScene.js             # Menú, con el muro del nivel 1 de fondo
+  playScene.js             # La partida: pala, pelota, rebotes y muro
+  endScene.js              # Resultado y mejor marca de la sesión
+  level.js                 # Las reglas: muros por nivel, puntuación, velocidad
+  art.js                   # Los seis sonidos, sintetizados al arrancar
+salas/                     # Las Salas: trazado de rayos en primera persona
+  main.js                  # Arranque, pasadas de pantalla, acumulación, HUD
+  tracer.js                # El path tracer: GLSL de trazado y de tono
+  level.js                 # El edificio como cajas: salas, puertas, luces
 components/
   index.js                 # Barrel de barrels: toda la superficie pública
   app.js                   # App: arranque, canvas, panel, entrada, ciclo de vida
@@ -236,6 +249,8 @@ motor embebidos, funcionan incluso offline vía `file://`:
 - `sprites.html` — sprites, texturas y animación (ver abajo).
 - `assets.html` — carga de assets: manifiesto, progreso y errores (ver abajo).
 - `bosque.html` — **El Bosque**: un juego completo con menú (ver abajo).
+- `muro.html` — **El Muro**: un rompeladrillos a pantalla completa (ver abajo).
+- `salas.html` — **Las Salas**: trazado de rayos en tiempo real (ver abajo).
 
 **Online:** publicado con GitHub Pages en
 <https://jukoleda.github.io/raptor-project/>. El workflow
@@ -1168,6 +1183,230 @@ conviene hacer a propósito y no por descuido.
 - **No se pisa consigo mismo.** Dos `go()` a la vez —una tecla y un clic en el
   mismo botón— harían dos desmontajes y dos montajes entrelazados. El segundo
   espera.
+
+## Las Salas: trazado de rayos en tiempo real
+
+`salas.html` es un complejo de habitaciones generado, que se recorre en primera
+persona, y **no rasteriza nada**. No hay triángulos, ni búfer de profundidad, ni modelo de
+sombreado aproximado: por cada píxel se lanza un rayo desde el ojo, se busca qué
+encuentra, y desde ahí se sigue — rebotando, preguntándole a las lámparas si
+ven ese punto, y rebotando otra vez. La luz de la imagen es luz que de verdad
+recorrió un camino desde una lámpara hasta la cámara. De ahí el nombre: *path
+tracer*.
+
+Mové con **WASD**, mirá con el ratón (hacé clic para capturarlo, **Esc** lo
+suelta), **Tab** abre los ajustes y **F** va a pantalla completa. En el teléfono
+hay **dos sticks**: el izquierdo camina, el derecho mira. Cuatro botones de
+flecha pueden decir «adelante» pero no «adelante y un poco a la izquierda», y no
+pueden decir a qué velocidad — por eso `TouchPad` ganó un stick analógico.
+
+### El edificio no se acaba
+
+No hay plano. Hay una **función** del lugar a lo que hay ahí, y da la misma
+respuesta siempre. Caminá al este una hora y las salas siguen llegando; volvé y
+son las salas que dejaste, hasta el color de las paredes y qué puerta estaba
+abierta. Nada se guarda: se deduce, y deducirlo otra vez da lo mismo.
+
+Eso sale de una sola regla: **nada se decide mirando al vecino**. Dónde está
+esta pared, qué altura tiene esta sala, si esta puerta está abierta, de qué
+color es — todo se responde con un hash de las coordenadas a las que pertenece.
+Sin acumular, sin crecer desde un punto de partida, sin estado. Dos trozos
+generados con una hora de diferencia encajan en su costura porque ninguno de los
+dos consultó nunca al otro.
+
+El trazador no puede tener un edificio infinito: la escena viaja a la GPU como
+una textura de tamaño fijo. Lo que tiene es una **ventana** de 7×7 celdas —unos
+45 metros de lado, 230 a 300 cajas— alrededor del jugador, que se reconstruye
+cuando cruza a otra celda. La ventana es lo que se ve; la función es lo que
+existe. Reconstruirla cuesta entre **0,4 y 1,7 ms**, así que cruzar una celda no
+se nota.
+
+Tres cosas hubo que diseñar alrededor de eso:
+
+- **La retícula es global.** La línea `i` está en `i × CELL + jitter(i)`,
+  evaluable en tiempo constante para cualquier `i`, así que una pared está en el
+  mismo sitio se genere en la ventana que se genere. Una suma acumulada habría
+  necesitado un punto de partida, y un mundo infinito no tiene ninguno.
+- **Las salas se deciden dentro de un bloque de 2×2.** Un hash por bloque elige
+  cómo se reparten sus cuatro celdas —cuatro salas pequeñas, dos dominós, o una
+  grande—, así que una sala fusionada nunca cruza un bloque y nunca tiene que
+  preguntarle a una celda de fuera si son la misma sala. Esa es la pregunta que
+  no se puede contestar en un mundo infinito sin guardar estado.
+- **Las puertas se deciden por pared**, hasheando la pared. Las dos celdas
+  coinciden porque las dos preguntan por lo mismo.
+
+Un 62 % de las paredes entre salas tienen puerta, que está cómodamente por
+encima del umbral de percolación de una retícula cuadrada: medido con una
+inundación sobre 37×37 celdas, **se llega al 97-99 %** de ellas desde el origen.
+Y las salas más grandes reciben lámpara mientras el resto se quedan a oscuras,
+iluminadas por lo que entra por sus vanos: un edificio donde todo está igual de
+iluminado no tiene profundidad, y una sala oscura vista desde una luminosa es la
+mitad de la razón para trazar esto.
+
+### Qué se ve, que un rasterizador no da gratis
+
+- **Sombras suaves.** Las lámparas son rectángulos, no puntos. Cada muestra
+  apunta a un sitio al azar del panel, así que el borde de una sombra es difuso
+  en proporción a lo grande que se vea la lámpara desde ahí. Nadie lo ajustó:
+  sale solo.
+- **Color que sangra.** Un rayo que rebota en una pared roja lleva rojo a donde
+  caiga después. Parate en un vano entre la sala roja y la verde y el suelo se
+  parte por la mitad.
+- **Oclusión ambiental**, en el sentido literal: un rincón está más oscuro
+  porque menos rayos de los que salen de él consiguen escapar hasta una lámpara.
+- **Reflejos de verdad.** La pared espejada refleja la sala que tenés detrás,
+  incluidas las partes que están fuera de pantalla, porque el rayo reflejado se
+  traza como cualquier otro. Un reflejo en espacio de pantalla no puede hacer
+  eso por definición.
+
+Lo más claro es mover el deslizador de **rebotes**. Con uno solo hay luz
+directa: el techo queda **negro** —mira hacia abajo, no le llega nada del panel
+que tiene pegado— y la sala de al lado también. Con tres o cuatro, la luz
+rebotada los ilumina.
+
+### El precio: ruido, y el tiempo como solución
+
+Una muestra por píxel es un camino al azar, y el promedio de una muestra es una
+estimación muy basta. El arreglo es tiempo: el resultado se promedia en un búfer
+de coma flotante fotograma tras fotograma, así que **quedarse quieto converge a
+una imagen limpia en cosa de un segundo** y moverse muestra la basta. Eso no es
+un atajo que esquive el trazado de rayos en tiempo real — es *cómo funciona* el
+trazado de rayos en tiempo real, menos el eliminador de ruido por hardware.
+
+Cuánta historia se reaprovecha mientras te movés **no depende de si te moviste,
+sino de cuánto se movió la imagen**. La primera versión la fijaba en un tercio
+siempre que hubiera movimiento, y eso estaba mal de una forma que solo se ve
+jugando: girar sobre el sitio emborronaba todo mientras caminar se veía bien. La
+razón es que las dos cosas mueven la imagen cantidades muy distintas — un paso
+desplaza una pared de cuatro metros un grado o dos; un golpe de ratón gira la
+vista treinta. Promediar tres fotogramas es invisible en el primer caso y es una
+estela en el segundo, porque los tres fotogramas no tienen nada en común.
+
+Así que la mezcla sigue el desplazamiento de la imagen: un giro lento conserva
+casi toda la historia y se mantiene limpio, un golpe seco no conserva nada y
+vuelve nítido (y ruidoso). Medido: quieto `1/n`, girando a 20 °/s mezcla 0,26,
+girando a 200 °/s mezcla 1,0. El deslizador **suavizado** escala todo eso, y en
+0 nunca reaprovecha un fotograma, para quien prefiera grano a cualquier estela.
+
+### Cómo está hecho
+
+Todo se traza contra **cajas alineadas a los ejes** con el método de las
+rebanadas, que es exacto y cuesta unas veinte operaciones. Un edificio son
+cajas, así que no hay malla, ni BVH, ni un solo test de triángulo.
+
+### La rejilla de aceleración
+
+La primera versión probaba las 59 cajas con cada rayo, para el rayo primario y
+otra vez para cada rayo de sombra en cada rebote. Es lo más simple que funciona
+y escala de la peor manera: duplicá el edificio y duplicás el coste de cada
+píxel, esté la otra mitad delante o detrás.
+
+El arreglo es el más viejo del trazado de rayos. Partir el mundo en celdas,
+anotar qué cajas toca cada una, y recorrer el rayo celda por celda con un
+**DDA** —el mismo algoritmo de Bresenham, pero avanzando por celdas— probando
+solo lo que hay en la celda en la que estás. En cuanto el impacto más cercano
+cae **dentro** de la celda actual, nada de una celda posterior puede estar más
+cerca, y se para.
+
+Rejilla y no BVH porque **el edificio ya es una rejilla**: salas en retícula,
+paredes sobre las líneas. Una estructura que calca los datos no cuesta nada de
+construir, no tiene árbol que descender, y recorrerla son doce líneas de
+aritmética sin pila — lo cual importa, porque GLSL ES 1.0 no tiene recursión ni
+arrays dinámicos con los que fingir una.
+
+Un detalle que una rejilla plana resuelve mal: el suelo y el techo son losas
+únicas que cubren todo el complejo, así que caen en **todas** las celdas y un
+rayo que cruza tres las prueba tres veces. Eran la mitad de lo que había en cada
+celda. Por eso una caja cuya huella cubre casi toda la rejilla se saca a una
+lista corta que se prueba **una vez por rayo**, antes de empezar a caminar.
+
+Medido sobre el plano de 59 cajas con el que se desarrolló, a 3 rebotes y 5
+luces:
+
+| | cajas probadas por píxel | fps (SwiftShader) |
+| --- | --- | --- |
+| Sin rejilla | 398 | 16,1 |
+| 4×4 | 130 | 19,1 |
+| 6×6 | 125 | 20,1 |
+| **8×8** | **67** | **26,8** |
+| 10×10 | 71 | 25,9 |
+| 12×12 | 75 | 24,5 |
+
+**5,9× menos cajas probadas.** Más fino de 8×8 y los pasos del DDA se comen lo
+que ahorran las celdas más vacías. Las cajas probadas por píxel son la cifra que
+vale: no dependen del hardware en que se midió, y los fps de ahí salen de un
+rasterizador por software.
+
+Y la comprobación que de verdad importa de una optimización: **no cambia la
+imagen**. Las vistas de normales y de distancia no tienen azar, así que con
+rejilla y sin ella tienen que salir idénticas bit a bit — se comprueba desde
+cuatro posiciones y ángulos en la suite. El botón de los ajustes la apaga, para
+que la ganancia se pueda ver en vez de creerla.
+
+El edificio viaja a la GPU **como una textura**, no como uniformes:
+`MAX_FRAGMENT_UNIFORM_VECTORS` es 4096 en un escritorio y puede ser 224 en un
+teléfono, y un edificio no entra en 224 en ninguna parte.
+
+Tres piezas del framework nacieron aquí:
+
+| Pieza | Para qué |
+| --- | --- |
+| `components/render/RenderTarget` | Dibujar fuera de pantalla, y **leer lo que dibujaste**. Pide float, cae a medio float y por último a bytes, y dice cuál consiguió: promediar mil muestras en 8 bits son mil muestras cuantizadas a 8 bits, y el bandeado no se va nunca. |
+| `components/render/ScreenPass` | Un fragment shader corrido sobre cada píxel, con los uniformes descubiertos del programa ya enlazado en vez de declarados dos veces. |
+| `components/controls/FirstPerson` | Caminar desde dentro: captura del ratón, cabeceo recortado, movimiento normalizado antes de escalar, y colisión eje a eje para deslizarse por una pared en vez de quedarse pegado. |
+| `components/input/TouchPad.stick()` | Un stick analógico: el knob sigue al dedo hasta el borde, captura el puntero (deslizarse fuera del disco sigue dirigiendo en vez de caer a cero a mitad de giro) y tiene zona muerta, porque una cámara que deriva sola es insoportable. |
+
+### Rendimiento, con honestidad
+
+Las cifras que puedo medir aquí salen de un rasterizador **por software**
+(SwiftShader), que para esto es entre dos y tres órdenes de magnitud más lento
+que una GPU: 20 fps a 225×155. No sirven para predecir lo que vas a ver. Por eso
+el panel trae deslizadores de **resolución de trazado** (del 25% al 100% del
+lienzo) y de **rebotes**: si va lento, bajá la resolución primero.
+
+## El Muro: el segundo juego
+
+`muro.html` es un rompeladrillos, y está aquí porque es de una forma distinta a
+El Bosque. Sin hoja de sprites, sin cámara que sigue a nadie, sin mapa de
+casillas. Lo que usa en cambio son las partes que un juego cenital de recoger
+cosas no toca nunca.
+
+Tirá el muro sin que se te caiga la pelota. **Mové con el ratón** o con **A/D**,
+**Espacio** lanza, **P** pausa, **M** silencia, **F** pantalla completa — y en el
+móvil hay mandos en pantalla.
+
+Tres cosas son diseño y no fontanería, y son las tres que deciden si se puede
+jugar:
+
+- **La pala apunta.** Dónde pega la pelota en la pala decide el ángulo con el
+  que sale. Sin eso la trayectoria es fija y el jugador es un espectador; con
+  eso, la pala es una mira.
+- **La pelota nunca sale plana.** Un rebote que la deja casi horizontal la manda
+  a rasar diez segundos, y eso no es dificultad, es esperar. Los ángulos muy
+  bajos se empujan de vuelta hacia arriba.
+- **Se mueve en pasos cortos.** A casi cinco unidades por segundo y con
+  ladrillos de 0,2 de alto, un frame largo la pasaría limpia a través del muro
+  sin llegar a solaparse con nada. Ningún paso es más largo que su propio radio.
+
+Lo que reusa del framework, sin tocarlo:
+
+- **El rebote es `collide`** del paquete de física, contra el contorno real de
+  cada ladrillo, y la reflexión es `reflect` del de armas. De una esquina salen
+  bien porque el manifiesto trae la normal correcta.
+- **La pala sigue al puntero con `camera.screenToWorld`**, la misma llamada que
+  hace la batalla de tanques en 3D.
+- **Los seis sonidos pasan por `app.audio`**, con el tono del ladrillo variado
+  por `rate` según lo duro que fuera: un solo archivo, tres notas.
+- **Las reglas son puras.** `muro/level.js` no sabe nada de GL: dado un número
+  de nivel devuelve el muro, y el mismo nivel 3 es el mismo muro siempre.
+
+Y es la página que usa dos cosas que el framework tenía y no usaba nadie:
+`app.watchResize()`, para que el búfer de dibujo siga a la caja CSS a la
+densidad del dispositivo en vez de ser un 800×600 fijo estirado por el
+navegador, y `app.toggleFullscreen()`. El campo mide lo que mide en unidades de
+mundo y la escena ajusta el zoom de la cámara a la proporción que tenga la
+ventana, así que cambiar de tamaño cambia cuánto ves **alrededor** del campo y
+nunca cuánto ves **del** campo.
 
 ## El Bosque: un juego completo
 

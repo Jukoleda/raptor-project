@@ -93,7 +93,8 @@ suite("pages", async () => {
         ["engine.html", null], ["editor.html", "raptorEditor"], ["tanks.html", "raptorTanks"],
         ["dyno.html", "raptorDyno"], ["drive.html", "raptorDrive"],
         ["sprites.html", "raptorSprites"], ["assets.html", "raptorAssets"],
-        ["bosque.html", "raptorBosque"],
+        ["bosque.html", "raptorBosque"], ["muro.html", "raptorMuro"],
+        ["salas.html", "raptorSalas"],
     ];
     for (const [file, handle] of pages) {
         const { page, errors } = await open(file, null, { expect: EXPECTED_404 });
@@ -109,7 +110,10 @@ suite("pages", async () => {
         if (handle) {
             ok(`${file} expone window.${handle}`, await page.evaluate((h) => !!window[h], handle));
             // The game runs full-bleed with no side panel; everything else has one.
-            if (file !== "bosque.html") ok(`${file} construye el panel`, shape.cards > 0, `${shape.cards} tarjetas`);
+            // The two games run full-bleed with no side panel; everything else has one.
+            if (file !== "bosque.html" && file !== "muro.html" && file !== "salas.html") {
+                ok(`${file} construye el panel`, shape.cards > 0, `${shape.cards} tarjetas`);
+            }
         }
         await page.close();
     }
@@ -1456,17 +1460,755 @@ suite("juegos3d", async () => {
     await battle.page.close();
 });
 
+// --- El Muro: el segundo juego completo ----------------------------------
+//
+// Lo que se comprueba no es "la pelota se mueve" sino las tres cosas que
+// deciden si el juego se puede jugar: que la pala apunte, que la pelota nunca
+// se quede plana, y que no atraviese la pared en un frame largo.
+suite("muro", async () => {
+    const { page, errors } = await open("muro.html");
+    await page.waitForFunction(() => window.raptorMuro?.scene === "menu", { timeout: 15000 });
+
+    // The rules are a pure function of the level: the same wall every time.
+    const walls = await page.evaluate(async () => {
+        // The level generator is reachable through the scene that uses it.
+        // `go()` is a promise: the manager fades out, tears down and builds.
+        // Reading the new scene before it lands gets the previous one's state.
+        const build = async (level) => {
+            await window.raptorMuro.go("juego", { level, score: 0 });
+            const game = window.raptorMuro.game;
+            return { grid: game.grid.map((r) => r.join("")).join("|"), bricks: game.remaining };
+        };
+        const a = await build(3);
+        const b = await build(3);
+        const c = await build(4);
+        return { a, b, c };
+    });
+    ok("el mismo nivel da siempre el mismo muro",
+        walls.a.grid === walls.b.grid, `${walls.a.grid} vs ${walls.b.grid}`);
+    ok("un nivel más alto trae más muro",
+        walls.c.bricks > 0 && walls.c.grid !== walls.a.grid, JSON.stringify({ a: walls.a.bricks, c: walls.c.bricks }));
+
+    await page.evaluate(() => window.raptorMuro.go("juego", { level: 1, score: 0 }));
+    await page.waitForFunction(() => window.raptorMuro.state, { timeout: 15000 });
+
+    // The ball waits on the paddle until it is launched — otherwise a life is
+    // gone before the player has looked at the screen.
+    ok("la pelota espera en la pala",
+        await page.evaluate(() => window.raptorMuro.state.stuck === true));
+
+    // The mechanic the whole game rests on: where it hits the paddle decides
+    // where it leaves. Hit it left of centre and it must go left.
+    const steer = await page.evaluate(() => {
+        const game = window.raptorMuro.game;
+        const bounce = (offset) => {
+            game.stuck = false;
+            game.paddle.setPosition({ x: 0 });
+            // Just above the paddle, coming down, offset across its face.
+            game.ball.setPosition({ x: offset * 0.4, y: game.paddle.position.y + 0.1 });
+            game.velocity = { x: 0, y: -3 };
+            game._bouncePaddle();
+            return { x: game.velocity.x, y: game.velocity.y };
+        };
+        return { left: bounce(-1), middle: bounce(0), right: bounce(1) };
+    });
+    ok("la pala apunta: el borde izquierdo manda la pelota a la izquierda",
+        steer.left.x < -0.5 && steer.left.y > 0, JSON.stringify(steer));
+    ok("y el derecho a la derecha", steer.right.x > 0.5 && steer.right.y > 0, JSON.stringify(steer));
+    ok("desde el centro sale casi recta",
+        Math.abs(steer.middle.x) < 0.2 && steer.middle.y > 0, JSON.stringify(steer));
+
+    // A ball travelling flat skims the paddle for ten seconds. That is not
+    // difficulty, it is waiting, so shallow angles get pushed back out.
+    const flat = await page.evaluate(() => {
+        const game = window.raptorMuro.game;
+        game._setDirection(1, 0.001);
+        const speed = Math.hypot(game.velocity.x, game.velocity.y);
+        return { dy: Math.abs(game.velocity.y), speed };
+    });
+    ok("la pelota nunca sale plana", flat.dy > 0.1 && flat.speed > 2, JSON.stringify(flat));
+
+    // Breaking bricks: one hit for a weak one, two for the next, and the score
+    // only moves when the brick actually goes.
+    const breaking = await page.evaluate(async () => {
+        await window.raptorMuro.go("juego", { level: 1, score: 0 });
+        const game = window.raptorMuro.game;
+        const brick = game.bricks[0];
+        const before = { remaining: game.remaining, score: game.score };
+        // Park the ball inside it and run one brick pass.
+        game.stuck = false;
+        game.ball.setPosition({ x: brick.shape.position.x, y: brick.shape.position.y - 0.1 });
+        game.velocity = { x: 0, y: 3 };
+        game._bounceBricks();
+        return {
+            before, after: { remaining: game.remaining, score: game.score },
+            bounced: game.velocity.y < 0, strength: brick.strength, alive: brick.alive,
+        };
+    });
+    ok("romper un ladrillo lo quita y suma puntos",
+        breaking.after.remaining === breaking.before.remaining - 1 && breaking.after.score > breaking.before.score,
+        JSON.stringify(breaking));
+    ok("y la pelota rebota", breaking.bounced, JSON.stringify(breaking));
+
+    // The substepping: at full speed, one long frame must not step the ball
+    // through the wall. Fire it up through the bricks with dt a whole frame.
+    const tunnel = await page.evaluate(async () => {
+        await window.raptorMuro.go("juego", { level: 1, score: 0 });
+        const game = window.raptorMuro.game;
+        const target = game.bricks.find((b) => b.alive);
+        game.stuck = false;
+        game.ball.setPosition({ x: target.shape.position.x, y: target.shape.position.y - 0.6 });
+        game.velocity = { x: 0, y: 9 };          // far faster than the game ever goes
+        const before = game.remaining;
+        game.update(0.05);                        // the longest frame the engine allows
+        return { before, after: game.remaining, y: game.ball.position.y };
+    });
+    ok("un frame largo no atraviesa el muro",
+        tunnel.after < tunnel.before, JSON.stringify(tunnel));
+
+    // Clearing the wall is the loop's other end, and it has to carry the score
+    // and the lives forward rather than starting over.
+    const cleared = await page.evaluate(async () => {
+        await window.raptorMuro.go("juego", { level: 2, score: 500, lives: 2 });
+        const game = window.raptorMuro.game;
+        game.stuck = false;
+        // Break every brick through the real path, one at a time.
+        let guard = 0;
+        while (game.remaining > 0 && guard++ < 500) {
+            const brick = game.bricks.find((b) => b.alive);
+            game.ball.setPosition({ x: brick.shape.position.x, y: brick.shape.position.y - 0.1 });
+            game.velocity = { x: 0, y: 3 };
+            game._bounceBricks();
+        }
+        const atClear = { remaining: game.remaining, score: game.score };
+        await new Promise((r) => setTimeout(r, 1600));
+        const after = window.raptorMuro.state;
+        return { atClear, after, scene: window.raptorMuro.scene };
+    });
+    ok("tirar el muro entero pasa al nivel siguiente",
+        cleared.atClear.remaining === 0 && cleared.scene === "juego" && cleared.after.level === 3,
+        JSON.stringify(cleared));
+    ok("y se lleva los puntos y las vidas",
+        cleared.after.score > 500 && cleared.after.lives === 2, JSON.stringify(cleared));
+
+    // Losing the ball costs a life; the last one ends the game.
+    const lives = await page.evaluate(async () => {
+        await window.raptorMuro.go("juego", { level: 1, score: 0, lives: 1 });
+        const game = window.raptorMuro.game;
+        game.stuck = false;
+        game.ball.setPosition({ x: 0, y: -10 });
+        game.velocity = { x: 0, y: -3 };
+        game.update(0.016);
+        const after = game.lives;
+        await new Promise((r) => setTimeout(r, 1200));
+        return { after, scene: window.raptorMuro.scene };
+    });
+    ok("perder la última vida termina la partida",
+        lives.after === 0 && lives.scene === "fin", JSON.stringify(lives));
+
+    // The paddle follows the pointer through the camera — the same
+    // `screenToWorld(clientX, clientY, canvas)` the 3D battle calls.
+    const pointer = await page.evaluate(async () => {
+        await window.raptorMuro.go("juego", { level: 1, score: 0 });
+        const game = window.raptorMuro.game;
+        const canvas = game.app.canvas;
+        const rect = canvas.getBoundingClientRect();
+        game.pointerX = rect.left + rect.width * 0.75;   // three quarters across
+        game._movePaddle(0.016);
+        return { x: game.paddle.position.x, expected: game.camera.screenToWorld(game.pointerX, 0, canvas).x };
+    });
+    ok("la pala sigue al puntero por la cámara",
+        pointer.x > 0.3 && Math.abs(pointer.x - pointer.expected) < 0.01, JSON.stringify(pointer));
+
+    // The whole field has to be visible whatever shape the window is, which is
+    // the point of zooming the camera to fit rather than trusting 4:3.
+    const fits = await page.evaluate(() => {
+        const game = window.raptorMuro.game;
+        const canvas = game.app.canvas;
+        game._fitCamera();
+        const { halfW, halfH } = game.camera.viewExtents(canvas);
+        return { halfW, halfH, zoom: game.camera.zoom };
+    });
+    ok("el campo entero entra en la vista",
+        fits.halfW >= 3.0 && fits.halfH >= 2.35, JSON.stringify(fits));
+
+    // Mute runs through the app mixer, not a flag of its own.
+    const muting = await page.evaluate(() => {
+        const game = window.raptorMuro.game;
+        game._toggleMute();
+        const on = game.app.audio.muted;
+        game._toggleMute();
+        return { on, off: game.app.audio.muted };
+    });
+    ok("silenciar pasa por el mixer de la app",
+        muting.on === true && muting.off === false, JSON.stringify(muting));
+
+    // Leaving a scene has to take its DOM with it, pads included.
+    const teardown = await page.evaluate(async () => {
+        await window.raptorMuro.go("menu");
+        await new Promise((r) => setTimeout(r, 200));
+        return {
+            pads: document.querySelectorAll(".pad").length,
+            huds: document.querySelectorAll(".hud").length,
+            scene: window.raptorMuro.scene,
+        };
+    });
+    ok("salir de la partida se lleva su HUD y sus mandos",
+        teardown.pads === 0 && teardown.huds === 0 && teardown.scene === "menu", JSON.stringify(teardown));
+
+    ok("muro: sin errores", errors.length === 0, errors.join(" | "));
+    await page.close();
+});
+
+// --- Las Salas: trazado de rayos ------------------------------------------
+//
+// Lo que se comprueba no es "sale una imagen" sino las tres cosas de las que
+// depende que sea trazado de rayos y no una mancha: que los rayos encuentren el
+// edificio, que acumular promedie de verdad, y que los rebotes aporten luz.
+suite("salas", async () => {
+    // --- El mundo infinito, sin navegador ---
+    const W = await import("../salas/world.js");
+    const seed = 20261229;
+    const firma = (win) => win.boxes
+        .map((b) => [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z, b.material, ...b.albedo]
+            .map((v) => v.toFixed(4)).join())
+        .sort().join("|");
+
+    const home = W.buildWindow({ seed, centre: { c: 0, r: 0 }, radius: 3 });
+    ok("la misma ventana sale siempre igual",
+        firma(home) === firma(W.buildWindow({ seed, centre: { c: 0, r: 0 }, radius: 3 })),
+        `${home.boxes.length} cajas`);
+    ok("otra semilla da otro edificio",
+        firma(home) !== firma(W.buildWindow({ seed: 99, centre: { c: 0, r: 0 }, radius: 3 })));
+
+    // Lo que hace que "infinito" signifique algo: dos ventanas que se solapan
+    // tienen que describir lo que comparten exactamente igual. Si no, el
+    // edificio se reordena a tus espaldas mientras caminás.
+    const dentroDe = (box, c0, c1, r0, r1) => box.min.x >= W.colEdge(c0, seed)
+        && box.max.x <= W.colEdge(c1 + 1, seed)
+        && box.min.z >= W.rowEdge(r0, seed)
+        && box.max.z <= W.rowEdge(r1 + 1, seed);
+    let discrepancias = 0;
+    let compartidas = 0;
+    for (const [dc, dr] of [[1, 0], [0, 1], [1, 1], [-2, 1], [3, -2], [2, 3]]) {
+        const A = W.buildWindow({ seed, centre: { c: 0, r: 0 }, radius: 3 });
+        const B = W.buildWindow({ seed, centre: { c: dc, r: dr }, radius: 3 });
+        const c0 = Math.max(-3, dc - 3) + 1;
+        const c1 = Math.min(3, dc + 3) - 1;
+        const r0 = Math.max(-3, dr - 3) + 1;
+        const r1 = Math.min(3, dr + 3) - 1;
+        if (c1 < c0 || r1 < r0) continue;
+        const clave = (b) => [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z, b.material].map((v) => v.toFixed(4)).join();
+        const sa = new Set(A.boxes.filter((b) => dentroDe(b, c0, c1, r0, r1)).map(clave));
+        const sb = new Set(B.boxes.filter((b) => dentroDe(b, c0, c1, r0, r1)).map(clave));
+        compartidas += sa.size;
+        discrepancias += [...sa].filter((k) => !sb.has(k)).length + [...sb].filter((k) => !sa.has(k)).length;
+    }
+    ok("dos ventanas solapadas describen igual lo que comparten",
+        discrepancias === 0, `${compartidas} cajas compartidas · ${discrepancias} discrepancias`);
+
+    // Y a miles de metros, ida y vuelta.
+    const lejos = [[12, 0], [40, 25], [-60, -33], [250, -140], [-1800, 940]];
+    let distintas = 0;
+    for (const [c, r] of lejos) {
+        const ida = firma(W.buildWindow({ seed, centre: { c, r }, radius: 3 }));
+        const vuelta = firma(W.buildWindow({ seed, centre: { c, r }, radius: 3 }));
+        if (ida !== vuelta) distintas++;
+    }
+    ok("volver a una celda lejana devuelve el mismo edificio",
+        distintas === 0, `${lejos.length} celdas, hasta (${lejos[lejos.length - 1]})`);
+
+    // Un mundo infinito donde quedás encerrado no es un mundo: inundación
+    // sobre las celdas, pasando solo por paredes con puerta.
+    const alcance = (R = 18) => {
+        const vistos = new Set(["0,0"]);
+        const cola = [[0, 0]];
+        while (cola.length > 0) {
+            const [c, r] = cola.pop();
+            const aqui = W.roomIdOf(c, r, seed);
+            const salidas = [[c + 1, r, 0, c + 1, r], [c - 1, r, 0, c, r], [c, r + 1, 1, c, r + 1], [c, r - 1, 1, c, r]];
+            for (const [nc, nr, eje, dc, dr] of salidas) {
+                if (Math.abs(nc) > R || Math.abs(nr) > R || vistos.has(`${nc},${nr}`)) continue;
+                const abierto = W.roomIdOf(nc, nr, seed) === aqui || W.hasDoor(dc, dr, eje, seed);
+                if (!abierto) continue;
+                vistos.add(`${nc},${nr}`);
+                cola.push([nc, nr]);
+            }
+        }
+        return vistos.size / ((2 * R + 1) ** 2);
+    };
+    const share = alcance();
+    ok("se puede caminar por casi todo el edificio",
+        share > 0.9, `${(share * 100).toFixed(1)} % de las celdas alcanzables desde el origen`);
+
+    // Una sala en L tiene el centro de su caja envolvente en la muesca, que es
+    // la sala de al lado. Ahí colgaba la lámpara.
+    let fuera = 0;
+    let lamparas = 0;
+    for (let c = -6; c <= 6; c++) {
+        for (let r = -6; r <= 6; r++) {
+            const info = W.roomInfo(W.roomIdOf(c, r, seed), seed);
+            if (!info.lit) continue;
+            lamparas++;
+            if (W.roomIdOf(info.anchor.cell.c, info.anchor.cell.r, seed) !== info.id) fuera++;
+        }
+    }
+    ok("cada lámpara cuelga dentro de su propia sala",
+        fuera === 0, `${fuera} fuera de ${lamparas} comprobadas`);
+
+    // Se empieza con luz y con sitio para moverse. Las dos salieron de bugs:
+    // una primera versión elegía la sala más cercana al origen, que estaba a
+    // oscuras; la segunda pedía luz y cayó dentro del armario que había en
+    // medio de la sala, con el jugador sellado dentro de una caja.
+    let aOscuras = 0;
+    let atrapados = 0;
+    for (const semilla of [20261229, 1, 2, 3, 77, 1234, 999]) {
+        const punto = W.spawnPoint(semilla);
+        const sala = W.roomInfo(W.roomIdOf(
+            W.cellAt(punto.x, punto.z, semilla).c, W.cellAt(punto.x, punto.z, semilla).r, semilla), semilla);
+        if (!sala.lit) aOscuras++;
+        const win = W.buildWindow({ seed: semilla, centre: W.cellAt(punto.x, punto.z, semilla), radius: 3 });
+        const radio = 0.3;
+        const dentro = win.boxes.filter((b) => !b.passable && b.max.y > 0.05 && b.min.y < 1.62
+            && punto.x + radio > b.min.x && punto.x - radio < b.max.x
+            && punto.z + radio > b.min.z && punto.z - radio < b.max.z);
+        if (dentro.length > 0) atrapados++;
+    }
+    ok("se empieza en una sala con luz", aOscuras === 0, `${aOscuras} de 7 semillas a oscuras`);
+    ok("y con sitio para dar un paso", atrapados === 0, `${atrapados} de 7 semillas atrapadas en un mueble`);
+
+    // Presupuestos: la ventana tiene que caber en la textura, y ninguna celda
+    // de la rejilla pasar del tope de los bucles del shader.
+    const gridMod = await import("../salas/grid.js");
+    let masCajas = 0;
+    let peorCelda = 0;
+    let masGrandes = 0;
+    for (let i = 0; i < 40; i++) {
+        const win = W.buildWindow({ seed, centre: { c: i * 7 - 100, r: i * 5 - 60 }, radius: 3 });
+        const g = gridMod.buildGrid(win.boxes, { cells: gridMod.GRID_CELLS });
+        masCajas = Math.max(masCajas, win.boxes.length);
+        peorCelda = Math.max(peorCelda, g.biggestCell);
+        masGrandes = Math.max(masGrandes, g.bigCount);
+        // Ninguna caja puede perderse entre la rejilla y la lista de grandes.
+        const vistas = new Set(g.big);
+        for (let k = 0; k < g.entries; k++) vistas.add(g.indexData[k * 4]);
+        if (vistas.size !== win.boxes.length) peorCelda = 1e9;
+    }
+    ok("la ventana cabe en la textura de escena",
+        masCajas <= W.MAX_BOXES, `${masCajas} cajas de ${W.MAX_BOXES}`);
+    ok("ninguna celda de la rejilla pasa del tope del shader (ni pierde cajas)",
+        peorCelda <= gridMod.MAX_CELL_BOXES, `peor celda ${peorCelda} de ${gridMod.MAX_CELL_BOXES}`);
+    ok("las cajas que cubren todo el plano salen de la rejilla",
+        masGrandes >= 1 && masGrandes <= gridMod.MAX_BIG_BOXES, `${masGrandes} grandes`);
+
+    // --- La página ---
+    const { page, errors } = await open("salas.html");
+    await page.waitForFunction(() => !!window.raptorSalas, { timeout: 25000 });
+    // Rasterizador por software: trazar pequeño o cada fotograma tarda eones.
+    await page.evaluate(() => { window.raptorSalas.setScale(0); window.raptorSalas.bounces = 2; });
+    await page.waitForTimeout(600);
+
+    ok("el acumulador tiene precisión de coma flotante",
+        ["float", "half"].includes(await page.evaluate(() => window.raptorSalas.precision)),
+        await page.evaluate(() => window.raptorSalas.precision));
+
+    // Estadísticas de un búfer: media y máximo de la suma RGB.
+    const measure = (mode, bounces, settle = 2600, esperarMuestras = 0) =>
+        page.evaluate(async ([m, bn, ms, nMin]) => {
+        const api = window.raptorSalas;
+        api.bounces = bn;
+        api.debug = m;
+        await new Promise((r) => setTimeout(r, ms));
+        // Y, cuando lo que se mide es cuánto mejora al acumular, esperar a que
+        // haya muestras de verdad: cuántas entran en dos segundos y medio
+        // depende de la máquina y del peso de la escena, no de la física que
+        // se está comprobando.
+        if (nMin > 0) {
+            const hasta = Date.now() + 25000;
+            while (api.samples < nMin && Date.now() < hasta) await new Promise((r) => setTimeout(r, 150));
+        }
+        const px = api.readTarget();
+        let sum = 0, max = 0, nonZero = 0;
+        for (let i = 0; i < px.length; i += 4) {
+            const v = px[i] + px[i + 1] + px[i + 2];
+            sum += v;
+            if (v > max) max = v;
+            if (v > 1e-6) nonZero++;
+        }
+        const n = px.length / 4;
+        // Ruido, medido como diferencia media entre píxeles vecinos. Ni el
+        // máximo ni la cola sirven: los dos están dominados por sitios que son
+        // legítimamente brillantes —un panel, el suelo justo debajo— y que
+        // salen igual de brillantes con una muestra que con mil. El ruido, en
+        // cambio, es exactamente lo que hace que dos vecinos difieran cuando la
+        // imagen de verdad es suave, y es lo único que promediar quita.
+        const [ancho, alto] = api.traceSize;
+        const valor = (x, y) => {
+            const i = (y * ancho + x) * 4;
+            return px[i] + px[i + 1] + px[i + 2];
+        };
+        let aspereza = 0;
+        let pares = 0;
+        for (let y = 0; y < alto; y++) {
+            for (let x = 0; x + 1 < ancho; x++) { aspereza += Math.abs(valor(x, y) - valor(x + 1, y)); pares++; }
+        }
+        return { mean: sum / n, max, aspereza: aspereza / pares, nonZero: nonZero / n, samples: api.samples };
+    }, [mode, bounces, settle, esperarMuestras]);
+
+    // Modo 1: la normal de la cara golpeada. Si los rayos no encontraran el
+    // edificio esto sería cielo, no geometría.
+    const normals = await measure(1, 2, 1200);
+    ok("los rayos encuentran el edificio en toda la pantalla",
+        normals.nonZero > 0.99, JSON.stringify(normals));
+
+    // El que importa. Acumular tiene que *promediar*: la media de muchas
+    // muestras debe coincidir con la esperanza de una sola. Cuando el búfer de
+    // historia se leía negro —una textura float con filtro lineal sin la
+    // extensión que lo permite queda incompleta y se muestrea en negro— el
+    // resultado era color/n, y la imagen se oscurecía cuanto más convergía.
+    // Con tres rebotes, no con uno: las luciérnagas —el píxel suelto que vuelve
+    // cien veces más brillante que sus vecinos— nacen de los caminos
+    // indirectos, así que con luz directa sola no hay nada que aplanar.
+    //
+    // Y mirando al suelo, sin ninguna lámpara en cuadro: el brillo de un panel
+    // emisivo no tiene azar, así que sale idéntico en una muestra y en mil y
+    // se come el máximo, que es justo la cifra que esto quiere comparar.
+    await page.evaluate(() => {
+        const api = window.raptorSalas;
+        api.player.pitch = -32;
+        api.resetAccumulation();
+    });
+    const oneSample = await measure(5, 3, 2600);      // camino completo, sin mezclar
+    const averaged = await measure(0, 3, 2600, 16);   // el mismo camino, acumulado
+    const ratio = averaged.mean / oneSample.mean;
+    ok("acumular promedia en vez de dividir",
+        ratio > 0.8 && ratio < 1.25,
+        `media 1 muestra ${oneSample.mean.toFixed(4)} · acumulada ${averaged.mean.toFixed(4)} · razón ${ratio.toFixed(2)}`);
+    // Y promediar tiene que *servir*: el máximo de una muestra suelta está lleno
+    // de luciérnagas que el promedio aplana.
+    // El ruido de un promedio de n muestras baja como 1/√n, así que con 16
+    // muestras lo esperable es un factor cercano a 4. Pedir 2,5 deja margen
+    // para que el contador no sea exacto sin dejar pasar "no mejoró".
+    ok("promediar quita el ruido",
+        averaged.aspereza < oneSample.aspereza / 2.5,
+        `diferencia media entre vecinos: ${oneSample.aspereza.toFixed(3)} en una muestra contra `
+        + `${averaged.aspereza.toFixed(3)} con ${averaged.samples} acumuladas `
+        + `(${(oneSample.aspereza / averaged.aspereza).toFixed(1)}×)`);
+
+    // Luz indirecta: con un rebote solo hay luz directa, así que el techo —que
+    // mira hacia abajo, lejos del panel— queda negro. Con más, se ilumina.
+    //
+    // Mirando al frente y no al suelo: el suelo justo debajo de una lámpara ya
+    // recibe casi toda su luz de forma directa, así que ahí los rebotes añaden
+    // poco y la comparación no mide lo que dice medir. La prueba anterior dejó
+    // la cámara apuntando hacia abajo, y eso bastó para que esta pasara de
+    // 1,44× a 1,08×.
+    await page.evaluate(() => {
+        const api = window.raptorSalas;
+        api.player.pitch = 0;
+        api.resetAccumulation();
+    });
+    const direct = await measure(0, 1, 2600);
+    const bounced = await measure(0, 3, 2600);
+    ok("más rebotes traen más luz",
+        bounced.mean > direct.mean * 1.15,
+        `1 rebote ${direct.mean.toFixed(4)} · 3 rebotes ${bounced.mean.toFixed(4)}`);
+
+    // Moverse invalida lo acumulado: eran estimaciones de lo que veía otra
+    // cámara. Con una tecla de verdad y no moviendo al jugador por fuera de su
+    // `update`, que es como lo hice primero — el código no tiene forma de ver
+    // un cambio que nadie le contó, y el test fallaba por eso y no por el bug
+    // que pretendía buscar.
+    const moving = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        api.debug = 0;
+        api.resetAccumulation();
+        await new Promise((r) => setTimeout(r, 2000));
+        const quieto = api.samples;
+
+        api.app.keyboard.press("w");
+        await new Promise((r) => setTimeout(r, 900));
+        const andando = api.samples;
+        const movido = { x: api.player.position.x, z: api.player.position.z };
+
+        api.app.keyboard.release("w");
+        await new Promise((r) => setTimeout(r, 1500));
+        return { quieto, andando, despues: api.samples, movido };
+    });
+    ok("andando no se acumula, parado sí",
+        moving.quieto > 3 && moving.andando <= 2 && moving.despues > moving.andando,
+        JSON.stringify(moving));
+    ok("y la tecla mueve al jugador de verdad",
+        Math.hypot(moving.movido.x, moving.movido.z) > 0.2, JSON.stringify(moving.movido));
+
+    // La mezcla se ajusta a cuánto se movió la *imagen*, no a si se movió el
+    // jugador. La primera versión la fijaba en un tercio mientras hubiera
+    // movimiento, y eso emborronaba girar sobre el sitio mientras caminar se
+    // veía bien: un paso desplaza una pared de cuatro metros un grado o dos, y
+    // un golpe de ratón gira la vista treinta. Promediar tres fotogramas es
+    // invisible en el primer caso y una estela en el segundo.
+    const blends = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        api.debug = 0;
+        const spin = async (dps) => {
+            let stop = false;
+            let last = performance.now();
+            const seen = [];
+            const tick = () => {
+                if (stop) return;
+                const now = performance.now();
+                const dt = Math.min(0.05, (now - last) / 1000);
+                last = now;
+                api.player.turn(dps * dt, 0);
+                seen.push(api.blend);
+                requestAnimationFrame(tick);
+            };
+            requestAnimationFrame(tick);
+            // Contar fotogramas, no milisegundos. Un segundo y pico daba de
+            // sobra con 90 cajas; con 290 y el trazador a resolución completa
+            // cabían menos de cuatro fotogramas enteros, y la media salía de
+            // una lista vacía.
+            const hasta = Date.now() + 15000;
+            while (seen.length < 12 && Date.now() < hasta) await new Promise((r) => setTimeout(r, 60));
+            stop = true;
+            const useful = seen.slice(3);
+            if (useful.length === 0) return null;
+            return useful.reduce((a, b) => a + b, 0) / useful.length;
+        };
+        const lento = await spin(20);
+        const rapido = await spin(200);
+        api.resetAccumulation();
+        // Esperar a que haya muestras, en vez de dormir un rato fijo y confiar
+        // en que alcancen: con pocas manda MIN_BLEND y la comprobación no dice
+        // nada, y cuántas entran en un segundo depende de la máquina y de lo
+        // cargada que esté la escena. Dormir 4,5 s bastaba con 90 cajas y se
+        // quedaba en 8 muestras con 290.
+        const hasta = Date.now() + 25000;
+        while (api.samples < 14 && Date.now() < hasta) await new Promise((r) => setTimeout(r, 150));
+        // Las dos de un tirón: entre leer una y la otra cabe un fotograma, y
+        // entonces la mezcla sería 1/n contra unas muestras que ya son n+1.
+        const quieto = api.blend;
+        const muestras = api.samples;
+        return { lento, rapido, quieto, muestras };
+    });
+    ok("girar despacio conserva la historia",
+        blends.lento > 0.05 && blends.lento < 0.45, JSON.stringify(blends));
+    ok("girar rápido la tira entera, que es lo que quita el borrón",
+        blends.rapido > 0.95, JSON.stringify(blends));
+    // 1/n o 1/(n+1): la mezcla se calcula con el contador de antes de este
+    // fotograma, así que cuál de los dos se lee depende de dónde caiga la
+    // lectura. Lo que se afirma es que es un promedio, no cuál de los dos.
+    ok("y parado vuelve a ser un promedio 1/n",
+        blends.quieto < 0.15
+        && (Math.abs(blends.quieto - 1 / blends.muestras) < 0.004
+            || Math.abs(blends.quieto - 1 / (blends.muestras + 1)) < 0.004),
+        JSON.stringify(blends));
+
+    // La rejilla es una optimización, así que la prueba que importa no es que
+    // sea rápida: es que no cambie nada. Los modos 1 y 3 no tienen azar, así
+    // que con rejilla y sin ella tienen que salir idénticos bit a bit.
+    const identical = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        const grab = async (useGrid, mode) => {
+            api.useGrid = useGrid;
+            api.debug = mode;
+            await new Promise((r) => setTimeout(r, 1800));
+            return Array.from(api.readTarget());
+        };
+        const vistas = [[0, 0, 35], [6, 6, -120], [-7, 7, 90], [0, -6, 180]];
+        let peor = 0;
+        for (const [x, z, yaw] of vistas) {
+            api.player.position.x = x;
+            api.player.position.z = z;
+            api.player.yaw = yaw;
+            for (const mode of [1, 3]) {
+                const sin = await grab(false, mode);
+                const con = await grab(true, mode);
+                for (let i = 0; i < sin.length; i++) {
+                    const d = Math.abs(sin[i] - con[i]);
+                    if (d > peor) peor = d;
+                }
+            }
+        }
+        api.useGrid = true;
+        return { peor, vistas: vistas.length };
+    });
+    ok("la rejilla da exactamente la misma imagen que probarlo todo",
+        identical.peor === 0, `mayor diferencia ${identical.peor} en ${identical.vistas} vistas`);
+
+    // Y lo que se gana, medido en cajas probadas por píxel, que no depende del
+    // hardware en que se midió.
+    const costs = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        api.bounces = 3;
+        const cost = async (useGrid) => {
+            api.useGrid = useGrid;
+            api.debug = 6;
+            await new Promise((r) => setTimeout(r, 2400));
+            const px = api.readTarget();
+            let sum = 0;
+            for (let i = 0; i < px.length; i += 4) sum += px[i];
+            return (sum / (px.length / 4)) * 256;   // el canal está escalado a 256
+        };
+        const sin = await cost(false);
+        const con = await cost(true);
+        api.useGrid = true;
+        api.debug = 0;
+        return { sin, con };
+    });
+    ok("la rejilla recorta las cajas probadas por rayo",
+        costs.con < costs.sin / 3,
+        `${costs.sin.toFixed(0)} sin rejilla contra ${costs.con.toFixed(0)} con ella (${(costs.sin / costs.con).toFixed(1)}×)`);
+
+    ok("salas: sin errores", errors.length === 0, errors.join(" | "));
+    await page.close();
+
+    // --- Los dos sticks, en un teléfono ---
+    // Cuatro botones de flecha pueden decir "adelante" pero no "adelante y un
+    // poco a la izquierda", y no pueden decir a qué velocidad.
+    const phone = await open("salas.html", devices["iPhone 12"]);
+    await phone.page.waitForFunction(() => !!window.raptorSalas, { timeout: 25000 });
+    await phone.page.evaluate(() => { window.raptorSalas.setScale(0); window.raptorSalas.bounces = 1; });
+    await phone.page.waitForTimeout(800);
+
+    const placed = await phone.page.evaluate(() => {
+        const stage = document.querySelector("#stage").getBoundingClientRect();
+        return [...document.querySelectorAll(".stick")].map((node) => {
+            const box = node.getBoundingClientRect();
+            const cap = node.querySelector(".cap");
+            return {
+                visible: getComputedStyle(node).display !== "none",
+                dentro: box.left >= stage.left - 1 && box.right <= stage.right + 1
+                    && box.bottom <= stage.bottom + 1 && box.top >= stage.top - 1,
+                // La etiqueta va encima del disco: debajo se cae de la pantalla.
+                capDentro: !cap || cap.getBoundingClientRect().top >= stage.top - 1,
+            };
+        });
+    });
+    ok("en el teléfono hay dos sticks y caben en pantalla",
+        placed.length === 2 && placed.every((p) => p.visible && p.dentro && p.capDentro),
+        JSON.stringify(placed));
+
+    const dragStick = async (selector, dx, dy) => {
+        const box = await phone.page.locator(selector).boundingBox();
+        const cx = box.x + box.width / 2;
+        const cy = box.y + box.height / 2;
+        await phone.page.mouse.move(cx, cy);
+        await phone.page.mouse.down();
+        await phone.page.mouse.move(cx + dx, cy + dy, { steps: 4 });
+        await phone.page.waitForTimeout(700);
+        const now = await phone.page.evaluate(() => ({
+            yaw: window.raptorSalas.player.yaw,
+            pos: { ...window.raptorSalas.player.position },
+            move: { ...window.raptorSalas.sticks.move },
+            look: { ...window.raptorSalas.sticks.look },
+        }));
+        await phone.page.mouse.up();
+        return now;
+    };
+
+    const start = await phone.page.evaluate(() => ({
+        yaw: window.raptorSalas.player.yaw, pos: { ...window.raptorSalas.player.position },
+    }));
+    const looked = await dragStick(".stick.right", 44, 0);
+    ok("el stick derecho gira la cámara",
+        Math.abs(looked.yaw - start.yaw) > 10 && looked.look.x > 0.5,
+        JSON.stringify({ antes: start.yaw, despues: looked.yaw, x: looked.look.x }));
+
+    const walked = await dragStick(".stick.left", 0, -44);
+    ok("el izquierdo camina",
+        Math.hypot(walked.pos.x - start.pos.x, walked.pos.z - start.pos.z) > 0.3 && walked.move.y < -0.5,
+        JSON.stringify({ antes: start.pos, despues: walked.pos, y: walked.move.y }));
+
+    // Soltar tiene que devolverlos a cero, o el jugador camina solo.
+    await phone.page.waitForTimeout(200);
+    const released = await phone.page.evaluate(() => ({
+        move: { ...window.raptorSalas.sticks.move }, look: { ...window.raptorSalas.sticks.look },
+    }));
+    ok("al soltarlos vuelven a cero",
+        released.move.x === 0 && released.move.y === 0 && released.look.x === 0 && released.look.y === 0,
+        JSON.stringify(released));
+
+    ok("salas en el teléfono: sin errores", phone.errors.length === 0, phone.errors.join(" | "));
+    await phone.page.close();
+});
+
+// --- Primera persona ------------------------------------------------------
+
+suite("primera persona", async () => {
+    const { default: FirstPerson } = await import("../components/controls/firstPerson.js");
+
+    // Mirar: el cabeceo se recorta antes de la vertical, donde la matriz de
+    // vista colapsa y el mundo gira entero en un fotograma.
+    const player = new FirstPerson({ position: { x: 0, y: 0, z: 0 }, yaw: 0 });
+    player.look(0, -10000);
+    ok("el cabeceo se recorta antes de la vertical",
+        player.pitch === 87, String(player.pitch));
+    player.look(0, 20000);
+    ok("y por abajo también", player.pitch === -87, String(player.pitch));
+
+    // La derecha del jugador. A yaw 0 mira hacia +Z, y en un sistema a derechas
+    // con +Y arriba eso pone +X a su izquierda: la derecha es −X. Equivocar el
+    // signo hace que D desplace a la izquierda.
+    player.pitch = 0;
+    player.yaw = 0;
+    const f = player.forward;
+    const r = player.right;
+    ok("adelante a yaw 0 es +Z", Math.abs(f.z - 1) < 1e-9 && Math.abs(f.x) < 1e-9, JSON.stringify(f));
+    ok("la derecha es −X, no +X", r.x < -0.99, JSON.stringify(r));
+    ok("adelante y derecha son perpendiculares",
+        Math.abs(f.x * r.x + f.z * r.z) < 1e-9);
+
+    // Dos teclas a la vez no pueden ser más rápidas que una.
+    const straight = new FirstPerson({ position: { x: 0, y: 0, z: 0 }, speed: 10 });
+    straight.update(1, { move: { x: 0, z: 1 }, solids: [] });
+    const onlyForward = Math.hypot(straight.position.x, straight.position.z);
+    const diagonal = new FirstPerson({ position: { x: 0, y: 0, z: 0 }, speed: 10 });
+    diagonal.update(1, { move: { x: 1, z: 1 }, solids: [] });
+    const bothKeys = Math.hypot(diagonal.position.x, diagonal.position.z);
+    ok("correr en diagonal no es más rápido",
+        Math.abs(bothKeys - onlyForward) < 1e-6,
+        `recto ${onlyForward.toFixed(3)} · diagonal ${bothKeys.toFixed(3)}`);
+
+    // Colisión: una pared detiene el eje bloqueado y deja pasar el otro, que es
+    // lo que significa deslizarse por una pared en vez de quedarse pegado.
+    const wall = [{ min: { x: 1, y: 0, z: -10 }, max: { x: 2, y: 3, z: 10 } }];
+    const slider = new FirstPerson({ position: { x: 0, y: 0, z: 0 }, speed: 10, radius: 0.3 });
+    slider.update(1, { move: { x: 0, z: 0 }, solids: wall });
+    slider.position.x = 0.5;
+    slider.position.z = 0;
+    // Empujando en diagonal contra la pared: x bloqueado, z libre.
+    slider.yaw = 0;
+    slider.update(0.1, { move: { x: -1, z: 1 }, solids: wall });   // −x local = hacia +X mundo
+    ok("una pared frena su eje y deja libre el otro",
+        slider.position.x <= 0.7001 && slider.position.z > 0.05,
+        JSON.stringify(slider.position));
+
+    // Un dintel a la altura de la cabeza no es una pared: se pasa por debajo.
+    const lintel = [{ min: { x: -5, y: 2.3, z: 1 }, max: { x: 5, y: 3.2, z: 2 } }];
+    const walker = new FirstPerson({ position: { x: 0, y: 0, z: 0 }, speed: 10, eyeHeight: 1.62 });
+    walker.update(0.2, { move: { x: 0, z: 1 }, solids: lintel });
+    ok("se puede pasar por debajo de un dintel",
+        walker.position.z > 1.5, String(walker.position.z.toFixed(2)));
+});
+
 // --- Phone ---------------------------------------------------------------
 
 suite("mobile", async () => {
-    for (const file of ["dyno.html", "drive.html", "sprites.html", "bosque.html"]) {
+    for (const file of ["dyno.html", "drive.html", "sprites.html", "bosque.html", "muro.html"]) {
         const { page, context, errors } = await open(file, devices["iPhone 12"]);
-        // The game opens on its menu, whose controls are ordinary DOM buttons.
-        // The on-screen pad belongs to the forest scene, so get into it first.
+        // A game opens on its menu, whose controls are ordinary DOM buttons.
+        // The on-screen pad belongs to the match, so get into it first.
         if (file === "bosque.html") {
             await page.waitForFunction(() => window.raptorBosque?.scene === "menu", { timeout: 15000 });
             await page.evaluate(() => window.raptorBosque.go("juego", { acorns: 6, seconds: 60 }));
             await page.waitForFunction(() => window.raptorBosque.state, { timeout: 15000 });
+            await page.waitForTimeout(300);
+        }
+        if (file === "muro.html") {
+            await page.waitForFunction(() => window.raptorMuro?.scene === "menu", { timeout: 15000 });
+            await page.evaluate(() => window.raptorMuro.go("juego", { level: 1, score: 0 }));
+            await page.waitForFunction(() => window.raptorMuro.state, { timeout: 15000 });
             await page.waitForTimeout(300);
         }
         const fit = await page.evaluate(() => {
