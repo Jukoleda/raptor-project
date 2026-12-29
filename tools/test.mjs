@@ -2129,6 +2129,112 @@ suite("salas", async () => {
         `centro ${linterna.otraPared.centro.toFixed(3)} contra borde `
         + `${linterna.otraPared.borde.toFixed(3)}`);
 
+    // El tope de muestras. Sin tope, quedarse quieto converge para siempre;
+    // con tope en 1, cada fotograma es una muestra nueva y se ve lo que de
+    // verdad sale de una sola.
+    const tope = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        api.debug = 0;
+        api.denoise = false;
+        api.smoothing = 1;
+        const probar = async (n) => {
+            api.maxSamples = n;
+            await new Promise((r) => setTimeout(r, 4000));
+            const px = api.readShown();
+            const [w, h] = api.traceSize;
+            const v = (x, y) => { const i = (y * w + x) * 4; return px[i] + px[i + 1] + px[i + 2]; };
+            let aspereza = 0;
+            let pares = 0;
+            for (let y = 0; y < h; y++) {
+                for (let x = 0; x + 1 < w; x++) { aspereza += Math.abs(v(x, y) - v(x + 1, y)); pares++; }
+            }
+            return { muestras: api.samples, aspereza: aspereza / pares };
+        };
+        const una = await probar(1);
+        const cuatro = await probar(4);
+        const sinTope = await probar(Infinity);
+        api.denoise = true;
+        return { una, cuatro, sinTope };
+    });
+
+    ok("el tope de muestras para el contador donde se le dice",
+        tope.una.muestras === 1 && tope.cuatro.muestras === 4 && tope.sinTope.muestras > 10,
+        `tope 1 → ${tope.una.muestras} · tope 4 → ${tope.cuatro.muestras} · `
+        + `sin tope → ${tope.sinTope.muestras} tras los mismos 4 s`);
+    // Y el tope es de verdad un tope sobre lo que se promedia, no solo sobre lo
+    // que dice el contador: con menos muestras promediadas hay más ruido.
+    ok("y con él se promedia menos, así que se ve más ruido",
+        tope.una.aspereza > tope.cuatro.aspereza
+        && tope.cuatro.aspereza > tope.sinTope.aspereza,
+        `ruido: ${tope.una.aspereza.toFixed(4)} con 1 · ${tope.cuatro.aspereza.toFixed(4)} con 4 · `
+        + `${tope.sinTope.aspereza.toFixed(4)} sin tope`);
+
+    // Apuntar la linterna a un espejo. Un espejo perfecto no dispersa nada, así
+    // que con el haz encima no hay NINGUNA superficie con luz directa en la
+    // sala, y el camino que sí lleva la luz —linterna, espejo, pared— tiene un
+    // espejo en medio, que es justo lo que el muestreo directo no puede
+    // recorrer. El resultado era negro absoluto: 0,0000055 de brillo medio.
+    const espejo = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        api.lamps = false;
+        api.denoise = false;
+        api.bounces = 4;
+        api.debug = 0;
+        // Una ventana que tiene un espejo de pared entera, puesta a mano para
+        // que la prueba no dependa de dónde haya paseado el jugador.
+        api.rebuildWorld({ c: -3, r: 4 });
+        const paredes = api.world.boxes.filter((b) => b.material === api.MATERIAL.MIRROR
+            && b.max.y - b.min.y > 2);
+        if (paredes.length === 0) return { sinEspejo: true };
+        const b = paredes[0];
+        const cx = (b.min.x + b.max.x) / 2;
+        const cz = (b.min.z + b.max.z) / 2;
+        const finaEnX = (b.max.x - b.min.x) < (b.max.z - b.min.z);
+        const p = api.player;
+        if (finaEnX) { p.position.x = cx + 2.6; p.position.z = cz; p.yaw = 270; }
+        else { p.position.x = cx; p.position.z = cz + 2.6; p.yaw = 180; }
+        p.pitch = 0;
+
+        const brillo = async () => {
+            api.resetAccumulation();
+            await new Promise((r) => setTimeout(r, 4000));
+            const px = api.readShown();
+            let suma = 0;
+            for (let i = 0; i < px.length; i += 4) suma += px[i] + px[i + 1] + px[i + 2];
+            return suma / (px.length / 4);
+        };
+        api.torchPower = 14;
+        const encendida = await brillo();
+        api.torchPower = 0;
+        const apagada = await brillo();
+        api.torchPower = 14;
+        api.denoise = true;
+        // Devolver el mundo donde estaba. Esta prueba mueve al jugador contra
+        // un espejo en una sala a oscuras, y dejarlo ahí le quitaba a la prueba
+        // del denoiser todos los bordes que tiene que medir: se quedaba con
+        // cero pares y afirmaba cero contra cero.
+        api.rebuildWorld({ c: 0, r: 0 });
+        const medio = api.world.middle;
+        api.player.position.x = medio.x;
+        api.player.position.z = medio.z;
+        api.player.yaw = 40;
+        api.player.pitch = -4;
+        api.bounces = 3;
+        api.resetAccumulation();
+        return { encendida, apagada };
+    });
+
+    // Lo que se afirma es que casi todo lo que se ve de frente a un espejo lo
+    // pone la linterna. Antes de reflejarla, lo que ponía era el 0,1 % — el
+    // resto era la penumbra del ambiente, y la imagen era negra.
+    const parteLinterna = espejo.sinEspejo
+        ? 0
+        : (espejo.encendida - espejo.apagada) / espejo.encendida;
+    ok("la linterna alumbra a través de un espejo",
+        parteLinterna > 0.8,
+        `de frente al espejo pone el ${(parteLinterna * 100).toFixed(1)} % de la luz `
+        + `(${espejo.encendida.toFixed(4)} con ella contra ${espejo.apagada.toFixed(6)} sin ella)`);
+
     // El denoiser. Lo que hay que probar de un filtro guiado no es que suavice
     // —cualquier desenfoque suaviza— sino que suavice el ruido SIN borrar los
     // bordes, que es lo único que lo distingue de estropear la imagen.
@@ -2137,6 +2243,13 @@ suite("salas", async () => {
         api.bounces = 3;
         api.debug = 0;
         api.setLightSamples(null);
+        // Con las lámparas del techo encendidas. Lo que se prueba aquí es el
+        // filtro, no la iluminación, y a oscuras casi ningún borde geométrico
+        // cae dentro del cono de la linterna: la prueba de los bordes se
+        // quedaba sin bordes que medir y afirmaba cero contra cero.
+        api.lamps = true;
+        api.player.yaw = 40;
+        api.player.pitch = -4;
         // Con el suavizado temporal a cero el acumulado se reemplaza entero
         // cada fotograma, así que la imagen se queda en una muestra para
         // siempre: justo lo que se ve al caminar, sostenido para poder medirlo.
@@ -2172,7 +2285,18 @@ suite("salas", async () => {
                     const salto = Math.abs(guia[i + 3] - guia[j + 3]);
                     const d = dist(color(x, y), color(x + 1, y));
                     if (mismaCara > 0.99 && salto < 0.05) { llano += d; llanos++; }
-                    else if (mismaCara < 0.9 || salto > 0.3) { borde += d; bordes++; }
+                    else if (mismaCara < 0.9 || salto > 0.3) {
+                        // Solo bordes con luz encima. El edificio está a
+                        // oscuras y la linterna alumbra un cono: un borde fuera
+                        // de él no tiene ningún salto de color que preservar,
+                        // así que meterlo en la media es afirmar cero contra
+                        // cero y llamarlo bordes conservados.
+                        const l1 = px[i] + px[i + 1] + px[i + 2];
+                        const l2 = px[j] + px[j + 1] + px[j + 2];
+                        if (Math.max(l1, l2) < 0.08) continue;
+                        borde += d;
+                        bordes++;
+                    }
                 }
             }
             return { llano: llano / Math.max(llanos, 1), borde: borde / Math.max(bordes, 1), llanos, bordes };
@@ -2186,6 +2310,7 @@ suite("salas", async () => {
         api.smoothing = 1;
         api.denoiseStrength = 1;
         api.denoise = true;
+        api.lamps = false;
         return { sin, con, guiaAntes, guiaDespues };
     });
 
@@ -2198,9 +2323,9 @@ suite("salas", async () => {
     // un borde geométrico —una esquina, un vano— el salto de color tiene que
     // sobrevivir. Un desenfoque a secas lo aplanaría igual que el ruido.
     ok("y deja en pie los bordes, que es lo que lo separa de un desenfoque",
-        filtro.con.borde > filtro.sin.borde * 0.5,
-        `salto de color en bordes geométricos: ${filtro.sin.borde.toFixed(4)} sin filtrar contra `
-        + `${filtro.con.borde.toFixed(4)} filtrado, sobre ${filtro.sin.bordes} pares`);
+        filtro.sin.bordes > 100 && filtro.con.borde > filtro.sin.borde * 0.5,
+        `salto de color en bordes geométricos iluminados: ${filtro.sin.borde.toFixed(4)} sin filtrar `
+        + `contra ${filtro.con.borde.toFixed(4)} filtrado, sobre ${filtro.sin.bordes} pares`);
     ok("la guía no se redibuja con la cámara quieta",
         filtro.guiaDespues === filtro.guiaAntes,
         `${filtro.guiaDespues - filtro.guiaAntes} redibujados en 1,8 s parado`);

@@ -1299,7 +1299,43 @@ más brillante cuanto más la acercás; una fuente puntual ideal sí, y arrimars
 una pared quemaba el haz entero a blanco.
 
 En los ajustes (**Tab**) se pueden encender las lámparas del techo, que es el
-modo con el que esto empezó.
+modo con el que esto empezó. Y hay un tope de **muestras**: sin tope, quedarse
+quieto converge para siempre; en 1, cada fotograma es una muestra nueva y se ve
+lo que de verdad sale de una sola. Medido, el ruido cae como 1/√n — 0,0119 con
+una muestra, 0,0062 con cuatro, 0,0031 sin tope.
+
+### Los espejos, y por qué estaban negros
+
+Apuntar la linterna a un espejo dejaba la sala entera a oscuras. No era
+exactamente un fallo: era una respuesta honesta a una pregunta que nadie quiere
+que le hagan. **Un espejo perfecto no dispersa nada**, así que con el haz encima
+de uno no hay ni una superficie con luz directa en toda la sala. Y la luz que
+*debería* haber llega por linterna → espejo → pared, que es un camino con un
+espejo en medio: el muestreo directo no puede recorrerlo, porque la reflexión es
+una sola dirección y la probabilidad de que un rebote al azar caiga sobre una
+fuente puntual es cero.
+
+El arreglo es **reflejar la linterna junto con el rayo**. Eso es lo que un
+espejo le hace a una lámpara: pone una segunda lámpara detrás del cristal, y lo
+que ves *en* el espejo lo ilumina esa. La distancia sale gratis: lo lejos que
+está la linterna virtual es lo que viajó la luz de verdad, ojo → cristal →
+pared.
+
+Y hay un detalle que lo hace exacto en vez de aproximado: mientras no haya
+pasado nada que no sea un espejo, **la línea de vuelta hasta la linterna es el
+camino por el que vino este rayo**, trazado un momento antes y sin nada en
+medio. No hace falta volver a trazarlo — y trazarlo daría la respuesta
+equivocada, porque se chocaría con el mismísimo espejo que tiene que atravesar.
+
+Encima, un 5 % de lo que llega a un espejo se dispersa en vez de reflejarse. Sin
+eso el haz cruza el cristal sin dejar marca, y un espejo sin marca se lee menos
+como espejo que como agujero.
+
+Medido de frente a un espejo, con el brillo medio de la pantalla:
+
+| | antes | ahora |
+|---|---|---|
+| con linterna | 0,0000055 | **0,0787** |
 
 ### El denoiser, que es lo que hace viable todo esto
 
