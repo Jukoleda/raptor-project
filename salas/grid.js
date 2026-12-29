@@ -29,9 +29,12 @@
 // list tested once per ray, before the walk starts. That is the usual two-level
 // answer, and here it takes the average cell from 4.3 boxes to 2.4.
 
-// Cells across the complex, per axis. Finer cells hold fewer boxes but take
-// more steps to cross; this came out of measuring, not taste — see the README.
-export const GRID_CELLS = 8;
+// Cells across the window, per axis. Finer cells hold fewer boxes but take more
+// steps to cross; this came out of measuring, not taste — see the README. It
+// went from 8 to 16 when the building became endless: the streaming window is
+// about three times the area the old fixed plan was, so 8×8 cells had grown to
+// 5.6 m and were holding nine boxes each.
+export const GRID_CELLS = 16;
 
 // Ceilings the shader's loops need as compile-time constants. Both are checked
 // when the grid is built, so going over shows up as a clear error rather than
@@ -40,8 +43,8 @@ export const GRID_CELLS = 8;
 // product is how many box tests the compiler must be prepared to emit — some
 // WebGL 1 drivers unroll a constant-bounded loop rather than branch, and a
 // 48×28 version is 1344 unrolled slab tests in one shader.
-export const MAX_CELL_BOXES = 16;
-export const MAX_CELL_STEPS = 24;
+export const MAX_CELL_BOXES = 20;
+export const MAX_CELL_STEPS = 32;
 
 // Boxes too big for the grid to sort usefully, tested once per ray instead of
 // once per cell. Few by nature: a building has a floor and a ceiling.

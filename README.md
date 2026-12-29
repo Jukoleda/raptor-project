@@ -1200,31 +1200,48 @@ hay **dos sticks**: el izquierdo camina, el derecho mira. Cuatro botones de
 flecha pueden decir «adelante» pero no «adelante y un poco a la izquierda», y no
 pueden decir a qué velocidad — por eso `TouchPad` ganó un stick analógico.
 
-### El plano, generado
+### El edificio no se acaba
 
-El edificio sale de una **retícula irregular**: las columnas y las filas tienen
-anchos distintos, y una sala puede ocupar varias celdas. De ahí salen salas de
-tamaños y proporciones de verdad distintas —galerías largas, gabinetes
-cuadrados, salas en L— con su propia altura de techo cada una, en vez de la
-cuadrícula de cajas idénticas con la que empezó. Un plano típico: 8 a 11 salas,
-de 4×6 a 16×13 metros, techos de 2,7 a 4,6 m, y tres de ellas sin lámpara.
+No hay plano. Hay una **función** del lugar a lo que hay ahí, y da la misma
+respuesta siempre. Caminá al este una hora y las salas siguen llegando; volvé y
+son las salas que dejaste, hasta el color de las paredes y qué puerta estaba
+abierta. Nada se guarda: se deduce, y deducirlo otra vez da lo mismo.
 
-Retícula y no un árbol BSP, que es la forma habitual de conseguir salas
-variadas, por dos cosas que salen gratis cuando todas las paredes caen sobre
-líneas de la retícula. Una pared entre dos celdas de la **misma** sala
-sencillamente no se emite, que es lo que hace que una sala fusionada se lea como
-un solo espacio. Y la rejilla de aceleración del trazador, que ordena las cajas
-por dónde están en el plano, queda perfectamente alineada con la geometría que
-ordena.
+Eso sale de una sola regla: **nada se decide mirando al vecino**. Dónde está
+esta pared, qué altura tiene esta sala, si esta puerta está abierta, de qué
+color es — todo se responde con un hash de las coordenadas a las que pertenece.
+Sin acumular, sin crecer desde un punto de partida, sin estado. Dos trozos
+generados con una hora de diferencia encajan en su costura porque ninguno de los
+dos consultó nunca al otro.
 
-Las puertas son un árbol de expansión sobre las *salas* —así toda sala es
-alcanzable— más unas cuantas de más, porque un árbol de expansión solo tiene un
-camino entre dos puntos y eso se siente como un laberinto, no como un edificio.
+El trazador no puede tener un edificio infinito: la escena viaja a la GPU como
+una textura de tamaño fijo. Lo que tiene es una **ventana** de 7×7 celdas —unos
+45 metros de lado, 230 a 300 cajas— alrededor del jugador, que se reconstruye
+cuando cruza a otra celda. La ventana es lo que se ve; la función es lo que
+existe. Reconstruirla cuesta entre **0,4 y 1,7 ms**, así que cruzar una celda no
+se nota.
 
-Las salas más grandes reciben lámpara y el resto se quedan a oscuras, iluminadas
-por lo que entra por sus vanos. Un edificio donde todas las salas están igual de
-iluminadas no tiene profundidad, y una sala oscura vista desde una luminosa es
-la mitad de la razón para trazar esto.
+Tres cosas hubo que diseñar alrededor de eso:
+
+- **La retícula es global.** La línea `i` está en `i × CELL + jitter(i)`,
+  evaluable en tiempo constante para cualquier `i`, así que una pared está en el
+  mismo sitio se genere en la ventana que se genere. Una suma acumulada habría
+  necesitado un punto de partida, y un mundo infinito no tiene ninguno.
+- **Las salas se deciden dentro de un bloque de 2×2.** Un hash por bloque elige
+  cómo se reparten sus cuatro celdas —cuatro salas pequeñas, dos dominós, o una
+  grande—, así que una sala fusionada nunca cruza un bloque y nunca tiene que
+  preguntarle a una celda de fuera si son la misma sala. Esa es la pregunta que
+  no se puede contestar en un mundo infinito sin guardar estado.
+- **Las puertas se deciden por pared**, hasheando la pared. Las dos celdas
+  coinciden porque las dos preguntan por lo mismo.
+
+Un 62 % de las paredes entre salas tienen puerta, que está cómodamente por
+encima del umbral de percolación de una retícula cuadrada: medido con una
+inundación sobre 37×37 celdas, **se llega al 97-99 %** de ellas desde el origen.
+Y las salas más grandes reciben lámpara mientras el resto se quedan a oscuras,
+iluminadas por lo que entra por sus vanos: un edificio donde todo está igual de
+iluminado no tiene profundidad, y una sala oscura vista desde una luminosa es la
+mitad de la razón para trazar esto.
 
 ### Qué se ve, que un rasterizador no da gratis
 

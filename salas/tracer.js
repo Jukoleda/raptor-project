@@ -37,9 +37,10 @@
 // Compile-time ceilings. The loops have to have constant bounds in GLSL ES 1.0,
 // so these are the maxima; `uBoxCount` and `uBounces` cut them short at run
 // time, which is what makes the quality sliders free. The box ceiling is the
-// level's to choose — it is a budget on the building, not on the shader — so it
-// comes from there rather than being declared twice and drifting.
-import { MAX_BOXES } from "./level.js";
+// world's to choose — it is a budget on how much building is resident at once,
+// not on the shader — so it comes from there rather than being declared twice
+// and drifting.
+import { MAX_BOXES } from "./world.js";
 import { MAX_CELL_BOXES, MAX_CELL_STEPS, MAX_BIG_BOXES } from "./grid.js";
 
 export const MAX_LIGHTS = 8;

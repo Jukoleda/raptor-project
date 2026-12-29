@@ -48,6 +48,21 @@ Un mundo 3D que no rasteriza nada.
   los ajustes, porque una mejora que no se puede desactivar es una mejora que
   hay que creerse.
 - **Vista de coste** en el selector de vistas: cuántas cajas costó cada píxel.
+- **El edificio no se acaba.** No hay plano: hay una función del lugar a lo que
+  hay ahí, y el trazador tiene una ventana de 7×7 celdas (unos 45 m, 230-300
+  cajas) alrededor del jugador que se reconstruye al cruzar a otra celda, en
+  0,4-1,7 ms. Ir a 27 km del origen y volver devuelve el mismo edificio hasta el
+  color de las paredes. La regla que lo hace posible: nada se decide mirando al
+  vecino — la retícula es `i × CELL + jitter(i)`, evaluable en tiempo constante;
+  las salas se reparten dentro de bloques de 2×2, así que una sala fusionada
+  nunca cruza un bloque; y las puertas se hashean por pared, así que las dos
+  celdas coinciden sin hablarse. Un 62 % de puertas deja el 97-99 % de las
+  celdas alcanzables desde el origen.
+- **Rejilla de 8×8 a 16×16** y topes del shader a 20 cajas por celda y 32 pasos:
+  la ventana ocupa el triple de área que el plano fijo anterior, así que las
+  celdas de 8×8 habían crecido a 5,6 m y guardaban nueve cajas cada una. Con
+  290 cajas la rejilla recorta **9,8×** las cajas probadas por rayo (eran 5,9×
+  con 59 cajas): cuanto más grande el edificio, más gana.
 - **Plano generado sobre una retícula irregular.** Columnas y filas de anchos
   distintos, y salas que ocupan varias celdas: galerías largas, gabinetes
   cuadrados, salas en L, cada una con su altura de techo. Un plano típico son 8
@@ -63,6 +78,15 @@ Un mundo 3D que no rasteriza nada.
   trazar el camino completo, así que «sin acumular» mostraba luz directa y la
   vista de coste medía un rayo en vez de todo el camino. Las dos cosas se veían
   plausibles y ninguna era lo anunciado.
+- **El jugador nacía dentro de un armario.** El spawn pedía una sala con luz y
+  se ponía en su centro, que es exactamente donde está el mueble cuando la sala
+  tiene uno: sellado dentro de una caja, sin poder dar un paso. Ahora pide una
+  sala con luz **y vacía**.
+- **Una sala a caballo del borde de la ventana se reordenaba.** Recogía sus
+  celdas según la ventana pasaba por encima, así que vista desde dos ventanas
+  distintas tenía distinta "celda más grande" y su lámpara colgaba en otro
+  sitio. El edificio cambiaba a tus espaldas mientras caminabas. Una sala tiene
+  que ser función de su identidad y de nada más.
 - **Las lámparas de las salas en L colgaban fuera de la sala.** El centro de la
   caja envolvente de una L cae en la muesca, que es la sala de al lado o un
   muro. Ahora cuelgan del centro de la celda más grande de la sala, que sí está

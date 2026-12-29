@@ -1666,76 +1666,140 @@ suite("muro", async () => {
 // depende que sea trazado de rayos y no una mancha: que los rayos encuentren el
 // edificio, que acumular promedie de verdad, y que los rebotes aporten luz.
 suite("salas", async () => {
-    // --- Las reglas, sin navegador ---
-    const level = await import("../salas/level.js");
-    const a = level.buildComplex({ cells: 4, seed: 20261229, extraDoors: 3 });
-    const b = level.buildComplex({ cells: 4, seed: 20261229, extraDoors: 3 });
-    const c = level.buildComplex({ cells: 4, seed: 99, extraDoors: 3 });
-    ok("el mismo plano sale siempre igual",
-        JSON.stringify(a.boxes) === JSON.stringify(b.boxes), `${a.boxes.length} cajas`);
+    // --- El mundo infinito, sin navegador ---
+    const W = await import("../salas/world.js");
+    const seed = 20261229;
+    const firma = (win) => win.boxes
+        .map((b) => [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z, b.material, ...b.albedo]
+            .map((v) => v.toFixed(4)).join())
+        .sort().join("|");
+
+    const home = W.buildWindow({ seed, centre: { c: 0, r: 0 }, radius: 3 });
+    ok("la misma ventana sale siempre igual",
+        firma(home) === firma(W.buildWindow({ seed, centre: { c: 0, r: 0 }, radius: 3 })),
+        `${home.boxes.length} cajas`);
     ok("otra semilla da otro edificio",
-        JSON.stringify(a.boxes) !== JSON.stringify(c.boxes));
-    ok("el edificio entra en el presupuesto del trazador",
-        a.boxes.length <= level.MAX_BOXES, `${a.boxes.length} de ${level.MAX_BOXES}`);
-    // Un árbol de expansión sobre N salas necesita N−1 puertas; las de más son
-    // los bucles que lo convierten en edificio y no en laberinto.
-    ok("todas las salas quedan conectadas",
-        a.doorways >= a.rooms.length - 1, `${a.doorways} puertas para ${a.rooms.length} salas`);
-    // El plano es irregular a propósito: salas de tamaños y alturas distintas.
-    ok("las salas tienen tamaños distintos",
-        new Set(a.rooms.map((r) => r.cells.length)).size > 1,
-        a.rooms.map((r) => r.cells.length).sort((x, y) => y - x).join(","));
-    ok("y alturas de techo distintas",
-        Math.max(...a.rooms.map((r) => r.height)) - Math.min(...a.rooms.map((r) => r.height)) > 0.8,
-        a.rooms.map((r) => r.height.toFixed(1)).join(" "));
-    // Una sala fusionada puede salir en L, y el centro de la caja envolvente de
-    // una L cae en la muesca: en la sala de al lado o dentro de un muro. Ahí
-    // es donde colgaba la lámpara.
+        firma(home) !== firma(W.buildWindow({ seed: 99, centre: { c: 0, r: 0 }, radius: 3 })));
+
+    // Lo que hace que "infinito" signifique algo: dos ventanas que se solapan
+    // tienen que describir lo que comparten exactamente igual. Si no, el
+    // edificio se reordena a tus espaldas mientras caminás.
+    const dentroDe = (box, c0, c1, r0, r1) => box.min.x >= W.colEdge(c0, seed)
+        && box.max.x <= W.colEdge(c1 + 1, seed)
+        && box.min.z >= W.rowEdge(r0, seed)
+        && box.max.z <= W.rowEdge(r1 + 1, seed);
+    let discrepancias = 0;
+    let compartidas = 0;
+    for (const [dc, dr] of [[1, 0], [0, 1], [1, 1], [-2, 1], [3, -2], [2, 3]]) {
+        const A = W.buildWindow({ seed, centre: { c: 0, r: 0 }, radius: 3 });
+        const B = W.buildWindow({ seed, centre: { c: dc, r: dr }, radius: 3 });
+        const c0 = Math.max(-3, dc - 3) + 1;
+        const c1 = Math.min(3, dc + 3) - 1;
+        const r0 = Math.max(-3, dr - 3) + 1;
+        const r1 = Math.min(3, dr + 3) - 1;
+        if (c1 < c0 || r1 < r0) continue;
+        const clave = (b) => [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z, b.material].map((v) => v.toFixed(4)).join();
+        const sa = new Set(A.boxes.filter((b) => dentroDe(b, c0, c1, r0, r1)).map(clave));
+        const sb = new Set(B.boxes.filter((b) => dentroDe(b, c0, c1, r0, r1)).map(clave));
+        compartidas += sa.size;
+        discrepancias += [...sa].filter((k) => !sb.has(k)).length + [...sb].filter((k) => !sa.has(k)).length;
+    }
+    ok("dos ventanas solapadas describen igual lo que comparten",
+        discrepancias === 0, `${compartidas} cajas compartidas · ${discrepancias} discrepancias`);
+
+    // Y a miles de metros, ida y vuelta.
+    const lejos = [[12, 0], [40, 25], [-60, -33], [250, -140], [-1800, 940]];
+    let distintas = 0;
+    for (const [c, r] of lejos) {
+        const ida = firma(W.buildWindow({ seed, centre: { c, r }, radius: 3 }));
+        const vuelta = firma(W.buildWindow({ seed, centre: { c, r }, radius: 3 }));
+        if (ida !== vuelta) distintas++;
+    }
+    ok("volver a una celda lejana devuelve el mismo edificio",
+        distintas === 0, `${lejos.length} celdas, hasta (${lejos[lejos.length - 1]})`);
+
+    // Un mundo infinito donde quedás encerrado no es un mundo: inundación
+    // sobre las celdas, pasando solo por paredes con puerta.
+    const alcance = (R = 18) => {
+        const vistos = new Set(["0,0"]);
+        const cola = [[0, 0]];
+        while (cola.length > 0) {
+            const [c, r] = cola.pop();
+            const aqui = W.roomIdOf(c, r, seed);
+            const salidas = [[c + 1, r, 0, c + 1, r], [c - 1, r, 0, c, r], [c, r + 1, 1, c, r + 1], [c, r - 1, 1, c, r]];
+            for (const [nc, nr, eje, dc, dr] of salidas) {
+                if (Math.abs(nc) > R || Math.abs(nr) > R || vistos.has(`${nc},${nr}`)) continue;
+                const abierto = W.roomIdOf(nc, nr, seed) === aqui || W.hasDoor(dc, dr, eje, seed);
+                if (!abierto) continue;
+                vistos.add(`${nc},${nr}`);
+                cola.push([nc, nr]);
+            }
+        }
+        return vistos.size / ((2 * R + 1) ** 2);
+    };
+    const share = alcance();
+    ok("se puede caminar por casi todo el edificio",
+        share > 0.9, `${(share * 100).toFixed(1)} % de las celdas alcanzables desde el origen`);
+
+    // Una sala en L tiene el centro de su caja envolvente en la muesca, que es
+    // la sala de al lado. Ahí colgaba la lámpara.
     let fuera = 0;
     let lamparas = 0;
-    for (const seed of [20261229, 7, 99, 1234, 55]) {
-        const plan = level.buildComplex({ cells: 4, seed });
-        plan.rooms.forEach((room, i) => {
-            if (!room.light) return;
+    for (let c = -6; c <= 6; c++) {
+        for (let r = -6; r <= 6; r++) {
+            const info = W.roomInfo(W.roomIdOf(c, r, seed), seed);
+            if (!info.lit) continue;
             lamparas++;
-            const cx = (room.light.min.x + room.light.max.x) / 2;
-            const cz = (room.light.min.z + room.light.max.z) / 2;
-            if (plan.roomAt(cx, cz) !== i + 1) fuera++;
-        });
+            if (W.roomIdOf(info.anchor.cell.c, info.anchor.cell.r, seed) !== info.id) fuera++;
+        }
     }
     ok("cada lámpara cuelga dentro de su propia sala",
-        fuera === 0, `${fuera} fuera de ${lamparas}`);
+        fuera === 0, `${fuera} fuera de ${lamparas} comprobadas`);
 
-    // Empezar a oscuras es empezar mirando una pantalla negra.
-    ok("se empieza en una sala con luz",
-        a.rooms.some((r) => r.light
-            && a.spawn.x >= r.minX && a.spawn.x <= r.maxX
-            && a.spawn.z >= r.minZ && a.spawn.z <= r.maxZ),
-        JSON.stringify(a.spawn));
-    ok("hay luces y hay espejo",
-        a.lights.length > 0 && a.boxes.some((x) => x.material === level.MATERIAL.MIRROR),
-        `${a.lights.length} luces`);
-
-    // --- La rejilla de aceleración, sin navegador ---
-    const gridMod = await import("../salas/grid.js");
-    const g = gridMod.buildGrid(a.boxes, { cells: gridMod.GRID_CELLS });
-    // Ninguna caja puede perderse: o está en alguna celda o está en la lista de
-    // las grandes. Una que no esté en ninguna parte es geometría invisible.
-    const vistas = new Set(g.big);
-    for (let i = 0; i < g.indexData.length; i += 4) {
-        if (i / 4 < g.entries) vistas.add(g.indexData[i]);
+    // Se empieza con luz y con sitio para moverse. Las dos salieron de bugs:
+    // una primera versión elegía la sala más cercana al origen, que estaba a
+    // oscuras; la segunda pedía luz y cayó dentro del armario que había en
+    // medio de la sala, con el jugador sellado dentro de una caja.
+    let aOscuras = 0;
+    let atrapados = 0;
+    for (const semilla of [20261229, 1, 2, 3, 77, 1234, 999]) {
+        const punto = W.spawnPoint(semilla);
+        const sala = W.roomInfo(W.roomIdOf(
+            W.cellAt(punto.x, punto.z, semilla).c, W.cellAt(punto.x, punto.z, semilla).r, semilla), semilla);
+        if (!sala.lit) aOscuras++;
+        const win = W.buildWindow({ seed: semilla, centre: W.cellAt(punto.x, punto.z, semilla), radius: 3 });
+        const radio = 0.3;
+        const dentro = win.boxes.filter((b) => !b.passable && b.max.y > 0.05 && b.min.y < 1.62
+            && punto.x + radio > b.min.x && punto.x - radio < b.max.x
+            && punto.z + radio > b.min.z && punto.z - radio < b.max.z);
+        if (dentro.length > 0) atrapados++;
     }
-    ok("la rejilla no pierde ninguna caja",
-        vistas.size === a.boxes.length, `${vistas.size} de ${a.boxes.length}`);
-    ok("ninguna celda pasa del tope del shader",
-        g.biggestCell <= gridMod.MAX_CELL_BOXES, `peor celda ${g.biggestCell} de ${gridMod.MAX_CELL_BOXES}`);
-    ok("y la celda media tiene muchas menos cajas que la escena entera",
-        g.averageCell < a.boxes.length / 8,
-        `${g.averageCell.toFixed(1)} por celda contra ${a.boxes.length} en total`);
-    // El suelo y el techo cubren todo el plano: en la rejilla estarían en cada
-    // celda y se probarían una vez por celda cruzada en vez de una por rayo.
+    ok("se empieza en una sala con luz", aOscuras === 0, `${aOscuras} de 7 semillas a oscuras`);
+    ok("y con sitio para dar un paso", atrapados === 0, `${atrapados} de 7 semillas atrapadas en un mueble`);
+
+    // Presupuestos: la ventana tiene que caber en la textura, y ninguna celda
+    // de la rejilla pasar del tope de los bucles del shader.
+    const gridMod = await import("../salas/grid.js");
+    let masCajas = 0;
+    let peorCelda = 0;
+    let masGrandes = 0;
+    for (let i = 0; i < 40; i++) {
+        const win = W.buildWindow({ seed, centre: { c: i * 7 - 100, r: i * 5 - 60 }, radius: 3 });
+        const g = gridMod.buildGrid(win.boxes, { cells: gridMod.GRID_CELLS });
+        masCajas = Math.max(masCajas, win.boxes.length);
+        peorCelda = Math.max(peorCelda, g.biggestCell);
+        masGrandes = Math.max(masGrandes, g.bigCount);
+        // Ninguna caja puede perderse entre la rejilla y la lista de grandes.
+        const vistas = new Set(g.big);
+        for (let k = 0; k < g.entries; k++) vistas.add(g.indexData[k * 4]);
+        if (vistas.size !== win.boxes.length) peorCelda = 1e9;
+    }
+    ok("la ventana cabe en la textura de escena",
+        masCajas <= W.MAX_BOXES, `${masCajas} cajas de ${W.MAX_BOXES}`);
+    ok("ninguna celda de la rejilla pasa del tope del shader (ni pierde cajas)",
+        peorCelda <= gridMod.MAX_CELL_BOXES, `peor celda ${peorCelda} de ${gridMod.MAX_CELL_BOXES}`);
     ok("las cajas que cubren todo el plano salen de la rejilla",
-        g.bigCount >= 1 && g.bigCount <= gridMod.MAX_BIG_BOXES, `${g.bigCount} grandes`);
+        masGrandes >= 1 && masGrandes <= gridMod.MAX_BIG_BOXES, `${masGrandes} grandes`);
 
     // --- La página ---
     const { page, errors } = await open("salas.html");
@@ -1749,11 +1813,20 @@ suite("salas", async () => {
         await page.evaluate(() => window.raptorSalas.precision));
 
     // Estadísticas de un búfer: media y máximo de la suma RGB.
-    const measure = (mode, bounces, settle = 2600) => page.evaluate(async ([m, bn, ms]) => {
+    const measure = (mode, bounces, settle = 2600, esperarMuestras = 0) =>
+        page.evaluate(async ([m, bn, ms, nMin]) => {
         const api = window.raptorSalas;
         api.bounces = bn;
         api.debug = m;
         await new Promise((r) => setTimeout(r, ms));
+        // Y, cuando lo que se mide es cuánto mejora al acumular, esperar a que
+        // haya muestras de verdad: cuántas entran en dos segundos y medio
+        // depende de la máquina y del peso de la escena, no de la física que
+        // se está comprobando.
+        if (nMin > 0) {
+            const hasta = Date.now() + 25000;
+            while (api.samples < nMin && Date.now() < hasta) await new Promise((r) => setTimeout(r, 150));
+        }
         const px = api.readTarget();
         let sum = 0, max = 0, nonZero = 0;
         for (let i = 0; i < px.length; i += 4) {
@@ -1780,7 +1853,7 @@ suite("salas", async () => {
             for (let x = 0; x + 1 < ancho; x++) { aspereza += Math.abs(valor(x, y) - valor(x + 1, y)); pares++; }
         }
         return { mean: sum / n, max, aspereza: aspereza / pares, nonZero: nonZero / n, samples: api.samples };
-    }, [mode, bounces, settle]);
+    }, [mode, bounces, settle, esperarMuestras]);
 
     // Modo 1: la normal de la cara golpeada. Si los rayos no encontraran el
     // edificio esto sería cielo, no geometría.
@@ -1806,16 +1879,21 @@ suite("salas", async () => {
         api.resetAccumulation();
     });
     const oneSample = await measure(5, 3, 2600);      // camino completo, sin mezclar
-    const averaged = await measure(0, 3, 2600);       // el mismo camino, acumulado
+    const averaged = await measure(0, 3, 2600, 16);   // el mismo camino, acumulado
     const ratio = averaged.mean / oneSample.mean;
     ok("acumular promedia en vez de dividir",
         ratio > 0.8 && ratio < 1.25,
         `media 1 muestra ${oneSample.mean.toFixed(4)} · acumulada ${averaged.mean.toFixed(4)} · razón ${ratio.toFixed(2)}`);
     // Y promediar tiene que *servir*: el máximo de una muestra suelta está lleno
     // de luciérnagas que el promedio aplana.
+    // El ruido de un promedio de n muestras baja como 1/√n, así que con 16
+    // muestras lo esperable es un factor cercano a 4. Pedir 2,5 deja margen
+    // para que el contador no sea exacto sin dejar pasar "no mejoró".
     ok("promediar quita el ruido",
-        averaged.aspereza < oneSample.aspereza * 0.5,
-        `diferencia media entre vecinos: ${oneSample.aspereza.toFixed(3)} en una muestra contra ${averaged.aspereza.toFixed(3)} acumulado`);
+        averaged.aspereza < oneSample.aspereza / 2.5,
+        `diferencia media entre vecinos: ${oneSample.aspereza.toFixed(3)} en una muestra contra `
+        + `${averaged.aspereza.toFixed(3)} con ${averaged.samples} acumuladas `
+        + `(${(oneSample.aspereza / averaged.aspereza).toFixed(1)}×)`);
 
     // Luz indirecta: con un rebote solo hay luz directa, así que el techo —que
     // mira hacia abajo, lejos del panel— queda negro. Con más, se ilumina.
@@ -1886,25 +1964,44 @@ suite("salas", async () => {
                 requestAnimationFrame(tick);
             };
             requestAnimationFrame(tick);
-            await new Promise((r) => setTimeout(r, 1400));
+            // Contar fotogramas, no milisegundos. Un segundo y pico daba de
+            // sobra con 90 cajas; con 290 y el trazador a resolución completa
+            // cabían menos de cuatro fotogramas enteros, y la media salía de
+            // una lista vacía.
+            const hasta = Date.now() + 15000;
+            while (seen.length < 12 && Date.now() < hasta) await new Promise((r) => setTimeout(r, 60));
             stop = true;
             const useful = seen.slice(3);
+            if (useful.length === 0) return null;
             return useful.reduce((a, b) => a + b, 0) / useful.length;
         };
         const lento = await spin(20);
         const rapido = await spin(200);
         api.resetAccumulation();
-        // Lo bastante como para que el promedio 1/n baje por debajo del tope:
-        // con pocas muestras manda MIN_BLEND y la comprobación no diría nada.
-        await new Promise((r) => setTimeout(r, 4500));
-        return { lento, rapido, quieto: api.blend, muestras: api.samples };
+        // Esperar a que haya muestras, en vez de dormir un rato fijo y confiar
+        // en que alcancen: con pocas manda MIN_BLEND y la comprobación no dice
+        // nada, y cuántas entran en un segundo depende de la máquina y de lo
+        // cargada que esté la escena. Dormir 4,5 s bastaba con 90 cajas y se
+        // quedaba en 8 muestras con 290.
+        const hasta = Date.now() + 25000;
+        while (api.samples < 14 && Date.now() < hasta) await new Promise((r) => setTimeout(r, 150));
+        // Las dos de un tirón: entre leer una y la otra cabe un fotograma, y
+        // entonces la mezcla sería 1/n contra unas muestras que ya son n+1.
+        const quieto = api.blend;
+        const muestras = api.samples;
+        return { lento, rapido, quieto, muestras };
     });
     ok("girar despacio conserva la historia",
         blends.lento > 0.05 && blends.lento < 0.45, JSON.stringify(blends));
     ok("girar rápido la tira entera, que es lo que quita el borrón",
         blends.rapido > 0.95, JSON.stringify(blends));
+    // 1/n o 1/(n+1): la mezcla se calcula con el contador de antes de este
+    // fotograma, así que cuál de los dos se lee depende de dónde caiga la
+    // lectura. Lo que se afirma es que es un promedio, no cuál de los dos.
     ok("y parado vuelve a ser un promedio 1/n",
-        blends.quieto < 0.1 && Math.abs(blends.quieto - 1 / (blends.muestras + 1)) < 0.02,
+        blends.quieto < 0.15
+        && (Math.abs(blends.quieto - 1 / blends.muestras) < 0.004
+            || Math.abs(blends.quieto - 1 / (blends.muestras + 1)) < 0.004),
         JSON.stringify(blends));
 
     // La rejilla es una optimización, así que la prueba que importa no es que

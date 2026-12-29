@@ -27,7 +27,9 @@ import RenderTarget from "../components/render/renderTarget.js";
 import ScreenPass, { dataTexture } from "../components/render/screenPass.js";
 import FirstPerson from "../components/controls/firstPerson.js";
 import { clamp } from "../components/math/angles.js";
-import { buildComplex, packScene, MATERIAL } from "./level.js";
+import {
+    buildWindow, spawnPoint, cellAt, nearestLights, packScene, MATERIAL, CELL, LIT_ROOMS,
+} from "./world.js";
 import { buildGrid, GRID_CELLS } from "./grid.js";
 import { TRACE_FRAGMENT, PRESENT_FRAGMENT, MAX_LIGHTS } from "./tracer.js";
 
@@ -139,53 +141,91 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     app.watchResize({ maxPixelRatio: 2 });
 
     // --- The building -----------------------------------------------------
-    const level = buildComplex({ cells: 4, seed: 20261229, extraDoors: 3 });
-    const packed = packScene(level.boxes);
-    const sceneTexture = dataTexture(gl, { ...packed, precision: "float" });
+    // --- The endless building ---------------------------------------------
+    //
+    // There is no level. There is a function from a place to what is there, and
+    // what the renderer holds is a *window* of cells around the player, rebuilt
+    // when the player crosses into a new cell. Walk far enough in any direction
+    // and the building keeps coming; walk back and it is the building you left,
+    // because nothing about it was ever stored — it was derived, and deriving it
+    // again gives the same answer.
+    const WORLD_SEED = 20261229;
+    const WINDOW_RADIUS = 3;      // celdas a cada lado: 7×7 ≈ 45 m de lado
+
+    let world = null;
+    let windowCell = null;
+    let packed = null;
+    let sceneTexture = null;
 
     // The acceleration grid: a plan of the building chopped into cells, so a
     // ray tests the few boxes in the cells it actually crosses instead of all
     // of them. Two textures: the per-cell (start, count) and the flat list of
     // box indices they point into.
     let grid = null;
+    let gridCells = GRID_CELLS;
     let cellTexture = null;
     let indexTexture = null;
+    let rebuildMs = 0;
 
-    // Rebuildable, so the resolution can be swept without reloading. Finer
-    // cells hold fewer boxes but take more steps to cross, and where that
-    // trades off is a question for measurement rather than for taste.
-    function makeGrid(cells) {
-        if (cellTexture) gl.deleteTexture(cellTexture);
-        if (indexTexture) gl.deleteTexture(indexTexture);
-        grid = buildGrid(level.boxes, { cells });
+    // Everything the GPU holds about the world, remade for a new window centre.
+    // This runs when the player crosses a cell boundary — every few seconds of
+    // walking — so it has to be quick but not free.
+    function rebuildWorld(cell) {
+        const started = performance.now();
+        world = buildWindow({ seed: WORLD_SEED, centre: cell, radius: WINDOW_RADIUS });
+        packed = packScene(world.boxes);
+        grid = buildGrid(world.boxes, { cells: gridCells });
+
+        for (const texture of [sceneTexture, cellTexture, indexTexture]) {
+            if (texture) gl.deleteTexture(texture);
+        }
+        sceneTexture = dataTexture(gl, { ...packed, precision: "float" });
         cellTexture = dataTexture(gl, {
             width: grid.cellWidth, height: grid.cellHeight, data: grid.cellData, precision: "float",
         });
         indexTexture = dataTexture(gl, {
             width: grid.indexWidth, height: grid.indexHeight, data: grid.indexData, precision: "float",
         });
-        return grid;
-    }
-    makeGrid(GRID_CELLS);
 
-    // Lights travel as uniforms rather than in the scene texture: there are at
-    // most a handful and the shader needs them as a list it can pick from, not
-    // as boxes it would have to search for.
-    const lights = level.lights.slice(0, MAX_LIGHTS);
+        windowCell = cell;
+        rebuildMs = performance.now() - started;
+        pickLights();
+        resetAccumulation();
+        return world;
+    }
+
+    // Every lamp in the window is geometry and can be looked at; only the
+    // nearest few are *sampled* for direct light, because each one costs a
+    // shadow ray per bounce per pixel. Which few depends on where the player
+    // is, not on where the window happens to be centred, so it is chosen here
+    // rather than when the window is built.
     const lightMin = new Float32Array(MAX_LIGHTS * 3);
     const lightMax = new Float32Array(MAX_LIGHTS * 3);
     const lightColor = new Float32Array(MAX_LIGHTS * 3);
-    lights.forEach((light, i) => {
-        lightMin.set([light.min.x, light.min.y, light.min.z], i * 3);
-        lightMax.set([light.max.x, light.max.y, light.max.z], i * 3);
-        lightColor.set(light.emissive, i * 3);
-    });
+    let litCount = 0;
+
+    function pickLights() {
+        const near = nearestLights(world.lights, player ? player.position : world.middle,
+            Math.min(MAX_LIGHTS, LIT_ROOMS));
+        lightMin.fill(0);
+        lightMax.fill(0);
+        lightColor.fill(0);
+        near.forEach((light, i) => {
+            lightMin.set([light.min.x, light.min.y, light.min.z], i * 3);
+            lightMax.set([light.max.x, light.max.y, light.max.z], i * 3);
+            lightColor.set(light.emissive, i * 3);
+        });
+        litCount = near.length;
+    }
 
     // --- The player -------------------------------------------------------
+    const spawn = spawnPoint(WORLD_SEED);
     const player = new FirstPerson({
-        position: { x: level.spawn.x, y: 0, z: level.spawn.z },
+        position: { x: spawn.x, y: 0, z: spawn.z },
         yaw: 35,
-        bounds: level.bounds,
+        // No bounds: that is the whole point. The only thing that stops you is
+        // a wall, and there is always another room past it.
+        bounds: null,
         speed: 2.6,
         runSpeed: 5.2,
     });
@@ -221,6 +261,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     }
     const precision = makeTargets();
 
+    // The first window. Down here and not beside the player, because rebuilding
+    // resets the accumulation counter and that counter is declared above — a
+    // call any earlier walks into its temporal dead zone.
+    rebuildWorld(cellAt(spawn.x, spawn.z, WORLD_SEED));
+
     function resetAccumulation() {
         samples = 0;
     }
@@ -241,6 +286,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     const kGrid = kv("Rejilla");
     const kBoxes = kv("Cajas en escena");
     const kRooms = kv("Salas");
+    const kWindow = kv("Ventana");
     const kLights = kv("Luces");
     const kPrecision = kv("Acumulador");
 
@@ -282,7 +328,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     const settings = el("div", { className: "settings" }, [
         el("h2", { textContent: "Trazado de rayos" }),
         scaleCtl.row, bounceCtl.row, smoothCtl.row, exposureCtl.row, viewCtl.row,
-        kRes.row, kBoxes.row, kRooms.row, kLights.row, kGrid.row, kPrecision.row,
+        kRes.row, kWindow.row, kBoxes.row, kRooms.row, kLights.row, kGrid.row, kPrecision.row,
         button("Rejilla de aceleración: activada", () => toggleGrid()),
         button("Reiniciar acumulación", () => resetAccumulation()),
         hint("Cada fotograma lanza un rayo por píxel y lo sigue por los rebotes. "
@@ -338,11 +384,12 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
     function refreshStats() {
         kGrid.v.textContent = `${grid.cells}×${grid.cells} · ${grid.averageCell.toFixed(1)}/celda + ${grid.bigCount}`;
+        kWindow.v.textContent = `${2 * WINDOW_RADIUS + 1}×${2 * WINDOW_RADIUS + 1} celdas · ${rebuildMs.toFixed(1)} ms`;
         kRes.v.textContent = `${traceWidth()} × ${traceHeight()}`;
-        kBoxes.v.textContent = String(level.boxes.length);
-        const alturas = level.rooms.map((r) => r.height);
-        kRooms.v.textContent = `${level.rooms.length} · techos ${Math.min(...alturas).toFixed(1)}–${Math.max(...alturas).toFixed(1)} m`;
-        kLights.v.textContent = String(lights.length);
+        kBoxes.v.textContent = `${world.boxes.length} en la ventana`;
+        const alturas = world.rooms.map((r) => r.height);
+        kRooms.v.textContent = `${world.rooms.length} · techos ${Math.min(...alturas).toFixed(1)}–${Math.max(...alturas).toFixed(1)} m`;
+        kLights.v.textContent = `${litCount} de ${world.lights.length} en la ventana`;
         kPrecision.v.textContent = precision === "float" ? "float 32 bits"
             : precision === "half" ? "float 16 bits" : "8 bits (sin precisión)";
     }
@@ -399,7 +446,18 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             player.turn(-lookStick.x * LOOK_SPEED * dt, -lookStick.y * LOOK_SPEED * dt);
         }
         const stickMove = moveStick.active ? { x: moveStick.x, z: -moveStick.y } : null;
-        player.update(dt, { keyboard: app.keyboard, solids: level.boxes, move: stickMove });
+        player.update(dt, { keyboard: app.keyboard, solids: world.boxes, move: stickMove });
+
+        // Stream: the moment the player crosses into a new cell, rebuild the
+        // window around them. Rebuilding on the cell boundary rather than on a
+        // distance keeps the player at the centre of what exists, so the edge
+        // of the window — where the building simply stops — is always several
+        // rooms away and behind walls.
+        const cell = cellAt(player.position.x, player.position.z, WORLD_SEED);
+        if (cell.c !== windowCell.c || cell.r !== windowCell.r) {
+            rebuildWorld(cell);
+            refreshStats();
+        }
 
         // How far the image moved, as a share of the screen. Rotation is
         // direct; a step is divided by a room-scale depth, because the same
@@ -416,6 +474,10 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         // Any movement at all invalidates every sample taken so far: they were
         // estimates of what a *different* camera saw.
         if (shift > 1e-5) samples = 0;
+        // Which lamps are near enough to be worth a shadow ray changes as you
+        // walk. Only while moving: changing the set while standing still would
+        // shift the lighting under a converging image.
+        if (stepped > 0.25) pickLights();
 
         frame += 1;
         fpsAccum += dt;
@@ -430,11 +492,12 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         roomLabel.textContent = roomNameAt(player.position);
     });
 
-    // The plan is irregular now, so which room you are in is a question for the
-    // level and not for arithmetic on a lattice that no longer exists.
+    // Where you are, in a building with no edges: the cell you are standing in
+    // and how far you have come from where you started. A room name would be
+    // meaningless — there is no list of rooms to be number seven of.
     function roomNameAt(p) {
-        const index = level.roomAt(p.x, p.z);
-        return index > 0 ? String(index) : "—";
+        const cell = cellAt(p.x, p.z, WORLD_SEED);
+        return `${cell.c},${cell.r}`;
     }
 
     // The engine draws whatever is in its entity list, and an entity is
@@ -478,7 +541,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 uAspect: width / height,
                 uScene: sceneTexture,
                 uSceneSize: [packed.width, packed.height],
-                uBoxCount: level.boxes.length,
+                uBoxCount: world.boxes.length,
                 uCells: cellTexture,
                 uIndices: indexTexture,
                 uGridOrigin: [grid.origin.x, grid.origin.z],
@@ -491,7 +554,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 uLightMin: lightMin,
                 uLightMax: lightMax,
                 uLightColor: lightColor,
-                uLightCount: lights.length,
+                uLightCount: litCount,
                 uHistory: history,
                 uBlend: blend,
                 uFrame: frame,
@@ -513,7 +576,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
     // Debug handle for the console and the test suite.
     window.raptorSalas = {
-        app, level, player, trace, present,
+        app, player, trace, present,
         get samples() { return samples; },
         get bounces() { return bounces; },
         set bounces(v) { bounces = v; resetAccumulation(); },
@@ -523,7 +586,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         get precision() { return precision; },
         resetAccumulation, toggleSettings, toggleGrid,
         get grid() { return grid; },
-        setGrid(cells) { makeGrid(cells); refreshStats(); resetAccumulation(); return grid; },
+        setGrid(cells) { gridCells = cells; rebuildWorld(windowCell); refreshStats(); return grid; },
+        get world() { return world; },
+        get windowCell() { return windowCell; },
+        rebuildWorld, WORLD_SEED, WINDOW_RADIUS,
+        get rebuildMs() { return rebuildMs; },
         get useGrid() { return useGrid; },
         set useGrid(v) { useGrid = !!v; resetAccumulation(); },
         get shift() { return shift; },
@@ -547,7 +614,8 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         get state() {
             return {
                 position: { ...player.position }, yaw: player.yaw, pitch: player.pitch,
-                samples, bounces, boxes: level.boxes.length, lights: lights.length,
+                samples, bounces, boxes: world.boxes.length, lights: litCount,
+                cell: { ...windowCell }, rebuildMs,
                 shift, smoothing,
             };
         },
