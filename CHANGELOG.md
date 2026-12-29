@@ -4,6 +4,29 @@ Todos los cambios notables de este proyecto se documentan en este archivo.
 
 El formato está basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/).
 
+## [0.16.0] - 2026-12-29
+
+### Añadido
+- **Modo «Te caza»** en Las Salas, en el panel de ajustes. Algo que no te ve
+  pero oye la luz: cada vez que encendés algo sabe desde dónde salió y va para
+  allá. Con eso alumbrar deja de ser gratis y pasa a ser una decisión, que es
+  lo único que le faltaba al edificio a oscuras para ser un juego.
+- `salas/hunter.js`: la lógica, aparte y probada sin navegador. Lo que oye no
+  es exacto — el error crece con la distancia (0,16 m a 3 m contra 1,66 m a
+  30 m), así que un pulso de cerca la trae encima y uno lejano sólo le da un
+  rumbo. Esa diferencia es lo que hace que convenga alumbrar lejos y rápido en
+  vez de poco y a menudo.
+- **Las bengalas son señuelos.** Una bengala encendida sigue sonando donde
+  está, no donde estás: tirala lejos y se va para allá. Es la única forma que
+  hay de mentirle, y sale gratis de la regla, no de un caso especial.
+- **Pasos.** No dicen dónde está —decirlo sería quitar el juego— pero suenan
+  más fuerte y más a menudo cuanto más cerca. Es medio segundo de ruido con
+  una envolvente, generado en el momento: lo que lo hace sonar a paso y no a
+  pitido es que el tono cae de 96 a 42 Hz mientras suena.
+- La figura va por **uniformes y no por la escena**: tres cajas, un test de
+  caja más por rayo. Meterla en la textura obligaría a rehacer textura,
+  rejilla y empaquetado cada fotograma para mover tres cajas.
+
 ## [0.15.0] - 2026-12-29
 
 ### Rendimiento

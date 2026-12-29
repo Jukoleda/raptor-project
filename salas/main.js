@@ -33,11 +33,12 @@ import {
 } from "./world.js";
 import { buildGrid, GRID_CELLS } from "./grid.js";
 import {
-    traceFragment, PRESENT_FRAGMENT, MAX_LIGHTS, MOVING_LIGHT_SAMPLES, STILL_LIGHT_SAMPLES,
+    traceFragment, PRESENT_FRAGMENT, MAX_LIGHTS, MOVING_LIGHT_SAMPLES, STILL_LIGHT_SAMPLES, HUNTER_BOXES,
 } from "./tracer.js";
 import { ATROUS_FRAGMENT, ATROUS_PASSES } from "./denoise.js";
 import { createAutoScale } from "./autoScale.js";
 import { createPhotons, MAX_PHOTONS } from "./photons.js";
+import { createHunter, HUNTER_ALBEDO, HUNTER_HEIGHT } from "./hunter.js";
 
 const STYLES = `
     html, body { height: 100%; overflow: hidden; }
@@ -114,6 +115,14 @@ const STYLES = `
         .curtain .touch { display: block; }
         .curtain .go { display: none; }
     }
+    .over { position: absolute; inset: 0; display: none; flex-direction: column; gap: 10px;
+        align-items: center; justify-content: center; text-align: center; z-index: 7;
+        background: rgba(6, 5, 7, .88); backdrop-filter: blur(3px); }
+    .over.show { display: flex; }
+    .over h2 { margin: 0; font-size: clamp(24px, 5vw, 40px); font-weight: 800; color: #e9c8c0;
+        letter-spacing: -.02em; }
+    .over .line { color: #9aa6c0; font-size: 14px; line-height: 1.7; }
+    .over .again { margin-top: 10px; font-size: 14px; font-weight: 700; color: #8ab6f0; }
     .curtain kbd { background: #1b2234; border: 1px solid #38405a; border-bottom-width: 2px;
         border-radius: 4px; padding: 1px 6px; font-family: inherit; font-size: 11px; color: #cfd8f0; }
 `;
@@ -218,6 +227,26 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // cajitas.
     const photons = createPhotons();
     let sparkCount = 0;
+    // El modo de juego. Explorar es lo que había hasta ahora: alumbrás lo que
+    // querés y no pasa nada. Cazar añade la única regla que hace falta — algo
+    // que no te ve pero oye la luz — y con eso alumbrar deja de ser gratis.
+    // Cada cuánto la luz encendida le repite dónde estás. Un pulso corto le da
+    // una posición y se acabó; tenerla encendida se lo va diciendo. Esa
+    // diferencia es todo el juego.
+    const TORCH_TELLS_EVERY = 0.4;
+    const FLARE_TELLS_EVERY = 1.6;
+    let sinceHeard = 0;
+    let sinceFlare = 0;
+
+    let hunting = false;
+    const hunter = createHunter();
+    let caught = false;
+    let survived = 0;         // segundos vivo en esta partida
+    let nearest = Infinity;   // lo más cerca que la tuviste
+    const hunterMin = new Float32Array(HUNTER_BOXES * 3);
+    const hunterMax = new Float32Array(HUNTER_BOXES * 3);
+    let hunterCount = 0;
+
     let roulette = true;
     let glowOn = true;
     // Cuántas veces se le ha preguntado al automático. Es lo que hace
@@ -287,6 +316,111 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     const lightMax = new Float32Array(MAX_LIGHTS * 3);
     const lightColor = new Float32Array(MAX_LIGHTS * 3);
     let litCount = 0;
+
+    // Las cajas de la figura, a los uniformes. Se vuelve a hacer cada
+    // fotograma en que se mueve, y es una copia de dieciocho números: por eso
+    // va por uniformes y no por la escena, donde moverla costaría rehacer
+    // textura, rejilla y empaquetado enteros.
+    // Empezar. La figura entra lejos y por detrás: lo bastante para que la
+    // primera vez que la oigas ya esté caminando, y no tanto como para que la
+    // partida empiece con una persecución.
+    function startHunt() {
+        const d = 17 + Math.random() * 7;
+        const ang = Math.random() * Math.PI * 2;
+        hunter.place({
+            x: player.position.x + Math.cos(ang) * d,
+            y: player.position.y,
+            z: player.position.z + Math.sin(ang) * d,
+        });
+        caught = false;
+        survived = 0;
+        nearest = Infinity;
+        sinceHeard = TORCH_TELLS_EVERY;
+        sinceFlare = 0;
+        packHunter();
+        resetAccumulation();
+    }
+
+    // Un golpe seco y grave, generado acá mismo. No hay ningún fichero que
+    // cargar: es medio segundo de ruido filtrado con una envolvente, y lo que
+    // lo hace sonar a paso y no a pitido es que el tono cae mientras suena.
+    let thump = null;
+    function stepSound() {
+        if (thump) return thump;
+        const ctx = app.audio.context;
+        if (!ctx) return null;
+        const n = Math.floor(ctx.sampleRate * 0.5);
+        thump = ctx.createBuffer(1, n, ctx.sampleRate);
+        const d = thump.getChannelData(0);
+        let fase = 0;
+        for (let i = 0; i < n; i++) {
+            const t = i / n;
+            // El tono baja de 96 a 42 Hz mientras suena. Un tono fijo suena a
+            // nota; uno que cae suena a algo que golpeó el suelo.
+            fase += (2 * Math.PI * (96 - 54 * t)) / ctx.sampleRate;
+            const cuerpo = Math.sin(fase);
+            const aire = (Math.random() * 2 - 1) * 0.22 * Math.exp(-t * 26);
+            d[i] = (cuerpo * 0.8 + aire) * Math.exp(-t * 7);
+        }
+        return thump;
+    }
+
+    // Lo que oís de ella. No dice dónde está —decirlo sería quitar el juego—
+    // pero sí cuánto se acercó: el paso se oye más fuerte y más a menudo. Es
+    // la única información que el juego te da gratis, y es la que hace que
+    // valga la pena quedarse quieto escuchando en vez de alumbrar otra vez.
+    let sinceStep = 0;
+    function hunterSound(dt, distance, moving) {
+        if (!moving || !app.audio.available) return;
+        const cerca = Math.max(0, Math.min(1, 1 - distance / 26));
+        if (cerca <= 0) return;
+        sinceStep += dt;
+        // De un paso cada 1,25 s de lejos a uno cada 0,45 s encima tuyo.
+        if (sinceStep < 1.25 - cerca * 0.8) return;
+        sinceStep = 0;
+        const buf = stepSound();
+        if (buf) {
+            app.audio.play(buf, {
+                volume: 0.06 + cerca * cerca * 0.5,
+                rate: 0.82 + cerca * 0.3,
+            });
+        }
+    }
+
+    function endHunt() {
+        caught = true;
+        hunterCount = 0;
+        resetAccumulation();
+        showResult();
+    }
+
+    function packHunter() {
+        const cajas = hunting && !caught ? hunter.boxes() : [];
+        hunterCount = Math.min(cajas.length, HUNTER_BOXES);
+        hunterMin.fill(0);
+        hunterMax.fill(0);
+        for (let i = 0; i < hunterCount; i++) {
+            const b = cajas[i];
+            hunterMin[i * 3] = b.min.x; hunterMin[i * 3 + 1] = b.min.y; hunterMin[i * 3 + 2] = b.min.z;
+            hunterMax[i * 3] = b.max.x; hunterMax[i * 3 + 1] = b.max.y; hunterMax[i * 3 + 2] = b.max.z;
+        }
+    }
+
+    // Dónde están tus ojos. Es desde donde sale toda la luz que hacés, así que
+    // es también lo que la figura oye.
+    function eyePoint() {
+        return {
+            x: player.position.x,
+            y: player.position.y + player.eyeHeight,
+            z: player.position.z,
+        };
+    }
+
+    // Avisarle. Todo lo que ilumina pasa por acá, que es lo que hace que la
+    // regla sea una sola: la luz es lo que te delata, venga de donde venga.
+    function makeNoise(point) {
+        if (hunting && !caught) hunter.hear(point || eyePoint());
+    }
 
     function pickLights() {
         // Las chispas primero y sin pasar por el sorteo de cercanía. Son pocas,
@@ -438,6 +572,10 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         // caja y una luz, y las dos cosas tienen un sitio contado en el shader.
         while (flares.length > MAX_FLARES) flares.shift();
         rebuildWorld(windowCell);
+        // Una bengala también se oye, pero desde donde cayó y no desde donde
+        // estás. Eso la convierte en un señuelo: tirala lejos y la figura se
+        // va para allá. Es la única forma que hay de mentirle.
+        makeNoise({ x: hit.point.x, y: hit.point.y, z: hit.point.z });
         return true;
     }
 
@@ -453,6 +591,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             z: player.position.z,
         };
         const n = photons.fire(eye, player.direction, { count: MAX_PHOTONS });
+        makeNoise(eye);
         pickLights();
         resetAccumulation();
         return n;
@@ -504,11 +643,27 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     const fpsLabel = el("span", { textContent: "—" });
     const sampleLabel = el("span", { textContent: "0" });
     const roomLabel = el("span", { textContent: "—" });
+    const huntLabel = el("span", { textContent: "—" });
+    // La chapa de la cacería no dice dónde está: decir dónde está sería quitar
+    // el juego. Dice cuánto aguantás y si te oyó, que es lo que vos sabés.
+    const huntChip = el("div", { className: "chip" }, [
+        el("small", { textContent: "AGUANTE" }), huntLabel,
+    ]);
+    huntChip.style.display = "none";
     app.addOverlay(el("div", { className: "hud" }, [
         el("div", { className: "chip" }, [el("small", { textContent: "MUESTRAS" }), sampleLabel]),
         el("div", { className: "chip" }, [el("small", { textContent: "FPS" }), fpsLabel]),
         el("div", { className: "chip" }, [el("small", { textContent: "SALA" }), roomLabel]),
+        huntChip,
     ]));
+
+    function refreshHud() {
+        huntChip.style.display = hunting ? "" : "none";
+        if (hunting) {
+            huntLabel.textContent = caught ? "—"
+                : `${survived.toFixed(0)} s${hunter.timesHeard > 0 ? " · te oyó" : ""}`;
+        }
+    }
 
     const kRes = kv("Resolución de trazado");
     const kGrid = kv("Rejilla");
@@ -591,6 +746,18 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // ray hit" and "what is direct light alone" is how you tell a geometry bug
     // from a shading one — and it is the clearest way to show what the bounces
     // are actually contributing.
+    const modeCtl = select("Modo", [
+        [0, "Explorar"],
+        [1, "Te caza"],
+    ], 0, (v) => {
+        hunting = v === 1;
+        overlay.classList.remove("show");
+        caught = false;
+        if (hunting) startHunt();
+        else { hunter.forget(); packHunter(); resetAccumulation(); }
+        refreshHud();
+    });
+
     const viewCtl = select("Vista", [
         [0, "Imagen final"],
         [1, "Normales"],
@@ -602,7 +769,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
     const settings = el("div", { className: "settings" }, [
         el("h2", { textContent: "Trazado de rayos" }),
-        scaleCtl.row, bounceCtl.row, torchCtl.row, holdCtl.row, lampCtl.row, samplesCtl.row,
+        modeCtl.row, scaleCtl.row, bounceCtl.row, torchCtl.row, holdCtl.row, lampCtl.row, samplesCtl.row,
         denoiseCtl.row, smoothCtl.row, exposureCtl.row, viewCtl.row,
         kRenderer.row, kRes.row, kWindow.row, kBoxes.row, kRooms.row, kLights.row, kGrid.row,
         kPrecision.row,
@@ -644,6 +811,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 document.createTextNode("(o "), el("kbd", { textContent: "E" }), document.createTextNode(") "),
                 document.createTextNode("clava una bengala donde apuntes"),
             ]),
+            el("div", { style: "color:#c9a79c" }, [
+                document.createTextNode("En "), el("kbd", { textContent: "Tab" }),
+                document.createTextNode(" podés poner el modo «Te caza»: algo que no te ve, pero oye la luz. "),
+                document.createTextNode("Cada vez que alumbrás sabe desde dónde."),
+            ]),
             el("div", {}, [
                 el("kbd", { textContent: "Tab" }), document.createTextNode(" ajustes (y encender las lámparas del techo) · "),
                 el("kbd", { textContent: "F" }), document.createTextNode(" pantalla completa · "),
@@ -652,6 +824,26 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         ]),
     ]);
     app.addOverlay(curtain);
+
+    // El cartel de fin. Reusa la cortina en todo salvo que no explica nada:
+    // lo único que querés saber cuando te alcanzan es cuánto aguantaste.
+    const overTitle = el("h2", { textContent: "Te alcanzó" });
+    const overLine = el("div", { className: "line" });
+    const overlay = el("div", { className: "over" }, [
+        overTitle,
+        overLine,
+        el("div", { className: "again", textContent: "Hacé clic para volver a empezar" }),
+    ]);
+    overlay.addEventListener("pointerdown", (e) => { e.stopPropagation(); startHunt(); overlay.classList.remove("show"); });
+    app.addOverlay(overlay);
+
+    function showResult() {
+        const seg = Math.round(survived);
+        overLine.textContent = `Aguantaste ${seg} ${seg === 1 ? "segundo" : "segundos"} y la oíste `
+            + `${hunter.timesHeard} ${hunter.timesHeard === 1 ? "vez" : "veces"}. `
+            + `Lo más cerca que estuvo antes de esto: ${nearest.toFixed(1)} m.`;
+        overlay.classList.add("show");
+    }
 
     function toggleSettings(on = !settings.classList.contains("show")) {
         settings.classList.toggle("show", on);
@@ -788,6 +980,58 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         // escena con la luz en otro sitio. Hay que tirarlo — pero sin marcar la
         // guía del denoiser, porque la geometría no se ha movido ni un milímetro
         // y volver a trazarla sería pagar un rayo por píxel para nada.
+        // ¿Hay luz encendida ahora mismo? Se lee de la entrada y no del flag,
+        // que se actualiza más abajo: así no hay un fotograma de retraso entre
+        // apretar el botón y que te oiga.
+        const torchLitNow = torchOn
+            && (!torchHold || mouseFlash || app.keyboard.isDown(" "));
+
+        // La figura. Camina, y como es geometría que se mueve hay que tirar lo
+        // acumulado Y marcar la guía: la guía son normales y profundidad, así
+        // que una figura que avanzó deja una guía que describe dónde estaba.
+        if (hunting && !caught && hunter.active) {
+            survived += dt;
+            // La linterna encendida la sigue llamando. Un pulso corto le da
+            // una posición vieja; tenerla encendida le da la tuya, siempre.
+            if (torchLitNow) {
+                sinceHeard += dt;
+                if (sinceHeard > TORCH_TELLS_EVERY) { makeNoise(); sinceHeard = 0; }
+            } else {
+                sinceHeard = TORCH_TELLS_EVERY;   // el primer pulso avisa ya
+            }
+            // Y una bengala encendida sigue sonando donde está, no donde estás.
+            if (flares.length > 0) {
+                sinceFlare += dt;
+                if (sinceFlare > FLARE_TELLS_EVERY) {
+                    const f = flares[flares.length - 1];
+                    makeNoise({
+                        x: (f.min.x + f.max.x) / 2,
+                        y: (f.min.y + f.max.y) / 2,
+                        z: (f.min.z + f.max.z) / 2,
+                    });
+                    sinceFlare = 0;
+                }
+            }
+
+            const paso = hunter.update(dt, world.boxes, player.position);
+            nearest = Math.min(nearest, paso.distance);
+            hunterSound(dt, paso.distance, paso.moving);
+            // Empaquetar siempre, no sólo al moverse: son dieciocho números y
+            // no cuesta nada, y hacerlo condicional deja una trampa donde
+            // cualquier otra cosa que mueva la figura la deja invisible hasta
+            // que dé un paso. Lo que sí es condicional es tirar lo acumulado,
+            // que eso sí cuesta.
+            packHunter();
+            if (paso.moving) {
+                samples = Math.min(samples, SPARK_TRAIL);
+                // La guía son normales y profundidad: una figura que avanzó
+                // deja una guía que describe dónde estaba, y el filtro
+                // arrastraría sus bordes por la pared de atrás.
+                guideStale = true;
+            }
+            if (paso.caught) endHunt();
+        }
+
         if (photons.update(dt, world.boxes)) {
             pickLights();
             // Lo acumulado es de una escena con la luz en otro sitio, pero
@@ -889,6 +1133,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         sampleLabel.textContent = String(samples);
 
         roomLabel.textContent = roomNameAt(player.position);
+        refreshHud();
     });
 
     // Where you are, in a building with no edges: the cell you are standing in
@@ -969,6 +1214,10 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 uLightCount: litCount,
                 uSparkCount: sparkCount,
                 uRoulette: roulette ? 1 : 0,
+                uHunterMin: hunterMin,
+                uHunterMax: hunterMax,
+                uHunterAlbedo: HUNTER_ALBEDO,
+                uHunterCount: hunterCount,
                 uTorchPos: torchAt(right, up),
                 uTorchDir: [forward.x, forward.y, forward.z],
                 uTorchColor: torchOn && (!torchHold || flashing)
@@ -1076,6 +1325,10 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         get bounces() { return bounces; },
         set bounces(v) { bounces = v; resetAccumulation(); },
         get traceHeight() { return TRACE_HEIGHTS[heightIndex]; },
+        // El tamaño real del búfer que se traza, que no es la altura pedida:
+        // se recorta al lienzo. Sin esto, leer un píxel concreto del búfer es
+        // adivinar, y adivinar mal devuelve undefined en vez de fallar.
+        get traceSize() { return { width: traceWidth(), height: traceHeight() }; },
         get autoScale() { return autoScale; },
         get autoCap() { return TRACE_HEIGHTS[auto.cap]; },
         setScale: (i) => {
@@ -1104,6 +1357,20 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         // Sólo para medir: separa lo que cuesta ver las chispas de lo que
         // cuesta que alumbren. Son dos pases distintos y conviene saber cuál.
         get litCount() { return litCount; },
+        castRay,
+        hunter,
+        startHunt, endHunt,
+        get hunting() { return hunting; },
+        set hunting(v) {
+            hunting = !!v;
+            overlay.classList.remove("show");
+            caught = false;
+            if (hunting) startHunt(); else { hunter.forget(); packHunter(); resetAccumulation(); }
+            refreshHud();
+        },
+        get caught() { return caught; },
+        get survived() { return survived; },
+        get hunterBoxCount() { return hunterCount; },
         get roulette() { return roulette; },
         set roulette(v) { roulette = !!v; resetAccumulation(); },
         get autoSteps() { return autoSteps; },

@@ -49,6 +49,12 @@ import { MAX_CELL_BOXES, MAX_CELL_STEPS, MAX_BIG_BOXES } from "./grid.js";
 // queda un 10 % más ruidosa a igualdad de tiempo, así que ahí ya no es gratis
 // sino un cambio de calidad por velocidad. Entrando en el 2 son 20 % más de
 // fotogramas con el mismo ruido a los mismos segundos.
+// Cuántas cajas forman la figura que te caza. Van por uniformes y no por la
+// escena: una sola caja que se mueve obligaria a rehacer textura, rejilla y
+// empaquetado cada fotograma —4,5 ms en un teléfono— para mover una caja. Por
+// uniformes cuesta un test de caja más por rayo, y ya está.
+export const HUNTER_BOXES = 3;
+
 export const RR_FIRST_BOUNCE = 2;
 // Y entre qué valores se acota la probabilidad de sobrevivir. El tope de abajo
 // evita la mota blanca: sin él, un camino casi muerto que sobrevive se
@@ -115,6 +121,12 @@ uniform int   uSparkCount;
 // converge es la misma encendida que apagada, y poder apagarla es lo que
 // permite comprobar justamente eso en vez de declararlo.
 uniform float uRoulette;
+
+// La figura. Tres cajas, su color, y cuantas de ellas valen ahora mismo.
+uniform vec3  uHunterMin[${HUNTER_BOXES}];
+uniform vec3  uHunterMax[${HUNTER_BOXES}];
+uniform vec3  uHunterAlbedo;
+uniform int   uHunterCount;
 
 // La linterna. Va con el jugador, así que no es geometría de la escena: no se
 // ve la bombilla, se ve lo que alumbra.
@@ -310,11 +322,48 @@ bool traverse(vec3 ro, vec3 rd, float maxDist, bool anyHit,
 // Nearest hit, with the surface it belongs to. Only the geometry is read while
 // searching — two texels a box — and the material is fetched once, after, for
 // the box that won.
+// La figura, probada aparte de la escena. No esta en la rejilla ni en la
+// textura: esas describen un edificio que no se mueve, y rehacerlas cada
+// fotograma para mover tres cajas costaria mas que probarlas a mano en cada
+// rayo. Son tres tests de caja; la rejilla ahorra cientos.
+bool hunterHit(vec3 ro, vec3 rd, float maxT, out float bestT, out vec3 bestLo) {
+    bool hit = false;
+    bestT = maxT;
+    vec3 invDir = 1.0 / rd;
+    for (int i = 0; i < ${HUNTER_BOXES}; i++) {
+        if (i >= uHunterCount) break;
+        float t;
+        vec3 lo;
+        gTests += 1.0;
+        if (slab(ro, invDir, uHunterMin[i], uHunterMax[i], t, lo) && t > 0.0 && t < bestT) {
+            bestT = t;
+            bestLo = lo;
+            hit = true;
+        }
+    }
+    return hit;
+}
+
 bool traceScene(vec3 ro, vec3 rd, out float bestT, out vec3 normal,
                 out vec3 albedo, out vec3 emissive, out float material) {
     vec3 bestLo;
     float bestRow;
-    if (!traverse(ro, rd, INF, false, bestT, bestLo, bestRow)) return false;
+    bool edificio = traverse(ro, rd, INF, false, bestT, bestLo, bestRow);
+
+    // Y la figura, si esta mas cerca que la pared que haya detras. Probarla
+    // despues y no antes es lo que la deja quedar tapada por una puerta.
+    float ht;
+    vec3 hlo;
+    if (uHunterCount > 0 && hunterHit(ro, rd, edificio ? bestT : INF, ht, hlo)) {
+        bestT = ht;
+        normal = faceNormal(hlo, rd);
+        albedo = uHunterAlbedo;
+        emissive = vec3(0.0);
+        material = 0.0;
+        return true;
+    }
+
+    if (!edificio) return false;
     normal = faceNormal(bestLo, rd);
     material = sceneTexel(bestRow, 0.0).w;
     albedo = sceneTexel(bestRow, 2.0).rgb;
@@ -327,7 +376,12 @@ bool occluded(vec3 ro, vec3 rd, float maxDist) {
     float t;
     vec3 lo;
     float row;
-    return traverse(ro, rd, maxDist, true, t, lo, row);
+    if (traverse(ro, rd, maxDist, true, t, lo, row)) return true;
+    // La figura tapa la luz como cualquier otra cosa. Sin esto no tiene
+    // sombra, y algo sin sombra se lee como pegado encima de la imagen.
+    float ht;
+    vec3 hlo;
+    return uHunterCount > 0 && hunterHit(ro, rd, maxDist, ht, hlo);
 }
 
 // --- Sampling -------------------------------------------------------------
