@@ -24,6 +24,7 @@
 // Then it checks every top-level name across each bundle and *fails* if two
 // files collide. Adding a module to a demo is now: import it.
 
+import vm from "node:vm";
 import { readFile, writeFile, mkdir } from "fs/promises";
 import { fileURLToPath } from "url";
 import { dirname, join, resolve as resolvePath, relative } from "path";
@@ -318,7 +319,27 @@ async function bundle(entry, cache, label) {
         );
     }
 
-    return { code: parts.join("\n\n"), modules: order, names: seen };
+    const code = parts.join("\n\n");
+
+    // Does the bundle actually parse? The duplicate-name scan above reads the
+    // code as text, and text can be wrong in ways reading it will not catch.
+    // Three times in this project a stray backtick inside a GLSL template
+    // literal ended the literal early, turning shader source into JavaScript:
+    // every module passed `node --check` on its own, the build was happy, and
+    // the page died on load with a syntax error about a word out of a shader.
+    // Parsing the thing that actually ships is one line and catches all of it.
+    try {
+        new vm.Script(code, { filename: `${label} (bundle)` });
+    } catch (error) {
+        throw new Error(
+            `${label}: el bundle no es JavaScript válido.\n` +
+            `Suele ser una comilla invertida dentro de un literal de plantilla\n` +
+            `—en un shader, por ejemplo— que lo cierra antes de tiempo.\n\n  ` +
+            String(error.message),
+        );
+    }
+
+    return { code, modules: order, names: seen };
 }
 
 function page({ title, modules, code, glMatrix }) {

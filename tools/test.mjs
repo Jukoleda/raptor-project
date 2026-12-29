@@ -2004,6 +2004,45 @@ suite("salas", async () => {
             || Math.abs(blends.quieto - 1 / (blends.muestras + 1)) < 0.004),
         JSON.stringify(blends));
 
+    // Muestrear una lámpara por importancia en vez de todas es una
+    // optimización estadística: lo que hay que probar no es que sea rápida,
+    // sino que converja a lo MISMO. Si no, no es una optimización, es otra
+    // imagen más barata.
+    const luces = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        api.bounces = 3;
+        api.debug = 0;
+        api.player.pitch = -4;
+        const medir = async (k) => {
+            api.setLightSamples(k);
+            const hasta = Date.now() + 60000;
+            while (api.samples < 90 && Date.now() < hasta) await new Promise((r) => setTimeout(r, 150));
+            const px = api.readTarget();
+            let sum = 0;
+            for (let i = 0; i < px.length; i += 4) sum += px[i] + px[i + 1] + px[i + 2];
+            const t0 = performance.now();
+            const n0 = api.samples;
+            await new Promise((r) => setTimeout(r, 2500));
+            return {
+                media: sum / (px.length / 4),
+                fps: (api.samples - n0) / ((performance.now() - t0) / 1000),
+            };
+        };
+        const una = await medir(1);
+        const varias = await medir(4);
+        api.setLightSamples(null);
+        return { una, varias };
+    });
+    const sesgo = Math.abs(luces.una.media - luces.varias.media) / luces.varias.media;
+    ok("una lámpara por importancia converge a lo mismo que cuatro",
+        sesgo < 0.02,
+        `brillo ${luces.una.media.toFixed(4)} con una contra ${luces.varias.media.toFixed(4)} con cuatro `
+        + `— ${(sesgo * 100).toFixed(2)} % de diferencia`);
+    ok("y cuesta bastante menos por fotograma",
+        luces.una.fps > luces.varias.fps * 1.4,
+        `${luces.una.fps.toFixed(1)} fps con una contra ${luces.varias.fps.toFixed(1)} con cuatro `
+        + `(${(luces.una.fps / luces.varias.fps).toFixed(2)}×)`);
+
     // La rejilla es una optimización, así que la prueba que importa no es que
     // sea rápida: es que no cambie nada. Los modos 1 y 3 no tienen azar, así
     // que con rejilla y sin ella tienen que salir idénticos bit a bit.

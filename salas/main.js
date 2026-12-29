@@ -31,7 +31,9 @@ import {
     buildWindow, spawnPoint, cellAt, nearestLights, packScene, MATERIAL, CELL, LIT_ROOMS,
 } from "./world.js";
 import { buildGrid, GRID_CELLS } from "./grid.js";
-import { TRACE_FRAGMENT, PRESENT_FRAGMENT, MAX_LIGHTS } from "./tracer.js";
+import {
+    traceFragment, PRESENT_FRAGMENT, MAX_LIGHTS, MOVING_LIGHT_SAMPLES, STILL_LIGHT_SAMPLES,
+} from "./tracer.js";
 
 const STYLES = `
     html, body { height: 100%; overflow: hidden; }
@@ -231,7 +233,18 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     });
 
     // --- The renderer -----------------------------------------------------
-    const trace = new ScreenPass(gl, TRACE_FRAGMENT);
+    // Two programs, identical but for how many lamps each samples per bounce.
+    // Compiling twice costs some milliseconds once; asking one program to do
+    // both costs every frame, because a loop bounded by a uniform runs every
+    // iteration anyway.
+    const traceMoving = new ScreenPass(gl, traceFragment(MOVING_LIGHT_SAMPLES));
+    const traceStill = new ScreenPass(gl, traceFragment(STILL_LIGHT_SAMPLES));
+    let trace = traceStill;
+    // Set to pin one of the two programs regardless of what the camera is
+    // doing. Only for measuring: comparing the two needs the still camera that
+    // makes the comparison meaningful, and the automatic choice would quietly
+    // hand back the still program both times.
+    let forcedTrace = null;
     const present = new ScreenPass(gl, PRESENT_FRAGMENT);
 
     let scaleIndex = 2;                 // 0.5 by default
@@ -478,6 +491,10 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         // walk. Only while moving: changing the set while standing still would
         // shift the lighting under a converging image.
         if (stepped > 0.25) pickLights();
+        // One lamp while moving, four when still. Switching programs changes
+        // the estimate's variance, not its mean, so the samples already
+        // accumulated stay valid and nothing has to be thrown away.
+        trace = forcedTrace ?? (shift > 1e-5 ? traceMoving : traceStill);
 
         frame += 1;
         fpsAccum += dt;
@@ -576,7 +593,8 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
     // Debug handle for the console and the test suite.
     window.raptorSalas = {
-        app, player, trace, present,
+        app, player, present,
+        get trace() { return trace; },
         get samples() { return samples; },
         get bounces() { return bounces; },
         set bounces(v) { bounces = v; resetAccumulation(); },
@@ -601,6 +619,13 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             return litCount;
         },
         get rebuildMs() { return rebuildMs; },
+        get lightSamples() { return trace === traceMoving ? MOVING_LIGHT_SAMPLES : STILL_LIGHT_SAMPLES; },
+        setLightSamples(n) {
+            forcedTrace = n === null ? null : (n <= MOVING_LIGHT_SAMPLES ? traceMoving : traceStill);
+            trace = forcedTrace ?? trace;
+            resetAccumulation();
+            return this.lightSamples;
+        },
         get useGrid() { return useGrid; },
         set useGrid(v) { useGrid = !!v; resetAccumulation(); },
         get shift() { return shift; },

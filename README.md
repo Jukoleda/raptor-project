@@ -1243,6 +1243,40 @@ iluminadas por lo que entra por sus vanos: un edificio donde todo está igual de
 iluminado no tiene profundidad, y una sala oscura vista desde una luminosa es la
 mitad de la razón para trazar esto.
 
+### Dos programas, porque la luz directa no tiene una respuesta
+
+De cada fotograma, los rayos de sombra eran cuatro quintas partes del tiempo:
+medido, con 7 lámparas 335 ms y con 1 sola 103 ms. Pero las lámparas no se
+pueden tirar sin más, porque entonces es otra imagen.
+
+Lo que sí se puede es **muestrear una sola, elegida en proporción a lo que
+puede aportar**, y dividir por esa probabilidad. Eso converge exactamente a lo
+mismo que probarlas todas —verificado: el brillo coincide al 0,2 %— con un rayo
+en vez de tres y pico. Elegir una **al azar** es la versión obvia y es la mala:
+se probó, y una lámpara dos salas más allá salía elegida tan a menudo como la
+que tenés encima.
+
+Lo interesante es que, medido a igual tiempo de reloj, **una muestra y todas
+empatan**: una compra el doble de fotogramas y paga 1,4 veces el ruido en cada
+uno. No hay una respuesta mejor; hay dos situaciones distintas. Moviéndote, el
+acumulado se tira igual, así que mandan los fotogramas y el ruido dura uno.
+Quieto, nadie espera fotogramas y el ruido es lo único que se ve.
+
+Así que hay **dos programas**, uno con 1 muestra y otro con 4, y se dibuja con
+el que corresponda:
+
+| | antes | ahora |
+|---|---|---|
+| moviéndote | 8,7 fps | **16,8 fps** |
+| quieto, ruido a igual tiempo | 0,0193 | **0,0181** |
+
+Dos programas y no un bucle acotado por un uniform, que es lo que se intentó
+primero: **no se salta el trabajo**. Pedir una muestra dentro de un bucle
+escrito para cuatro costaba exactamente lo que costaban cuatro, porque el
+rasterizador ejecuta las cuatro iteraciones y enmascara las que no quiere — le
+sale más barato que ramificar por píxel. Con el tope metido en el código, el
+compilador ve que hay una y borra el resto.
+
 ### Qué se ve, que un rasterizador no da gratis
 
 - **Sombras suaves.** Las lámparas son rectángulos, no puntos. Cada muestra

@@ -48,6 +48,21 @@ Un mundo 3D que no rasteriza nada.
   los ajustes, porque una mejora que no se puede desactivar es una mejora que
   hay que creerse.
 - **Vista de coste** en el selector de vistas: cuántas cajas costó cada píxel.
+- **Luz directa por muestreo de importancia, en dos programas.** Los rayos de
+  sombra eran cuatro quintas partes del fotograma (7 lámparas 335 ms, 1 sola
+  103 ms). Ahora se muestrea una lámpara elegida en proporción a lo que puede
+  aportar y se divide por esa probabilidad, lo que converge exactamente a lo
+  mismo que probarlas todas: el brillo coincide al 0,2 %. Medido a igual tiempo
+  de reloj una muestra y todas empatan, así que no hay una respuesta mejor sino
+  dos situaciones: moviéndote **16,8 fps contra 8,7**, y quieto **1,07× menos
+  ruido** a igual tiempo. Son dos programas compilados y no un bucle acotado
+  por un uniform, porque ese bucle no se salta el trabajo: pedir una muestra
+  dentro de uno escrito para cuatro costaba lo que cuestan cuatro.
+- **El build parsea el bundle que escribe.** Tres veces en este proyecto una
+  comilla invertida dentro de un shader cerró su literal de plantilla antes de
+  tiempo: cada módulo pasaba `node --check` por separado, el build quedaba
+  contento y la página moría al cargar. Ahora el bundle pasa por `vm.Script`
+  antes de escribirse.
 - **El edificio no se acaba.** No hay plano: hay una función del lugar a lo que
   hay ahí, y el trazador tiene una ventana de 7×7 celdas (unos 45 m, 230-300
   cajas) alrededor del jugador que se reconstruye al cruzar a otra celda, en
