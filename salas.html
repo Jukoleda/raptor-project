@@ -4833,6 +4833,16 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         get world() { return world; },
         get windowCell() { return windowCell; },
         rebuildWorld, WORLD_SEED, WINDOW_RADIUS,
+        // Para medir: cuántas lámparas se muestrean para luz directa. Cada una
+        // cuesta un rayo de sombra por rebote y por píxel, así que es la
+        // perilla que más dice sobre dónde se va el tiempo.
+        get lights() { return litCount; },
+        setLights(n) {
+            pickLights();
+            litCount = Math.max(0, Math.min(litCount, Math.round(n)));
+            resetAccumulation();
+            return litCount;
+        },
         get rebuildMs() { return rebuildMs; },
         get useGrid() { return useGrid; },
         set useGrid(v) { useGrid = !!v; resetAccumulation(); },
