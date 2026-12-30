@@ -1,3 +1,5 @@
+import { cellAt } from "./world.js";
+import { routeBetween, crossing, centreOf } from "./pathfind.js";
 // Lo que hay en la oscuridad.
 //
 // No te ve. Oye la luz. Cada vez que encendés algo —el pulso de la linterna,
@@ -16,7 +18,7 @@ export const HUNTER_SPEED = 1.55;      // metros por segundo; vos caminás a 2,6
 export const HUNTER_RADIUS = 0.33;
 export const HUNTER_HEIGHT = 2.05;
 export const HUNTER_CATCH = 0.8;       // a esta distancia te alcanzó
-export const HUNTER_HEARING = 34;      // más lejos que esto, un pulso no llega
+export const HUNTER_HEARING = 48;      // más lejos que esto, un pulso no llega
 export const HUNTER_CONFUSION = 0.085; // metros de error por metro de distancia
 // Pálida, pero no tanto como para quemarse en el haz. Con 0,74 lo que el
 // pulso agarra es una mancha blanca sin forma: justo el detalle de la
@@ -25,6 +27,8 @@ export const HUNTER_ALBEDO = [0.47, 0.45, 0.42];
 // Cuánto tarda en rendirse y quedarse quieta cuando llegó adonde oyó algo y no
 // había nadie. Quieta es peor que buscando: no sabés dónde quedó.
 export const HUNTER_PATIENCE = 6;
+// Cuánto se apunta más allá del hueco al cruzar una puerta, en metros.
+export const CROSS_OVER = 0.9;
 
 const dist2D = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
 
@@ -37,20 +41,33 @@ export function createHunter({
     confusion = HUNTER_CONFUSION,
     patience = HUNTER_PATIENCE,
     random = Math.random,
+    // La semilla del edificio. Hace falta para saber por dónde se pasa de una
+    // sala a otra, que sale del hash igual que las paredes.
+    seed = 1,
 } = {}) {
     let pos = null;            // null = todavía no entró en el edificio
     let target = null;         // lo último que oyó
     let idle = 0;              // segundos desde que llegó al objetivo
     let heardCount = 0;
+    // El camino de salas hasta el objetivo, y por qué tramo va. Sin esto
+    // camina en línea recta y resbala contra lo que choque, que alcanza para
+    // rodear una esquina y no para cruzar una puerta — para pasar una puerta
+    // casi siempre hay que alejarse primero del objetivo.
+    let route = null;
 
     // La misma prueba que usa el jugador: un cuadrado contra cajas alineadas,
     // y las cajas que quedan por encima de la cabeza o por debajo de los pies
     // no son paredes sino decorado — eso es lo que deja pasar bajo un dintel.
-    const blocked = (boxes, x, z) => {
-        const feet = pos.y;
-        const head = pos.y + height;
+    const blocked = (boxes, x, z, y = pos.y) => {
+        const feet = y;
+        const head = y + height;
         for (const b of boxes) {
             if (b.passable) continue;
+            // El borde de la ventana no es una pared del edificio: está ahí
+            // para que no se vea el vacío. Quien camina sí lo cruza, y por eso
+            // caminar no se decide mirando las cajas sino el hash, que sabe
+            // dónde están las puertas también fuera de lo que hay cargado.
+            if (b.edge) continue;
             if (b.max.y <= feet + 0.05 || b.min.y >= head) continue;
             if (x + radius <= b.min.x || x - radius >= b.max.x) continue;
             if (z + radius <= b.min.z || z - radius >= b.max.z) continue;
@@ -66,13 +83,23 @@ export function createHunter({
         get idleFor() { return idle; },
         get timesHeard() { return heardCount; },
 
+        // ¿Cabe acá de pie? Es la MISMA pregunta que usa para caminar, a
+        // propósito: preguntar una cosa al nacer y otra al moverse es cómo se
+        // nace dentro de un prop y no se sale nunca. El generador pone bloques
+        // de hasta metro y medio en algunas salas, y el centro de una celda
+        // —que es donde conviene nacer, porque las paredes viven en las
+        // líneas— a veces es exactamente ese bloque.
+        canStandAt(boxes, point) {
+            return !blocked(boxes, point.x, point.z, point.y ?? 0);
+        },
         place(point) {
             pos = { x: point.x, y: point.y, z: point.z };
             target = null;
+            route = null;
             idle = 0;
         },
 
-        forget() { pos = null; target = null; idle = 0; heardCount = 0; },
+        forget() { pos = null; target = null; route = null; idle = 0; heardCount = 0; },
 
         // Un destello en `point`. Devuelve true si llegó a oírlo.
         hear(point) {
@@ -92,6 +119,7 @@ export function createHunter({
             };
             idle = 0;
             heardCount += 1;
+            route = null;      // lo que oyó es nuevo: el camino viejo ya no va
             return true;
         },
 
@@ -102,28 +130,65 @@ export function createHunter({
 
             let moving = false;
             if (target) {
-                const dx = target.x - pos.x;
-                const dz = target.z - pos.z;
+                // A dónde apuntar ahora: no al objetivo, sino al hueco por el
+                // que se sale de esta sala hacia la siguiente del camino. El
+                // objetivo sólo se persigue directo cuando ya se está en su
+                // sala; antes de eso, apuntarle derecho es apuntarle a una
+                // pared.
+                const aqui = cellAt(pos.x, pos.z, seed);
+                if (!route || route[0].c !== aqui.c || route[0].r !== aqui.r) {
+                    route = routeBetween(pos, target, seed);
+                }
+
+                let hacia = target;
+                if (route && route.length > 1) {
+                    const hueco = crossing(route[0], route[1], seed);
+                    // Y un poco MÁS ALLÁ del hueco, dentro de la sala que
+                    // viene. Apuntando al hueco exacto se queda clavada ahí:
+                    // parada sobre la línea de la pared, la celda en la que
+                    // está sigue siendo la de antes, así que vuelve a pedir el
+                    // mismo camino y a apuntar al punto donde ya está. Lo
+                    // medí: llegaba a 9,9 m y se quedaba los noventa segundos.
+                    const centro = centreOf(route[1].c, route[1].r, seed);
+                    const vx = centro.x - hueco.x;
+                    const vz = centro.z - hueco.z;
+                    const v = Math.hypot(vx, vz) || 1;
+                    hacia = {
+                        x: hueco.x + (vx / v) * CROSS_OVER,
+                        z: hueco.z + (vz / v) * CROSS_OVER,
+                    };
+                }
+
+                const dx = hacia.x - pos.x;
+                const dz = hacia.z - pos.z;
                 const d = Math.hypot(dx, dz);
-                if (d < 0.35) {
-                    // Llegó. Si no había nadie, espera: quieta es peor que
-                    // buscando, porque deja de darte pistas de dónde quedó.
+
+                const ultimo = !route || route.length <= 1;
+                if (ultimo && d < 0.35) {
+                    // Llegó adonde oyó algo. Si no había nadie, espera:
+                    // quieta es peor que buscando, porque deja de darte
+                    // pistas de dónde quedó.
                     idle += dt;
-                    if (idle > patience) target = null;
+                    if (idle > patience) { target = null; route = null; }
                 } else {
                     const paso = Math.min(speed * dt, d);
                     const ux = (dx / d) * paso;
                     const uz = (dz / d) * paso;
                     // Un eje por vez, igual que el jugador: una dirección
-                    // bloqueada no cancela la libre, y eso sola ya le hace
-                    // rodear una esquina sin saber nada de caminos.
+                    // bloqueada no cancela la libre. Con el camino resuelto
+                    // esto ya no tiene que rodear nada — es sólo lo que evita
+                    // que se incruste en una jamba al cruzar en diagonal.
                     if (!blocked(boxes, pos.x + ux, pos.z)) { pos.x += ux; moving = true; }
                     if (!blocked(boxes, pos.x, pos.z + uz)) { pos.z += uz; moving = true; }
-                    // Si los dos ejes quedaron bloqueados está contra una
-                    // esquina que no sabe rodear. Soltar el objetivo la deja
-                    // volver a quedarse quieta en vez de temblar contra un
-                    // muro para siempre.
-                    if (!moving) { idle += dt; if (idle > patience) target = null; }
+                    if (!moving) {
+                        // Los dos ejes bloqueados con un camino en la mano es
+                        // que el camino no sirve. Tirarlo y volver a pedirlo
+                        // es mejor que esperar: esperar contra una pared es
+                        // exactamente lo que hacía antes de todo esto.
+                        route = null;
+                        idle += dt;
+                        if (idle > patience) target = null;
+                    }
                 }
             }
 

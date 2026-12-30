@@ -38,7 +38,8 @@ import {
 import { ATROUS_FRAGMENT, ATROUS_PASSES } from "./denoise.js";
 import { createAutoScale } from "./autoScale.js";
 import { createPhotons, MAX_PHOTONS } from "./photons.js";
-import { createHunter, HUNTER_ALBEDO, HUNTER_HEIGHT } from "./hunter.js";
+import { createHunter, HUNTER_ALBEDO } from "./hunter.js";
+import { findPath, centreOf } from "./pathfind.js";
 
 const STYLES = `
     html, body { height: 100%; overflow: hidden; }
@@ -239,7 +240,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     let sinceFlare = 0;
 
     let hunting = false;
-    const hunter = createHunter();
+    const hunter = createHunter({ seed: WORLD_SEED });
     let caught = false;
     let survived = 0;         // segundos vivo en esta partida
     let nearest = Infinity;   // lo más cerca que la tuviste
@@ -325,13 +326,34 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // primera vez que la oigas ya esté caminando, y no tanto como para que la
     // partida empiece con una persecución.
     function startHunt() {
-        const d = 17 + Math.random() * 7;
-        const ang = Math.random() * Math.PI * 2;
-        hunter.place({
-            x: player.position.x + Math.cos(ang) * d,
-            y: player.position.y,
-            z: player.position.z + Math.sin(ang) * d,
+        const casa = cellAt(player.position.x, player.position.z, WORLD_SEED);
+
+        // Nace en el CENTRO de una celda, no en un punto al azar a tantos
+        // metros. El centro de una celda está siempre dentro de una sala
+        // porque las paredes viven en las líneas; un punto al azar cae dentro
+        // de un tabique una de cada veinte veces, y una figura que nace
+        // dentro de una pared no sale nunca. Medido: 2 de 40 partidas
+        // empezaban con la cacería ya rota, y desde adentro no se nota.
+        const candidatas = [];
+        for (let dc = -4; dc <= 4; dc++) {
+            for (let dr = -4; dr <= 4; dr++) {
+                const lejos = Math.max(Math.abs(dc), Math.abs(dr));
+                if (lejos < 3 || lejos > 4) continue;
+                candidatas.push({ c: casa.c + dc, r: casa.r + dr });
+            }
+        }
+        // Y que pueda llegar caminando: una celda encerrada es una partida sin
+        // cacería, y tampoco se nota desde adentro.
+        const buenas = candidatas.filter((cel) => {
+            if (!findPath(cel, casa, WORLD_SEED)) return false;
+            const punto = centreOf(cel.c, cel.r, WORLD_SEED);
+            return hunter.canStandAt(world.boxes, { x: punto.x, y: player.position.y, z: punto.z });
         });
+        const lista = buenas.length > 0 ? buenas : candidatas;
+        const elegida = lista[Math.floor(Math.random() * lista.length)];
+        const punto = centreOf(elegida.c, elegida.r, WORLD_SEED);
+
+        hunter.place({ x: punto.x, y: player.position.y, z: punto.z });
         caught = false;
         survived = 0;
         nearest = Infinity;

@@ -1737,6 +1737,100 @@ suite("ráfaga", async () => {
             Math.min(...conRebotes.map((p) => +p.energy.toFixed(2)))}`);
 });
 
+suite("caminos", async () => {
+    const { findPath, openBetween, crossing, centreOf } = await import("../salas/pathfind.js");
+    const { cellAt, roomIdOf, hasDoor, buildWindow, spawnPoint, CELL } = await import("../salas/world.js");
+    const seed = 20261229;
+    const inicio = spawnPoint(seed);
+    const casa = cellAt(inicio.x, inicio.z, seed);
+
+    // Lo primero y más importante: que el edificio sea recorrible. Si un
+    // vecindario cualquiera estuviera partido en islas, ninguna cantidad de
+    // navegación serviría y el juego no existiría.
+    let alcanzables = 0;
+    let total = 0;
+    const largos = [];
+    for (let dc = -6; dc <= 6; dc++) {
+        for (let dr = -6; dr <= 6; dr++) {
+            total++;
+            const camino = findPath(casa, { c: casa.c + dc, r: casa.r + dr }, seed);
+            if (camino) { alcanzables++; largos.push(camino.length); }
+        }
+    }
+    largos.sort((a, b) => a - b);
+    ok("casi todo el vecindario se puede recorrer a pie",
+        alcanzables > total * 0.9,
+        `${alcanzables} de ${total} celdas alcanzables (${(100 * alcanzables / total).toFixed(0)} %), `
+        + `mediana de ${largos[Math.floor(largos.length / 2)]} salas y como mucho ${largos[largos.length - 1]}`);
+
+    // Una puerta que se abre por un lado y no por el otro es un camino que
+    // existe de ida y no de vuelta — y eso, en un edificio que se deduce del
+    // hash, se escribe solo si uno pregunta por la celda equivocada: la pared
+    // vive en la línea de UNA de las dos, y por la otra se obtiene la puerta
+    // del muro de al lado.
+    let asimetrias = 0;
+    let paresMirados = 0;
+    for (let dc = -8; dc <= 8; dc++) {
+        for (let dr = -8; dr <= 8; dr++) {
+            const a = { c: casa.c + dc, r: casa.r + dr };
+            for (const b of [{ c: a.c + 1, r: a.r }, { c: a.c, r: a.r + 1 }]) {
+                paresMirados++;
+                if (openBetween(a, b, seed) !== openBetween(b, a, seed)) asimetrias++;
+            }
+        }
+    }
+    ok("y una puerta se abre por los dos lados",
+        asimetrias === 0,
+        `${paresMirados} pares de celdas vecinas, ${asimetrias} que se abren por un lado nada más`);
+
+    // Y que el camino coincida con la geometría: por donde dice que se cruza
+    // no puede haber una caja. Es la comprobación que ata las dos respuestas
+    // que da el hash —dónde están las paredes y por dónde se pasa— y sin ella
+    // navegar por el hash podría estar de acuerdo consigo mismo y en
+    // desacuerdo con lo que se ve.
+    const mundo = buildWindow({ seed, centre: casa, radius: 3, lamps: false });
+    let cruces = 0;
+    let tapados = 0;
+    const camino = findPath({ c: casa.c - 2, r: casa.r - 2 }, { c: casa.c + 2, r: casa.r + 2 }, seed);
+    for (let k = 0; camino && k + 1 < camino.length; k++) {
+        const punto = crossing(camino[k], camino[k + 1], seed);
+        cruces++;
+        // A la altura de la cabeza, por el medio del hueco, no hay nada.
+        if (mundo.boxes.some((b) => !b.passable && !b.edge
+            && punto.x > b.min.x && punto.x < b.max.x
+            && punto.z > b.min.z && punto.z < b.max.z
+            && b.min.y < 1.6 && b.max.y > 1.6)) tapados++;
+    }
+    ok("y por donde dice que se cruza, se cruza",
+        cruces > 2 && tapados === 0,
+        `${cruces} huecos en un camino que atraviesa el vecindario, ${tapados} con una caja en medio`);
+
+    // Dos celdas de la misma sala no tienen pared entre ellas, así que pasar
+    // está garantizado sin preguntar por ninguna puerta. Es lo que hace que
+    // una sala fusionada se lea y se camine como un solo espacio.
+    let mismaSala = 0;
+    let mismaSalaAbierta = 0;
+    for (let dc = -8; dc <= 8; dc++) {
+        for (let dr = -8; dr <= 8; dr++) {
+            const a = { c: casa.c + dc, r: casa.r + dr };
+            const b = { c: a.c + 1, r: a.r };
+            if (roomIdOf(a.c, a.r, seed) !== roomIdOf(b.c, b.r, seed)) continue;
+            mismaSala++;
+            if (openBetween(a, b, seed)) mismaSalaAbierta++;
+        }
+    }
+    ok("y dentro de una sala se pasa sin puerta",
+        mismaSala > 10 && mismaSalaAbierta === mismaSala,
+        `${mismaSalaAbierta} de ${mismaSala} pares de celdas de la misma sala están abiertos`);
+
+    // Y el tope: un edificio infinito con una celda encerrada mandaría a
+    // buscar para siempre.
+    const lejisimos = findPath(casa, { c: casa.c + 400, r: casa.r + 400 }, seed);
+    ok("y no se busca camino hasta el infinito",
+        lejisimos === null,
+        "a cuatrocientas celdas devuelve null en vez de recorrer el edificio entero");
+});
+
 suite("lo que caza", async () => {
     const { createHunter } = await import("../salas/hunter.js");
     const { buildWindow, spawnPoint } = await import("../salas/world.js");
@@ -1752,7 +1846,7 @@ suite("lo que caza", async () => {
 
     // Oye la luz y va para allá. Es toda la regla del juego, así que es la que
     // tiene que estar comprobada antes que ninguna otra.
-    const h = createHunter({ random: dado });
+    const h = createHunter({ random: dado, seed });
     h.place(lejos(inicio, 8));
     const antes = plano(h.position, inicio);
     h.hear(inicio);
@@ -1764,7 +1858,7 @@ suite("lo que caza", async () => {
 
     // Y no oye lo que pasa al otro lado del edificio: sin un alcance, un pulso
     // en la otra punta la trae desde donde no podías saber que estaba.
-    const sorda = createHunter({ random: dado, hearing: 10 });
+    const sorda = createHunter({ random: dado, seed, hearing: 10 });
     sorda.place(lejos(inicio, 40));
     ok("y no oye un pulso del otro lado del edificio",
         sorda.hear(inicio) === false && sorda.target === null,
@@ -1776,12 +1870,12 @@ suite("lo que caza", async () => {
     const errorA = [];
     const errorB = [];
     for (let i = 0; i < 40; i++) {
-        const cerca = createHunter({ random: dado });
+        const cerca = createHunter({ random: dado, seed });
         cerca.place(lejos(inicio, 3));
         cerca.hear(inicio);
         errorA.push(plano(cerca.target, inicio));
 
-        const lejano = createHunter({ random: dado });
+        const lejano = createHunter({ random: dado, seed });
         lejano.place(lejos(inicio, 30));
         lejano.hear(inicio);
         errorB.push(plano(lejano.target, inicio));
@@ -1794,7 +1888,7 @@ suite("lo que caza", async () => {
     // No atraviesa paredes. Una que camina en línea recta hacia vos a través
     // de los tabiques no es difícil, es rota — y se nota sólo cuando aparece
     // dentro de la sala en la que te escondiste.
-    const encerrada = createHunter({ random: dado });
+    const encerrada = createHunter({ random: dado, seed });
     encerrada.place(lejos(inicio, 14));
     encerrada.hear(inicio);
     let dentroDeUnMuro = 0;
@@ -1811,7 +1905,7 @@ suite("lo que caza", async () => {
         "840 pasos y ninguno dentro de un tabique");
 
     // Te alcanza. Sin esto es un adorno que camina.
-    const encima = createHunter({ random: dado });
+    const encima = createHunter({ random: dado, seed });
     encima.place(lejos(inicio, 4));
     encima.hear(inicio);
     let alcanzo = false;
@@ -1823,10 +1917,71 @@ suite("lo que caza", async () => {
 
     // Y se rinde. Quieta es peor que buscando: deja de darte pistas de dónde
     // quedó, así que la próxima vez que alumbres puede estar en cualquier lado.
-    const paciente = createHunter({ random: dado, patience: 2 });
+    const paciente = createHunter({ random: dado, seed, patience: 2 });
     paciente.place(lejos(inicio, 2));
     paciente.hear(lejos(inicio, 2.1));     // oye algo donde ya está
     for (let t = 0; t < 4; t += 1 / 60) paciente.update(1 / 60, mundo.boxes, lejos(inicio, 60));
+    // Y lo que de verdad decide si el juego existe: que llegue. Antes de esto
+    // caminaba derecho al objetivo y resbalaba contra lo que chocara, que
+    // alcanza para rodear una esquina y no para cruzar una puerta — para
+    // pasar una puerta hay que alejarse primero del objetivo. De cuarenta
+    // persecuciones con la luz encendida noventa segundos seguidos llegaban
+    // CERO, y el síntoma desde adentro era "nunca apareció".
+    //
+    // Montado como el juego y no como me resulte cómodo: la ventana centrada
+    // en el jugador, y la figura naciendo en el centro de una celda a tres o
+    // cuatro de distancia. Con la ventana en otro sitio, media persecución
+    // transcurre donde no hay cajas y lo que se mide es otra cosa.
+    const { findPath: ruta, centreOf: centro } = await import("../salas/pathfind.js");
+    const { cellAt: celdaDe } = await import("../salas/world.js");
+    const casa = { x: inicio.x, y: 0, z: inicio.z };
+    const casaCelda = celdaDe(casa.x, casa.z, seed);
+    const vecindario = buildWindow({ seed, centre: casaCelda, radius: 3, lamps: false });
+
+    const cunas = [];
+    for (let dc = -4; dc <= 4; dc++) {
+        for (let dr = -4; dr <= 4; dr++) {
+            const lejos = Math.max(Math.abs(dc), Math.abs(dr));
+            if (lejos < 3 || lejos > 4) continue;
+            const cel = { c: casaCelda.c + dc, r: casaCelda.r + dr };
+            if (!ruta(cel, casaCelda, seed)) continue;
+            // Y que quepa de pie donde nace: el generador pone bloques de
+            // hasta metro y medio, y el centro de una celda a veces es uno.
+            const pt = centro(cel.c, cel.r, seed);
+            const sonda = createHunter({ random: dado, seed });
+            sonda.place({ x: pt.x, y: 0, z: pt.z });
+            if (!sonda.canStandAt(vecindario.boxes, { x: pt.x, y: 0, z: pt.z })) continue;
+            cunas.push(cel);
+        }
+    }
+
+    let llegaron = 0;
+    let dentroDeMuros = 0;
+    const tiempos = [];
+    for (const cel of cunas) {
+        const punto = centro(cel.c, cel.r, seed);
+        const caza = createHunter({ random: dado, seed });
+        caza.place({ x: punto.x, y: 0, z: punto.z });
+        let alcanzo = false;
+        let t = 0;
+        for (; t < 90 && !alcanzo; t += 1 / 60) {
+            if (Math.floor(t / 0.4) !== Math.floor((t - 1 / 60) / 0.4)) caza.hear(casa);
+            alcanzo = caza.update(1 / 60, vecindario.boxes, casa).caught;
+            const q = caza.position;
+            if (vecindario.boxes.some((b) => !b.passable
+                && q.x > b.min.x && q.x < b.max.x
+                && q.z > b.min.z && q.z < b.max.z
+                && b.min.y < 1 && b.max.y > 1 && !b.edge)) dentroDeMuros++;
+        }
+        if (alcanzo) { llegaron++; tiempos.push(t); }
+    }
+    tiempos.sort((a, b) => a - b);
+    ok("y sabe cruzar una puerta, que es lo único que la hace existir",
+        llegaron > cunas.length * 0.7 && dentroDeMuros === 0,
+        `llega en ${llegaron} de ${cunas.length} cunas posibles (mediana ${
+            tiempos.length ? tiempos[Math.floor(tiempos.length / 2)].toFixed(0) : "—"} s) `
+        + `y ni un paso dentro de un tabique`);
+
     ok("y se rinde cuando llega adonde oyó algo y no hay nadie",
         paciente.target === null,
         "a los 2 s de paciencia suelta el objetivo y se queda quieta");

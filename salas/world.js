@@ -197,18 +197,18 @@ export function hasDoor(c, r, axis, seed) {
 
 // --- Geometry -------------------------------------------------------------
 
-const box = (min, max, { albedo = FLOOR_COLOR, emissive = [0, 0, 0], material = MATERIAL.DIFFUSE, passable = false } = {}) => ({
+const box = (min, max, { albedo = FLOOR_COLOR, emissive = [0, 0, 0], material = MATERIAL.DIFFUSE, passable = false, edge = false } = {}) => ({
     min: { x: min[0], y: min[1], z: min[2] },
     max: { x: max[0], y: max[1], z: max[2] },
-    albedo, emissive, material, passable,
+    albedo, emissive, material, passable, edge,
 });
 
-function wallRun(out, { axis, centre, from, to, height, albedo, material, doorway }) {
+function wallRun(out, { axis, centre, from, to, height, albedo, material, doorway, edge = false }) {
     const half = WALL / 2;
     const push = (a0, a1, y0, y1) => {
         if (a1 - a0 < 1e-4 || y1 - y0 < 1e-4) return;
-        if (axis === "x") out.push(box([centre - half, y0, a0], [centre + half, y1, a1], { albedo, material }));
-        else out.push(box([a0, y0, centre - half], [a1, y1, centre + half], { albedo, material }));
+        if (axis === "x") out.push(box([centre - half, y0, a0], [centre + half, y1, a1], { albedo, material, edge }));
+        else out.push(box([a0, y0, centre - half], [a1, y1, centre + half], { albedo, material, edge }));
     };
 
     if (!doorway || to - from < DOOR_WIDTH + 0.6) { push(from, to, 0, height); return; }
@@ -280,6 +280,13 @@ export function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lam
                 albedo: mirror ? [0.93, 0.94, 0.96] : owner.colour,
                 material: mirror ? MATERIAL.MIRROR : MATERIAL.DIFFUSE,
                 doorway: other !== null && hasDoor(c, r, 0, seed),
+                // El borde de la ventana, no una pared del edificio: está ahí
+                // para que no se vea el vacío, y no tiene puerta porque no es
+                // nada. Quien camine y no sólo mire tiene que poder
+                // atravesarla — si no, lo que nazca del otro lado queda
+                // encerrado afuera para siempre, y desde adentro eso se ve
+                // exactamente igual que si no hubiera nada.
+                edge: other === null,
             });
         }
     }
@@ -301,6 +308,7 @@ export function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lam
                 albedo: owner.colour,
                 material: MATERIAL.DIFFUSE,
                 doorway: other !== null && hasDoor(c, r, 1, seed),
+                edge: other === null,
             });
         }
     }
