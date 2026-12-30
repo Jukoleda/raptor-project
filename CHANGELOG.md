@@ -4,6 +4,63 @@ Todos los cambios notables de este proyecto se documentan en este archivo.
 
 El formato está basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/).
 
+## [0.23.0] - 2026-12-30
+
+### Arreglado
+- **El generador de números al azar estaba sesgado, y desde el principio.**
+  `rand()` encadenaba `hash11` sobre flotantes consecutivos. Media 0,49560 en
+  vez de 0,5, y χ² de uniformidad **2317** contra un ideal de 9 (el umbral al
+  1 % es 21,7). En dos dimensiones —que es como se pide una dirección— χ² de
+  **13 620** contra un umbral de 310: algunas direcciones del hemisferio salían
+  un **30 % más a menudo** que otras y otras un 22 % menos.
+
+  Eso no es ruido: es que la luz indirecta iba sistemáticamente a sitios
+  equivocados, y con más muestras no se iba. La escena se renderizaba medio por
+  ciento oscura. Ahora `rand()` indexa el hash en vez de encadenarlo, y mueve
+  las dos componentes con el índice en lugar de una: χ² de **12 y 252** contra
+  ideales de 9 y 255. Hay una prueba con los dos estadísticos.
+
+### Añadido
+- **La luz que no se traza, estimada en vez de tirada.** Cortar el camino al
+  rebote N tira toda la luz que necesitaba N+1, y no es poco: con dos rebotes
+  falta el 11 % de la luz de la sala, con uno el 25 %. Pero lo que falta no es
+  arbitrario — en un interior difuso cada rebote devuelve una fracción fija de
+  lo que quedaba, así que es una **serie geométrica**, y una serie geométrica
+  tiene suma cerrada.
+
+  Medido contra seis rebotes, a dos rebotes y con el mismo número de rayos:
+  **0,071 de error sin la cola, 0,051 con ella — 1,4× más cerca, gratis.**
+
+  Va en dos partes porque reponen cosas distintas. La **proporcional** sigue a
+  la luz directa del último vértice y es la que recoge lo que rebota de la
+  linterna. La de **fondo** llega igual a todas las caras, incluidas las que no
+  ven ninguna lámpara: ahí la proporcional multiplica por cero, y ahí es donde
+  se concentra el error. Subir sólo la proporcional hasta devolver el 100 % de
+  la luz *empeora* la imagen (0,111 contra 0,100), porque aclara lo que ya
+  estaba claro y deja el rincón igual de negro.
+
+  El fondo sale de la escena —potencia por área emisora de las lámparas de la
+  ventana— y no de una constante: con el edificio apagado vale exactamente 0,
+  porque un edificio a oscuras no tiene luz múltiple que reponer.
+- **El punto dentro del píxel y la dirección del primer rebote se reparten**
+  en vez de sortearse. Cada uno lleva un desplazamiento propio del píxel más un
+  avance por un irracional con el número de muestra, calculado en la CPU porque
+  en float de 32 bits la secuencia se degrada a escalones a los pocos miles de
+  muestras. Sólo esas dos parejas: el primer intento repartió todas las
+  dimensiones con dos irracionales alternados y eso emparejó «qué lámpara» con
+  «dónde en ella», que no se ve como ruido sino como que el brillo converge a
+  otro número.
+- Deslizador «Luz que no se traza» en Ajustes, para ver qué repone.
+
+### Cambiado
+- **Todo el sonido vive en `salas/sounds.js`.** Estaba dentro del renderizador,
+  y lo que se veía ahí era el desorden que delata a una mezcla: una
+  declaración con sus dos comentarios cien líneas por encima de la única
+  función que la usaba, porque algo nuevo se insertó en medio y los separó. Los
+  cuatro timbres compartían además el mismo preámbulo de seis líneas repetido
+  cuatro veces, que ahora es una función. `salas/main.js` baja de 1785 a 1575
+  líneas.
+
 ## [0.22.0] - 2026-12-30
 
 ### Cambiado

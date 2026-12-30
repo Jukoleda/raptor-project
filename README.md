@@ -1741,6 +1741,51 @@ directa: el techo queda **negro** —mira hacia abajo, no le llega nada del pane
 que tiene pegado— y la sala de al lado también. Con tres o cuatro, la luz
 rebotada los ilumina.
 
+### La luz que no se traza
+
+Cortar el camino al rebote N tira toda la luz que necesitaba N+1, y eso no es
+poco. Medido contra seis rebotes, lo que captura cada uno:
+
+| rebotes | luz capturada | coste relativo |
+|---|---|---|
+| 1 | 75,3 % | 1,0 |
+| 2 | 89,1 % | 2,2 |
+| 3 | 96,2 % | 3,7 |
+| 4 | 98,5 % | 4,1 |
+
+Pero mirá la columna del medio: **lo que falta cae a razón constante**, un 40 %
+por rebote. No es casualidad — en un interior difuso cada rebote devuelve el
+albedo medio por el factor de forma de lo que quedaba, que es la definición de
+una serie geométrica. Y una serie geométrica tiene suma cerrada.
+
+Así que en vez de trazar los rebotes que faltan, se estima lo que habrían
+traído. A dos rebotes y con el mismo número de rayos, el error contra seis
+rebotes baja de **0,071 a 0,051**.
+
+Va en dos partes, porque reponen cosas distintas:
+
+- La **proporcional** sigue a la luz directa del último vértice. Es la que
+  recoge lo que rebota de la linterna.
+- La de **fondo** llega igual a todas las caras. La luz que ya rebotó tres
+  veces viene de todas partes a la vez —eso es lo que significa difusa— así que
+  alcanza también a las caras que no ven ninguna lámpara. Ahí la proporcional
+  multiplica por cero, y ahí es justo donde se concentra el error.
+
+Esa segunda parte importa más de lo que parece. Subir sólo la proporcional
+hasta devolver el 100 % de la luz **empeora** la imagen: aclara lo que ya
+estaba claro y deja el rincón igual de negro. Reponer la cantidad correcta en
+el sitio equivocado es peor que no reponerla.
+
+Y el fondo sale de la escena —la potencia por el área emisora de las lámparas
+que hay en la ventana— y no de una constante. Con el edificio apagado vale
+exactamente **0**: un edificio a oscuras no tiene luz múltiple que reponer, y
+una constante lo pintaría de gris.
+
+Lo que esto **no** reproduce es dónde cae esa luz: la reparte como estaba
+repartida la del último rebote, no donde habría ido. En un interior difuso se
+nota poco; en una sala con un espejo enorme o una fuente muy direccional se
+notaría.
+
 ### El precio: ruido, y el tiempo como solución
 
 Una muestra por píxel es un camino al azar, y el promedio de una muestra es una

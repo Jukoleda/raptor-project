@@ -156,6 +156,34 @@ uniform sampler2D uHistory;
 uniform float uBlend;          // 1 = replace, 1/n = running average
 uniform float uFrame;
 uniform float uBounces;
+// --- La cola ---------------------------------------------------------------
+//
+// Cortar el camino al rebote N tira toda la luz que necesitaba N+1 rebotes, y
+// eso no es poco: con 2 rebotes falta el 11 % de la luz de la sala, y con 1 el
+// 25 %. Pero lo que falta NO es arbitrario. En un interior difuso cada rebote
+// devuelve una fraccion fija de lo que quedaba —el albedo medio por el factor
+// de forma— asi que la luz que falta es una serie geometrica. Medido en este
+// edificio: 24,7 %, 10,9 %, 3,8 %, 1,5 % tras uno, dos, tres y cuatro rebotes,
+// con razon ~0,4 entre terminos.
+//
+// Una serie geometrica tiene suma cerrada. Asi que en vez de trazar los
+// rebotes que faltan se estima lo que habrian traido: la luz recogida en el
+// ultimo vertice por un factor. Un rayo menos y casi la misma luz.
+//
+// Lo que esto NO reproduce es DONDE cae esa luz: la reparte como estaba
+// repartida la del ultimo rebote en vez de donde habria ido. En un interior
+// difuso, donde la luz multiple ya viene de todas partes y es casi uniforme,
+// eso se nota poco; en una sala con un espejo enorme o una fuente muy
+// direccional se notaria.
+uniform float uTail;
+// La otra mitad de la cola, y la que de verdad importa: una irradiancia de
+// fondo. La luz que ha rebotado tres veces ya viene de todas partes a la vez
+// —eso es lo que significa difusa— asi que llega CASI IGUAL a todas las caras,
+// incluidas las que no ven ninguna lampara. La parte proporcional no puede
+// reponerla ahi: multiplica por cero. Medido, subir solo la proporcional hasta
+// devolver el 100 % de la luz EMPEORA la imagen, porque aclara lo que ya
+// estaba claro y deja el rincon igual de negro.
+uniform vec3  uTailAmbient;
 uniform vec3  uSky;
 // 0 off, 1 face normal, 2 albedo, 3 distance, 4 direct light only, 6 cost. A ray tracer
 // that comes out black has a dozen plausible causes and they all look the same;
@@ -188,10 +216,50 @@ float hash12(vec2 p) {
     return fract((p3.x + p3.y) * p3.z);
 }
 
-float gSeed;
+// --- El azar ---------------------------------------------------------------
+//
+// Ruido blanco para casi todo. Cada muestra de cada pixel, un numero
+// independiente.
+float gWhite;
+vec2 gPixel;
 float rand() {
-    gSeed += 1.0;
-    return hash11(gSeed);
+    gWhite += 1.0;
+    // El indice mueve LAS DOS componentes del hash, y no solo una. Moviendo
+    // solo la x, dos llamadas seguidas —que es como se pide una direccion—
+    // comparten la y, y lo que sale son pares menos repartidos de lo que
+    // deberian: medido, chi2 de 302 en una rejilla de 16x16 contra un ideal de
+    // 255. Moviendo las dos, 252.
+    return hash12(gPixel + vec2(gWhite * 113.7, uFrame * 0.7919 + gWhite * 57.31));
+}
+
+// Y para DOS decisiones, numeros repartidos en vez de al azar.
+//
+// Las muestras de un pixel no tienen por que ser independientes entre si. Si
+// en vez de caer donde quieran se reparten por el intervalo, el mismo numero
+// de rayos deja menos error — integrar con puntos repartidos siempre fue mejor
+// que con puntos al azar. El azar solo estaba ahi para que dos pixeles vecinos
+// no eligieran el mismo camino y la estructura se viera, y eso se consigue
+// igual con un desplazamiento propio de cada pixel.
+//
+// Cada dimension lleva su desplazamiento (ruido blanco, fijo en el tiempo) mas
+// un avance por un irracional con el numero de muestra. Avanzar por un
+// irracional reparte la secuencia para CUALQUIER n, no solo para potencias de
+// dos, que importa porque aqui n crece de uno en uno mientras mirás.
+//
+// SOLO dos parejas, y cada una con su propio avance. El primer intento las
+// reparto todas con dos irracionales alternados, y eso emparejó dimensiones:
+// la que elige lampara y la que elige el punto sobre ella avanzaban lo mismo
+// cada fotograma, asi que algunas combinaciones de lampara y sitio salian
+// siempre y otras nunca. No se veia como ruido, se veia como que el brillo
+// converge a otro numero — medido, un 0,6 % de mas. Un sesgo es peor que el
+// ruido que quita: el ruido se va solo con muestras y el sesgo no.
+//
+// El avance llega calculado desde la CPU y no como uFrame * alfa, porque a los
+// pocos miles de muestras un float de 32 bits que ya vale seis mil no tiene
+// decimales que dar.
+uniform vec4 uJitter;
+float spread(float dim, float paso) {
+    return fract(hash12(gPixel + vec2(dim * 113.7, dim * 57.31)) + paso);
 }
 
 // --- Scene ----------------------------------------------------------------
@@ -410,9 +478,7 @@ bool occluded(vec3 ro, vec3 rd, float maxDist) {
 // Cosine-weighted, because a diffuse surface scatters in proportion to the
 // cosine anyway: sampling with the same shape means the weight cancels and the
 // throughput is just the albedo.
-vec3 cosineHemisphere(vec3 n) {
-    float u1 = rand();
-    float u2 = rand();
+vec3 cosineHemisphere(vec3 n, float u1, float u2) {
     float r = sqrt(u1);
     float phi = 6.28318530718 * u2;
     vec3 up = abs(n.y) < 0.999 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
@@ -737,6 +803,7 @@ vec3 trace(vec3 ro, vec3 rd, out float detail) {
     vec3 torchPos = uTorchPos;
     vec3 torchDir = uTorchDir;
     bool torchClear = false;
+    vec3 cola = vec3(0.0);
 
     for (int bounce = 0; bounce < ${MAX_BOUNCES}; bounce++) {
         if (float(bounce) >= uBounces) break;
@@ -803,13 +870,30 @@ vec3 trace(vec3 ro, vec3 rd, out float detail) {
         }
 
         specular = false;
-        radiance += throughput * albedo * sampleLights(p, n, torchPos, torchDir, torchClear);
+        vec3 directa = throughput * albedo * sampleLights(p, n, torchPos, torchDir, torchClear);
+        radiance += directa;
+        // Si este es el ultimo rebote que se va a dar, lo que siga no se traza
+        // y hay que estimarlo. Si no, se traza de verdad y no hay nada que
+        // estimar — ni siquiera si la ruleta rusa mata el camino aqui, porque
+        // la ruleta ya es insesgada: lo que mata lo compensa escalando a los
+        // que sobreviven, y sumarle ademas una cola seria contarlo dos veces.
+        cola = (float(bounce) + 1.0 >= uBounces)
+            ? directa * uTail + throughput * albedo * uTailAmbient
+            : vec3(0.0);
         // Only the first surface after the mirrors gets that for free. Past it
         // the path has scattered, and where it goes next has nothing to do with
         // where it came from.
         torchClear = false;
 
-        rd = cosineHemisphere(n);
+        // La direccion del primer rebote: repartida. Es la que mas ruido
+        // pone de largo —de ella sale toda la luz indirecta— y es la unica que
+        // todos los caminos piden, en la misma dimension y en el mismo orden.
+        // Los rebotes de despues no: cuando se llega a ellos cada camino ha
+        // pedido un numero distinto de numeros, asi que no hay dimension fija
+        // que repartir, y ademas traen mucha menos energia.
+        rd = bounce == 0
+            ? cosineHemisphere(n, spread(2.0, uJitter.z), spread(3.0, uJitter.w))
+            : cosineHemisphere(n, rand(), rand());
         ro = p + n * EPS;
         throughput *= albedo;      // the cosine and the pdf cancelled
 
@@ -836,7 +920,10 @@ vec3 trace(vec3 ro, vec3 rd, out float detail) {
             throughput /= q;
         }
     }
-    return radiance;
+    // Y la luz que se quedo sin rebotar, estimada. Vale cero si el camino se
+    // acabo por escaparse o por la ruleta antes del limite: ahi no se trunco
+    // nada, se tiene la respuesta de verdad.
+    return radiance + cola;
 }
 
 vec3 debugView(vec3 ro, vec3 rd) {
@@ -852,7 +939,8 @@ vec3 debugView(vec3 ro, vec3 rd) {
 }
 
 void main() {
-    gSeed = hash12(gl_FragCoord.xy) * 443.0 + uFrame * 7.919;
+    gWhite = 0.0;
+    gPixel = gl_FragCoord.xy;
     gTests = 0.0;
 
     // The guide buffer the denoiser filters along: the first hit's normal, and
@@ -897,7 +985,9 @@ void main() {
     // Jittered inside the pixel, so the same averaging that removes the noise
     // also antialiases the edges. A ray tracer gets that for nothing; a
     // rasteriser needs a whole multisampling scheme for it.
-    vec2 jitter = vec2(rand(), rand()) - 0.5;
+    // El punto dentro del pixel: repartido. Es antialiasing, y con ruido
+    // blanco un borde tarda cientos de muestras en dejar de temblar.
+    vec2 jitter = vec2(spread(0.0, uJitter.x), spread(1.0, uJitter.y)) - 0.5;
     vec2 ndc = ((gl_FragCoord.xy + jitter) / uResolution) * 2.0 - 1.0;
 
     vec3 rd = normalize(uCamForward
