@@ -1440,6 +1440,46 @@ variación de velocidad las ocho van en formación y lo que se ve es una fila
 india subiendo por una pared; los siete fotogramas son a la vez menos ruido y
 la estela.
 
+### El borrón no era desenfoque
+
+«No me gusta que se vea borroso cuando hay sólo bengalas.» Medido: con una
+bengala vieja, la aspereza entre píxeles vecinos era **0,018 contra un brillo
+medio de 0,011**. La imagen tenía más ruido que dibujo, y el filtro lo tapaba a
+manotazos — lo que se ve como borrón es eso, no un desenfoque.
+
+La causa no estaba en el filtro. Una bengala es un **emisor de área**, y su
+tamaño decide dos cosas a la vez: cuánto alumbra y cuánto ruido mete. A diez
+centímetros, la estimación de luz directa es casi un rayo apuntando a un punto,
+y una estimación así tiene una varianza enorme. A veintiséis centímetros la
+misma cuenta tiene mucha menos, y además llega ocho veces más luz.
+
+Resultado, sin cambiar una línea del filtro: **el ruido pasa de 1,58 veces el
+brillo a 0,17**. Las dos quejas —poca luz y borrón— eran la misma constante.
+
+Y una trampa en mi propia medición: promediaba el brillo sobre toda la pantalla
+y la aspereza sólo sobre los píxeles iluminados. Con un encuadre lleno de negro
+eso hunde el cociente, y lo que se mide es hacia dónde miraba la cámara. Ahora
+las dos cifras salen de los mismos píxeles.
+
+### Media pantalla, y el stick donde pongas el dedo
+
+Un disco clavado en una esquina obliga a encontrarlo antes de moverte, y en un
+juego a oscuras eso significa mirarte el pulgar en vez de mirar la sala. Cada
+mitad de la pantalla es ahora su propio stick: tocás donde quieras y el centro
+queda ahí. La izquierda camina, la derecha mira.
+
+**Dos toques y arrastrás: corrés.** En un teléfono no hay ninguna tecla que
+apretar a la vez, así que el aviso tiene que ser el gesto. Un toque corto y
+quieto cuenta como el primero de un doble; uno que arrastró, no — arrastrar ya
+es moverse.
+
+Los botones siguen por encima de las zonas, y hay una prueba que lo afirma con
+`elementFromPoint`: un pulgar que apunta a BENGALA no quiere además girar la
+cámara. Esa prueba importa más de lo que parece, porque las otras despachan los
+eventos directamente sobre la zona y **pasarían igual si un dedo de verdad no
+la alcanzara nunca** — que es exactamente lo que descubrí cuando el arrastre
+con puntero real falló.
+
 ### Por qué «nunca apareció» tres veces
 
 La primera vez era navegación: no sabía cruzar una puerta. La segunda vez

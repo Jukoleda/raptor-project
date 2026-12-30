@@ -4,6 +4,29 @@ Todos los cambios notables de este proyecto se documentan en este archivo.
 
 El formato está basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/).
 
+## [0.19.0] - 2026-12-30
+
+### Cambiado
+- **Cada mitad de la pantalla es su propio stick**, y el centro queda donde
+  pongas el dedo. Un disco clavado en una esquina hay que encontrarlo antes de
+  moverse, y en un juego a oscuras eso es mirarte el pulgar en vez de mirar la
+  sala. La izquierda camina, la derecha mira.
+- **Dos toques y arrastrás: corrés.** En un teléfono no hay ninguna tecla que
+  apretar a la vez, así que el aviso tiene que ser el gesto. Medido: 2,12 m
+  caminando contra 4,42 m corriendo en el mismo rato.
+- **La cacería arranca encendida.** Estuvo tres rondas apagada detrás del
+  engranaje, en un desplegable, y las tres veces el informe fue «nunca
+  apareció». En un teléfono nadie abre un panel de ajustes a buscar un modo
+  que no sabe que existe: un juego que hay que encender es una opción, no un
+  juego. Se apaga en Ajustes → Modo → Explorar.
+- **Las bengalas son más grandes y alumbran ocho veces más.** Una bengala es
+  un emisor de área y su tamaño decide dos cosas a la vez: lo que alumbra y lo
+  ruidosa que es. A diez centímetros la estimación de luz directa es casi un
+  rayo apuntando a un punto, y la imagen salía con más ruido que dibujo. Eso
+  es lo que se veía como borrón — **no era desenfoque, era ruido tapado por el
+  filtro**. A veintiséis centímetros el ruido pasa de 1,58 veces el brillo a
+  0,17, sin tocar el filtro.
+
 ## [0.18.0] - 2026-12-30
 
 ### Arreglado

@@ -477,8 +477,14 @@ export function packScene(boxes, into = null) {
 // parte del plano: el plano se deduce de dónde estás, y esto se deduce de lo
 // que hiciste. Por eso vive en una lista aparte y se vuelve a meter en cada
 // ventana, en vez de salir del hash como todo lo demás.
-export const FLARE_SIZE = 0.1;
-export const FLARE_POWER = 11;
+// Una bengala es un emisor de área, y su tamaño decide dos cosas a la vez: lo
+// que alumbra y lo RUIDOSA que es. A diez centímetros la estimación de luz
+// directa es casi un rayo apuntando a un punto, así que la imagen salía con
+// más ruido que dibujo —aspereza 0,018 contra un brillo medio de 0,011— y el
+// filtro lo tapaba a manotazos. Eso es el borrón. Veintiséis centímetros dan
+// ocho veces más luz y un cuarto del ruido relativo, sin tocar el filtro.
+export const FLARE_SIZE = 0.26;
+export const FLARE_POWER = 12;
 export const FLARE_TINT = [1.0, 0.56, 0.22];
 export const MAX_FLARES = 10;
 

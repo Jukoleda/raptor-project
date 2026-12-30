@@ -822,7 +822,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 + "y por eso una pared roja tiñe de rojo la sala entera.",
         }),
         el("div", { className: "go", textContent: "Hacé clic para entrar" }),
-        el("div", { className: "touch", textContent: "Tocá para entrar · sticks para moverte y mirar · LUZ encendida mientras la apretás · BENGALA la deja clavada" }),
+        el("div", { className: "touch", textContent: "Tocá para entrar · izquierda para moverte (dos toques y arrastrás: corrés) · derecha para mirar · LUZ encendida mientras la apretás · BENGALA la deja clavada" }),
         el("div", { className: "keys" }, [
             el("div", { className: "mouse" }, [
                 el("kbd", { textContent: "W" }), el("kbd", { textContent: "A" }),
@@ -955,8 +955,13 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // Two sticks, which is what a first-person game on a phone wants: four
     // arrow buttons can say "forward" but not "forward and a bit left", and
     // they cannot say how fast at all.
-    const moveStick = app.touch.stick("left", { label: "MOVER" });
-    const lookStick = app.touch.stick("right", { label: "MIRAR" });
+    // Media pantalla cada uno, y el stick donde pongas el dedo. Un disco
+    // clavado en la esquina hay que encontrarlo antes de moverse, y en un
+    // juego a oscuras eso es mirarte el pulgar en vez de mirar la sala.
+    // Dos toques y arrastrás: corrés. En un teléfono no hay ninguna tecla
+    // que apretar a la vez, así que el aviso es el gesto.
+    const moveStick = app.touch.zoneStick("left", { label: "mover", doubleTap: true });
+    const lookStick = app.touch.zoneStick("right", { label: "mirar" });
     // Y los dos botones, en columna encima del stick de mirar: es donde cae el
     // pulgar derecho cuando lo levanta. El de luz es un pedal y entra en el set
     // de teclas pulsadas del teclado, así que el dedo y la barra espaciadora
@@ -996,7 +1001,12 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             player.turn(-lookStick.x * LOOK_SPEED * dt, -lookStick.y * LOOK_SPEED * dt);
         }
         const stickMove = moveStick.active ? { x: moveStick.x, z: -moveStick.y } : null;
-        player.update(dt, { keyboard: app.keyboard, solids: world.boxes, move: stickMove });
+        player.update(dt, {
+            keyboard: app.keyboard,
+            solids: world.boxes,
+            move: stickMove,
+            run: moveStick.boosted,
+        });
 
         // El fogonazo. El botón táctil mete la barra espaciadora en el mismo
         // set que el teclado, así que aquí se preguntan las dos a la vez sin
@@ -1343,6 +1353,18 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         },
     };
     app.add(renderer);
+
+    // Y la cacería empieza encendida.
+    //
+    // Estaba detrás del engranaje, en un desplegable, apagada por defecto. Se
+    // reportó tres veces como «nunca apareció» y las tres veces busqué el
+    // fallo en la figura: en cómo camina, en lo rápido que va, en si se la ve.
+    // Todo eso estaba mal y lo arreglé, y seguía sin aparecer, porque en un
+    // teléfono nadie abre un panel de ajustes a buscar un modo que no sabe que
+    // existe. Un juego que hay que encender no es un juego: es una opción.
+    hunting = true;
+    startHunt();
+    refreshHud();
 
     // Debug handle for the console and the test suite.
     window.raptorSalas = {

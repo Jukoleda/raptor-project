@@ -1200,6 +1200,37 @@ const PAD_STYLES = `
     @media (pointer: coarse) { .stick { display: block; } }
     .stick.shown { display: block; }
 
+    /* Media pantalla, y el stick donde pongas el dedo.
+       Un disco clavado en una esquina obliga a mirar la esquina antes de
+       moverte: el pulgar tiene que encontrarlo. Una zona que ocupa medio lado
+       y ancla el centro donde tocaste no se falla nunca, porque el centro es
+       siempre donde está tu dedo. Empiezan debajo de la fila de datos para no
+       comerse el engranaje ni la pantalla completa. */
+    .zone {
+        position: absolute; top: 76px; bottom: 0; width: 50%;
+        touch-action: none; z-index: 1; display: none;
+    }
+    .zone.left { left: 0; }
+    .zone.right { right: 0; }
+    @media (pointer: coarse) { .zone { display: block; } }
+    .zone.shown { display: block; }
+    .zone .float {
+        position: absolute; width: 140px; height: 140px; margin: -70px 0 0 -70px;
+        border-radius: 50%; border: 2px solid rgba(255, 255, 255, .20);
+        background: rgba(18, 24, 36, .34); opacity: 0;
+        transition: opacity .12s ease; pointer-events: none;
+    }
+    .zone.on .float { opacity: 1; }
+    .zone.boost .float { border-color: rgba(255, 205, 140, .85); background: rgba(52, 36, 18, .42); }
+    .zone .float .knob {
+        position: absolute; left: 50%; top: 50%; width: 54px; height: 54px;
+        margin: -27px 0 0 -27px; border-radius: 50%;
+        background: rgba(214, 228, 255, .55); pointer-events: none;
+    }
+    /* Los botones van por encima de la zona: un pulgar que apunta a BENGALA no
+       quiere además girar la cámara. */
+    .pad { z-index: 3; }
+
     /* A pad of buttons meant for a thumb follows the same rule as the sticks:
        on a desktop it is in the way of the thing it exists to help you use. */
     .pad.touch-only { display: none; }
@@ -1284,6 +1315,127 @@ class TouchPad {
     setActive(name, active) {
         this.get(name)?.classList.toggle("on", !!active);
         return this;
+    }
+
+    // Media pantalla, y el stick donde pongas el dedo.
+    //
+    // Un disco clavado en una esquina obliga a encontrarlo antes de moverte, y
+    // en un juego a oscuras eso significa mirar el pulgar en vez de la sala.
+    // Esta versión no tiene sitio: toca donde quieras de su mitad y el centro
+    // queda ahí; a partir de ahí se lee lo que te alejaste de donde tocaste.
+    //
+    // `doubleTap` enciende `boosted` cuando el gesto empezó con dos toques
+    // seguidos. Es lo mismo que mantener el dedo, sólo que avisando primero —
+    // en un teléfono no hay ninguna tecla que apretar a la vez.
+    zoneStick(where = "left", {
+        label = "",
+        deadZone = 0.14,
+        radius = 70,
+        doubleTap = false,
+        tapWindow = 300,     // ms entre el primer toque y el segundo
+        tapSlack = 26,       // px que puede moverse un toque y seguir contando
+    } = {}) {
+        const knob = el("div", { className: "knob" });
+        const disc = el("div", { className: "float" }, [knob]);
+        const node = el("div", { className: `zone ${where}` }, [disc]);
+        if (label) node.setAttribute("aria-label", label);
+        this.mount.append(node);
+
+        const handle = {
+            node, x: 0, y: 0, active: false, boosted: false,
+            get magnitude() { return Math.hypot(this.x, this.y); },
+        };
+        let pointerId = null;
+        let originX = 0;
+        let originY = 0;
+        let downAt = 0;
+        let downX = 0;
+        let downY = 0;
+        let lastTapAt = 0;
+        let lastTapX = 0;
+        let lastTapY = 0;
+
+        const place = (cx, cy) => {
+            const dx = cx - originX;
+            const dy = cy - originY;
+            const distance = Math.hypot(dx, dy);
+            const scale = distance > radius ? radius / distance : 1;
+            const kx = dx * scale;
+            const ky = dy * scale;
+            knob.style.transform = `translate(${kx}px, ${ky}px)`;
+            let nx = kx / radius;
+            let ny = ky / radius;
+            if (Math.hypot(nx, ny) < deadZone) { nx = 0; ny = 0; }
+            handle.x = nx;
+            handle.y = ny;
+        };
+
+        const release = () => {
+            pointerId = null;
+            handle.active = false;
+            handle.boosted = false;
+            handle.x = 0;
+            handle.y = 0;
+            knob.style.transform = "translate(0px, 0px)";
+            node.classList.remove("on", "boost");
+        };
+
+        node.addEventListener("pointerdown", (event) => {
+            if (pointerId !== null) return;      // ya hay un dedo en esta mitad
+            event.preventDefault();
+            pointerId = event.pointerId;
+            handle.active = true;
+            originX = event.clientX;
+            originY = event.clientY;
+            downAt = event.timeStamp;
+            downX = event.clientX;
+            downY = event.clientY;
+
+            if (doubleTap
+                && event.timeStamp - lastTapAt < tapWindow
+                && Math.hypot(event.clientX - lastTapX, event.clientY - lastTapY) < tapSlack * 3) {
+                handle.boosted = true;
+                node.classList.add("boost");
+            }
+
+            const rect = node.getBoundingClientRect();
+            disc.style.left = `${event.clientX - rect.left}px`;
+            disc.style.top = `${event.clientY - rect.top}px`;
+            knob.style.transform = "translate(0px, 0px)";
+            node.classList.add("on");
+            if (node.setPointerCapture) {
+                try { node.setPointerCapture(event.pointerId); } catch { /* older browsers */ }
+            }
+        });
+
+        node.addEventListener("pointermove", (event) => {
+            if (pointerId !== event.pointerId || !handle.active) return;
+            event.preventDefault();
+            place(event.clientX, event.clientY);
+        });
+
+        for (const name of ["pointerup", "pointercancel", "pointerleave"]) {
+            node.addEventListener(name, (event) => {
+                if (pointerId !== null && event.pointerId !== pointerId) return;
+                // Un toque corto y quieto cuenta como el primero de un doble.
+                // Uno que arrastró no: arrastrar es moverse, y el segundo toque
+                // de un doble tiene que ser una intención aparte.
+                const corto = event.timeStamp - downAt < 260;
+                const quieto = Math.hypot(event.clientX - downX, event.clientY - downY) < tapSlack;
+                if (doubleTap && corto && quieto && !handle.boosted) {
+                    lastTapAt = event.timeStamp;
+                    lastTapX = downX;
+                    lastTapY = downY;
+                } else {
+                    lastTapAt = 0;
+                }
+                release();
+            });
+        }
+
+        this.sticks = this.sticks || [];
+        this.sticks.push(handle);
+        return handle;
     }
 
     // An analogue stick anchored to a bottom corner. Returns a live handle whose
