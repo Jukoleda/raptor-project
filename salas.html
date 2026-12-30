@@ -4126,6 +4126,7 @@ uniform float uRoulette;
 uniform vec3  uHunterMin[${HUNTER_BOXES}];
 uniform vec3  uHunterMax[${HUNTER_BOXES}];
 uniform vec3  uHunterAlbedo;
+uniform vec3  uHunterGlow;
 uniform int   uHunterCount;
 
 // La linterna. Va con el jugador, así que no es geometría de la escena: no se
@@ -4358,7 +4359,7 @@ bool traceScene(vec3 ro, vec3 rd, out float bestT, out vec3 normal,
         bestT = ht;
         normal = faceNormal(hlo, rd);
         albedo = uHunterAlbedo;
-        emissive = vec3(0.0);
+        emissive = uHunterGlow;
         material = 0.0;
         return true;
     }
@@ -5431,7 +5432,9 @@ function routeBetween(fromPoint, toPoint, seed, options = {}) {
 // Va más lenta que vos a propósito: siempre se le puede sacar ventaja
 // caminando, nunca perderla quedándose quieto.
 
-const HUNTER_SPEED = 1.55;      // metros por segundo; vos caminás a 2,6
+const HUNTER_SPEED = 2.3;       // el jugador camina a 2.6; antes 1.55,
+// y a esa velocidad no te alcanzaba nunca si estabas explorando: lo que se
+// veía desde adentro era que no existía.
 const HUNTER_RADIUS = 0.33;
 const HUNTER_HEIGHT = 2.05;
 const HUNTER_CATCH = 0.8;       // a esta distancia te alcanzó
@@ -5441,6 +5444,12 @@ const HUNTER_CONFUSION = 0.085; // metros de error por metro de distancia
 // pulso agarra es una mancha blanca sin forma: justo el detalle de la
 // silueta, que es lo único que hay para leer, se pierde en el centro del cono.
 const HUNTER_ALBEDO = [0.47, 0.45, 0.42];
+// Y brilla un poco por sí misma. Sin esto es invisible hasta que la tenés
+// encima: a veinte metros, en un edificio a oscuras, el haz de la linterna ya
+// no llega, así que una figura que sólo refleja luz es una figura que nadie ve
+// llegar nunca. Es poco —se lee como una mancha pálida en el fondo, no como
+// una lámpara— pero es lo que hace que el modo se pueda aprender jugando.
+const HUNTER_GLOW = [0.055, 0.045, 0.05];
 // Cuánto tarda en rendirse y quedarse quieta cuando llegó adonde oyó algo y no
 // había nadie. Quieta es peor que buscando: no sabés dónde quedó.
 const HUNTER_PATIENCE = 6;
@@ -5498,6 +5507,7 @@ function createHunter({
         get target() { return target; },
         get active() { return pos !== null; },
         get idleFor() { return idle; },
+        get routeLength() { return route ? route.length : 0; },
         get timesHeard() { return heardCount; },
 
         // ¿Cabe acá de pie? Es la MISMA pregunta que usa para caminar, a
@@ -5591,17 +5601,42 @@ function createHunter({
                     const paso = Math.min(speed * dt, d);
                     const ux = (dx / d) * paso;
                     const uz = (dz / d) * paso;
+                    const eraX = pos.x;
+                    const eraZ = pos.z;
+
                     // Un eje por vez, igual que el jugador: una dirección
-                    // bloqueada no cancela la libre. Con el camino resuelto
-                    // esto ya no tiene que rodear nada — es sólo lo que evita
-                    // que se incruste en una jamba al cruzar en diagonal.
-                    if (!blocked(boxes, pos.x + ux, pos.z)) { pos.x += ux; moving = true; }
-                    if (!blocked(boxes, pos.x, pos.z + uz)) { pos.z += uz; moving = true; }
+                    // bloqueada no cancela la libre.
+                    if (!blocked(boxes, pos.x + ux, pos.z)) pos.x += ux;
+                    if (!blocked(boxes, pos.x, pos.z + uz)) pos.z += uz;
+
+                    // Y si no se movió, rodear: un paso perpendicular, al lado
+                    // que esté libre. Esto es lo que saca de un prop —el
+                    // generador los pone en medio de algunas salas— sin
+                    // necesitar que el camino los conozca. Un paso por
+                    // fotograma alcanza: en cuanto se sale de la sombra del
+                    // bloque, el rumbo de siempre vuelve a funcionar.
+                    if (pos.x === eraX && pos.z === eraZ) {
+                        const px = -uz;
+                        const pz = ux;
+                        if (!blocked(boxes, pos.x + px, pos.z + pz)) {
+                            pos.x += px; pos.z += pz;
+                        } else if (!blocked(boxes, pos.x - px, pos.z - pz)) {
+                            pos.x -= px; pos.z -= pz;
+                        }
+                    }
+
+                    // Y moverse se mide por haberse movido, no por que una rama
+                    // haya corrido. Apuntando justo a un eje, el paso del otro
+                    // es cero: preguntar si cabe en `pos.z + 0` es preguntar
+                    // por donde ya está, que está libre, así que sumaba cero y
+                    // se daba por movida. Quedaba congelada diciendo que
+                    // caminaba — `idle` no subía nunca, no replanificaba nunca,
+                    // y desde adentro eso se ve igual que si no existiera.
+                    const avanzo = Math.hypot(pos.x - eraX, pos.z - eraZ);
+                    moving = avanzo > paso * 0.2;
                     if (!moving) {
-                        // Los dos ejes bloqueados con un camino en la mano es
-                        // que el camino no sirve. Tirarlo y volver a pedirlo
-                        // es mejor que esperar: esperar contra una pared es
-                        // exactamente lo que hacía antes de todo esto.
+                        // Atascada de verdad: el camino no sirve. Tirarlo y
+                        // volver a pedirlo es mejor que esperar.
                         route = null;
                         idle += dt;
                         if (idle > patience) target = null;
@@ -5976,7 +6011,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         for (let dc = -4; dc <= 4; dc++) {
             for (let dr = -4; dr <= 4; dr++) {
                 const lejos = Math.max(Math.abs(dc), Math.abs(dr));
-                if (lejos < 3 || lejos > 4) continue;
+                // Anillo 2-3 y no 3-4. A cuatro celdas nace a casi treinta
+                // metros, que en un edificio a oscuras es fuera del alcance
+                // del haz, fuera del alcance del sonido de los pasos y a medio
+                // minuto de camino. Lo que se veía desde adentro era nada.
+                if (lejos < 2 || lejos > 3) continue;
                 candidatas.push({ c: casa.c + dc, r: casa.r + dr });
             }
         }
@@ -6877,6 +6916,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 uHunterMin: hunterMin,
                 uHunterMax: hunterMax,
                 uHunterAlbedo: HUNTER_ALBEDO,
+                uHunterGlow: hunting && !caught ? HUNTER_GLOW : [0, 0, 0],
                 uHunterCount: hunterCount,
                 uTorchPos: torchAt(right, up),
                 uTorchDir: [forward.x, forward.y, forward.z],
@@ -6988,7 +7028,6 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         // El tamaño real del búfer que se traza, que no es la altura pedida:
         // se recorta al lienzo. Sin esto, leer un píxel concreto del búfer es
         // adivinar, y adivinar mal devuelve undefined en vez de fallar.
-        get traceSize() { return { width: traceWidth(), height: traceHeight() }; },
         get autoScale() { return autoScale; },
         get autoCap() { return TRACE_HEIGHTS[auto.cap]; },
         setScale: (i) => {
@@ -6998,12 +7037,25 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             makeTargets();
             refreshStats();
         },
+        // El tamaño real del búfer, no el pedido. Devuelve [ancho, alto]: hubo
+        // un rato en que había DOS de estos en este mismo objeto, uno
+        // devolviendo un array y otro un {width, height}. JavaScript acepta la
+        // clave repetida sin decir nada y gana la última, así que la mitad de
+        // lo que medía con esto leía undefined y afirmaba cero sobre cero.
         get traceSize() { return [targets[0].width, targets[0].height]; },
         get precision() { return precision; },
         resetAccumulation, toggleSettings, toggleGrid,
         get grid() { return grid; },
         setGrid(cells) { gridCells = cells; rebuildWorld(windowCell); refreshStats(); return grid; },
         get world() { return world; },
+        get seed() { return WORLD_SEED; },
+        cellAt(x, z) { return cellAt(x, z, WORLD_SEED); },
+        route() {
+            const t = hunter.target;
+            if (!t || !hunter.position) return null;
+            return findPath(cellAt(hunter.position.x, hunter.position.z, WORLD_SEED),
+                cellAt(t.x, t.z, WORLD_SEED), WORLD_SEED);
+        },
         get windowCell() { return windowCell; },
         rebuildWorld, WORLD_SEED, WINDOW_RADIUS,
         get torchPower() { return torchPower; },

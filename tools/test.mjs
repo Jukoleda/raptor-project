@@ -1982,6 +1982,34 @@ suite("lo que caza", async () => {
             tiempos.length ? tiempos[Math.floor(tiempos.length / 2)].toFixed(0) : "—"} s) `
         + `y ni un paso dentro de un tabique`);
 
+    // Y que "se movió" signifique haberse movido. Apuntando justo a un eje
+    // el paso del otro es cero, y preguntar si cabe en `pos.z + 0` es
+    // preguntar por donde ya está, que está libre: sumaba cero y se daba por
+    // movida. Quedaba congelada contra una pared diciendo que caminaba, así
+    // que no acumulaba paciencia, no replanificaba nunca, y desde adentro eso
+    // se ve exactamente igual que si no existiera.
+    const muro = [{
+        min: { x: 2, y: 0, z: -10 }, max: { x: 3, y: 3, z: 10 },
+        albedo: [1, 1, 1], emissive: [0, 0, 0], material: 0, passable: false, edge: false,
+    }];
+    const contra = createHunter({ random: dado, seed });
+    contra.place({ x: 0, y: 0, z: 0 });
+    contra.hear({ x: 10, y: 0, z: 0 });       // justo al otro lado, en el eje +x
+    let dijoQueSeMovia = 0;
+    let seMovioDeVerdad = 0;
+    let previa = { x: 0, z: 0 };
+    for (let t = 0; t < 3; t += 1 / 60) {
+        const r = contra.update(1 / 60, muro, { x: 10, y: 0, z: 0 });
+        if (r.moving) dijoQueSeMovia++;
+        if (Math.abs(contra.position.x - previa.x) > 1e-6
+            || Math.abs(contra.position.z - previa.z) > 1e-6) seMovioDeVerdad++;
+        previa = { x: contra.position.x, z: contra.position.z };
+    }
+    ok("y decir que se mueve significa haberse movido",
+        dijoQueSeMovia <= seMovioDeVerdad,
+        `contra un muro en el eje: dice moverse en ${dijoQueSeMovia} fotogramas `
+        + `y se mueve en ${seMovioDeVerdad}`);
+
     ok("y se rinde cuando llega adonde oyó algo y no hay nadie",
         paciente.target === null,
         "a los 2 s de paciencia suelta el objetivo y se queda quieta");
@@ -2870,6 +2898,111 @@ suite("salas", async () => {
         `tapa el ${figura.cambioPct.toFixed(1)} % de la pantalla puesta a `
         + `${figura.puestaA.toFixed(1)} m, y al quitarla la imagen vuelve a la de antes `
         + `(${figura.derivaPct.toFixed(2)} % de deriva, que es lo que mide si el test mira algo)`);
+
+    // Y que se la vea a oscuras. Sin brillo propio es invisible hasta que la
+    // tenés encima: el haz de la linterna no llega a veinte metros, así que
+    // una figura que sólo refleja luz es una figura que nadie ve venir.
+    //
+    // La colocación va por castRay y no "a tantos metros al frente". Ponerla a
+    // ojo me costó una tarde: a cinco metros en la dirección de la vista había
+    // una pared a cuatro, así que medía cero y lo leí como que el brillo no
+    // se renderizaba. Lo que estaba mal era dónde la puse.
+    const brillo = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        const espera = (ms) => new Promise((r) => setTimeout(r, ms));
+        const antes = { escala: api.scaleIndex, auto: api.autoScale, reb: api.bounces,
+            den: api.denoise, lamps: api.lamps, hold: api.torchHold, caza: api.hunting };
+        api.autoScale = false; api.scaleIndex = 0; api.bounces = 2; api.denoise = 0;
+        api.lamps = false; api.torchHold = true; api.flashing = false;   // linterna APAGADA
+        api.clearFlares(); api.clearBurst();
+
+        const stats = () => {
+            const px = api.readShown();
+            const [w, h] = api.traceSize;
+            let pico = 0;
+            let sobre = 0;
+            const n = w * h;
+            for (let i = 0; i < n * 4; i += 4) {
+                const l = (px[i] + px[i + 1] + px[i + 2]) / 3;
+                if (l > pico) pico = l;
+                if (l > 0.004) sobre++;
+            }
+            return { pico, pct: (100 * sobre) / n };
+        };
+
+        api.hunting = false;
+        api.resetAccumulation();
+        await espera(2200);
+        const vacia = stats();
+
+        api.hunting = true;
+        const p = api.player;
+        const d = p.direction;
+        const nn = Math.hypot(d.x, d.z) || 1;
+        const dir = { x: d.x / nn, y: 0, z: d.z / nn };
+        const ojo = { x: p.position.x, y: p.position.y + p.eyeHeight, z: p.position.z };
+        const golpe = api.castRay(api.world.boxes, ojo, dir, 40);
+        const lejos = (golpe ? golpe.t : 10) * 0.6;
+        api.hunter.place({ x: p.position.x + dir.x * lejos, y: p.position.y, z: p.position.z + dir.z * lejos });
+        await espera(300);
+        api.resetAccumulation();
+        await espera(2200);
+        const conElla = stats();
+
+        api.hunting = antes.caza;
+        api.scaleIndex = antes.escala; api.autoScale = antes.auto; api.bounces = antes.reb;
+        api.denoise = antes.den; api.lamps = antes.lamps; api.torchHold = antes.hold;
+        api.resetAccumulation();
+        return { vacia, conElla, lejos };
+    });
+    ok("y se la ve a oscuras, sin apuntarle con nada",
+        brillo.conElla.pct > 2 && brillo.vacia.pct < 0.5
+        && brillo.conElla.pico > brillo.vacia.pico * 20,
+        `en una sala apagada ocupa el ${brillo.conElla.pct.toFixed(1)} % de la pantalla a `
+        + `${brillo.lejos.toFixed(1)} m (${brillo.vacia.pct.toFixed(2)} % sin ella), con un pico de `
+        + `${brillo.conElla.pico.toFixed(3)} contra ${brillo.vacia.pico.toFixed(4)} del cuarto vacío`);
+
+    // Y la prueba que faltaba desde el principio: el modo ENTERO, en la página
+    // de verdad. Todo lo demás de la figura se probaba con el módulo suelto, y
+    // por eso "nunca apareció" sobrevivió dos rondas de arreglos: cada pieza
+    // estaba bien y el conjunto no llegaba. Esta afirma lo único que le
+    // importa a quien juega — que si te quedás quieto alumbrando, te alcanza.
+    const caceria = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        const espera = (ms) => new Promise((r) => setTimeout(r, ms));
+        const antes = { escala: api.scaleIndex, auto: api.autoScale, reb: api.bounces,
+            den: api.denoise, lamps: api.lamps, hold: api.torchHold };
+        // Fotogramas baratos: lo que se mide es el reloj del juego, no la imagen.
+        api.autoScale = false; api.scaleIndex = 0; api.bounces = 1; api.denoise = 0;
+        api.lamps = false; api.torchHold = true;
+        api.clearFlares(); api.clearBurst();
+
+        api.hunting = true;
+        const p = api.player.position;
+        const q0 = api.hunter.position;
+        const nace = q0 ? Math.hypot(q0.x - p.x, q0.z - p.z) : 0;
+
+        api.flashing = true;          // el botón apretado: le estás diciendo dónde estás
+        let espera_ms = 0;
+        while (!api.caught && espera_ms < 75000) { await espera(500); espera_ms += 500; }
+        const alcanzo = api.caught;
+        const aguanto = api.survived;
+        const oyo = api.hunter.timesHeard;
+
+        api.flashing = false;
+        api.hunting = false;
+        api.scaleIndex = antes.escala; api.autoScale = antes.auto; api.bounces = antes.reb;
+        api.denoise = antes.den; api.lamps = antes.lamps; api.torchHold = antes.hold;
+        api.resetAccumulation();
+        return { nace, alcanzo, aguanto, oyo, espera_ms };
+    });
+    ok("si te quedás quieto alumbrando, te alcanza",
+        caceria.alcanzo && caceria.oyo > 3,
+        caceria.alcanzo
+            ? `nace a ${caceria.nace.toFixed(0)} m, te oye ${caceria.oyo} veces y llega en `
+                + `${caceria.aguanto.toFixed(0)} s de reloj del juego`
+            : `nace a ${caceria.nace.toFixed(0)} m, te oyó ${caceria.oyo} veces y NO llegó en `
+                + `${(caceria.espera_ms / 1000).toFixed(0)} s`);
 
     ok("la ruleta rusa no cambia la imagen a la que converge",
         ruleta.sin.muestras >= 40 && ruleta.con.muestras >= 40 && desvio < 0.02,

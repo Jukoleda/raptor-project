@@ -38,7 +38,7 @@ import {
 import { ATROUS_FRAGMENT, ATROUS_PASSES } from "./denoise.js";
 import { createAutoScale } from "./autoScale.js";
 import { createPhotons, MAX_PHOTONS } from "./photons.js";
-import { createHunter, HUNTER_ALBEDO } from "./hunter.js";
+import { createHunter, HUNTER_ALBEDO, HUNTER_GLOW } from "./hunter.js";
 import { findPath, centreOf } from "./pathfind.js";
 
 const STYLES = `
@@ -338,7 +338,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         for (let dc = -4; dc <= 4; dc++) {
             for (let dr = -4; dr <= 4; dr++) {
                 const lejos = Math.max(Math.abs(dc), Math.abs(dr));
-                if (lejos < 3 || lejos > 4) continue;
+                // Anillo 2-3 y no 3-4. A cuatro celdas nace a casi treinta
+                // metros, que en un edificio a oscuras es fuera del alcance
+                // del haz, fuera del alcance del sonido de los pasos y a medio
+                // minuto de camino. Lo que se veía desde adentro era nada.
+                if (lejos < 2 || lejos > 3) continue;
                 candidatas.push({ c: casa.c + dc, r: casa.r + dr });
             }
         }
@@ -1239,6 +1243,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 uHunterMin: hunterMin,
                 uHunterMax: hunterMax,
                 uHunterAlbedo: HUNTER_ALBEDO,
+                uHunterGlow: hunting && !caught ? HUNTER_GLOW : [0, 0, 0],
                 uHunterCount: hunterCount,
                 uTorchPos: torchAt(right, up),
                 uTorchDir: [forward.x, forward.y, forward.z],
@@ -1350,7 +1355,6 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         // El tamaño real del búfer que se traza, que no es la altura pedida:
         // se recorta al lienzo. Sin esto, leer un píxel concreto del búfer es
         // adivinar, y adivinar mal devuelve undefined en vez de fallar.
-        get traceSize() { return { width: traceWidth(), height: traceHeight() }; },
         get autoScale() { return autoScale; },
         get autoCap() { return TRACE_HEIGHTS[auto.cap]; },
         setScale: (i) => {
@@ -1360,12 +1364,25 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             makeTargets();
             refreshStats();
         },
+        // El tamaño real del búfer, no el pedido. Devuelve [ancho, alto]: hubo
+        // un rato en que había DOS de estos en este mismo objeto, uno
+        // devolviendo un array y otro un {width, height}. JavaScript acepta la
+        // clave repetida sin decir nada y gana la última, así que la mitad de
+        // lo que medía con esto leía undefined y afirmaba cero sobre cero.
         get traceSize() { return [targets[0].width, targets[0].height]; },
         get precision() { return precision; },
         resetAccumulation, toggleSettings, toggleGrid,
         get grid() { return grid; },
         setGrid(cells) { gridCells = cells; rebuildWorld(windowCell); refreshStats(); return grid; },
         get world() { return world; },
+        get seed() { return WORLD_SEED; },
+        cellAt(x, z) { return cellAt(x, z, WORLD_SEED); },
+        route() {
+            const t = hunter.target;
+            if (!t || !hunter.position) return null;
+            return findPath(cellAt(hunter.position.x, hunter.position.z, WORLD_SEED),
+                cellAt(t.x, t.z, WORLD_SEED), WORLD_SEED);
+        },
         get windowCell() { return windowCell; },
         rebuildWorld, WORLD_SEED, WINDOW_RADIUS,
         get torchPower() { return torchPower; },
