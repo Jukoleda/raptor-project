@@ -1559,9 +1559,16 @@ Tres reglas, y ninguna necesita trazar casi nada:
    esquinas de bloque en una ventana— así que no hay forma de que aparezca una
    de pie en mitad del salón. Y como salen de la geometría, no hace falta
    comprobar nada en tiempo de ejecución.
-2. **Alumbrarlas no las borra: tardan medio segundo.** Ese medio segundo es
-   todo el efecto. Es el tiempo justo para que te dé tiempo a verla y no a
-   convencerte de que la viste. Rozarlas con el borde del haz no cuenta.
+2. **Se van en cuanto las mirás** — no en cuanto las alumbrás. Son dos cosas
+   distintas y de las dos la que da miedo es la primera: la barra de los ojos
+   emite, así que se la ve a oscuras, y lo que la echa es que te des la vuelta
+   hacia ella. **0,21 segundos** desde que entra en el centro de tu vista hasta
+   que no está, lo justo para no llegar a enfocarla.
+
+   Y **de reojo aguantan**. El cono es de 26° a cada lado del centro de la
+   pantalla, no el campo de visión entero: con el campo entero no se las vería
+   nunca, porque se irían antes de entrar en cuadro. Esa diferencia es el
+   juego. Medido: a 30° y a 45° aguantan indefinidamente.
 3. **Si te acercás, se van antes de que llegues**, sin aviso y aunque no lleves
    la luz encendida.
 
@@ -1590,8 +1597,24 @@ inclinado.
 El cuerpo es casi negro pero **no negro del todo**: una caja de albedo cero no
 devuelve un solo fotón y se lee como un agujero recortado en la pared, no como
 una persona. Lo único que emite es la barra de los ojos, y no está en la lista
-de luces — se ve a oscuras, pero no ilumina nada. Mirar y alumbrar son dos
-cosas distintas.
+de luces — se ve a oscuras, pero no ilumina nada.
+
+Meterse va **cuatro veces más rápido que salir** (0,13 s contra 0,42). Al mismo
+ritmo, desde que la mirás hasta que no está pasaba medio segundo igual, que es
+exactamente lo que había que quitar.
+
+#### Y cantan
+
+Una langosta no hace un tono: hace un **tren de pulsos**. Frota una pata contra
+el ala y cada diente del raspador da un golpe seco; lo que oís como «zumbido»
+son unos setenta de esos golpes por segundo. El timbre sale del ritmo, no de la
+forma de onda — por eso un seno con vibrato suena a sintetizador y esto suena a
+bicho.
+
+Cada sombra lleva su velocidad de pulso y su tono, porque tres cantos iguales
+se oyen como una sola fuente ancha y tres distintos se oyen como tres cosas. Y
+va en ráfagas: un zumbido continuo se vuelve ruido de fondo en diez segundos y
+deja de significar nada.
 
 #### La trampa que costó 27× de calidad
 

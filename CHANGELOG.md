@@ -4,6 +4,65 @@ Todos los cambios notables de este proyecto se documentan en este archivo.
 
 El formato está basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/).
 
+## [0.22.0] - 2026-12-30
+
+### Cambiado
+- **Una sombra se va en cuanto la mirás**, no cuando la alumbrás. Son dos cosas
+  distintas y de las dos la que da miedo es la primera: la barra de los ojos
+  emite, así que se la ve a oscuras, y lo que la echa es que te des la vuelta
+  hacia ella. **0,21 s** desde que entra en el centro de tu vista hasta que no
+  está — lo justo para que no llegues a enfocarla.
+  - **De reojo aguanta.** El cono es de 26° a cada lado del centro, no el campo
+    de visión entero: con el campo entero no se la vería nunca, porque se iría
+    antes de entrar en cuadro. Medido: a 30° y a 45° aguanta indefinidamente.
+  - Y meterse va cuatro veces más rápido que salir (0,13 s contra 0,42). Al
+    mismo ritmo, desde que la mirás hasta que no está pasaba medio segundo
+    igual, que es exactamente lo que había que quitar.
+- El modo pasa a llamarse «Solo / Con sombras» en el selector, y cambiarlo ya
+  **no te borra la partida**.
+
+### Añadido
+- **Cada sombra canta**, como una langosta. Una langosta no hace un tono: hace
+  un tren de ~70 pulsos por segundo, cada uno un diente del raspador contra el
+  ala. El timbre sale del ritmo de los pulsos, no de la forma de onda — por eso
+  un seno con vibrato suena a sintetizador y esto suena a bicho. Cada una lleva
+  su velocidad de pulso y su tono: tres iguales se oyen como una sola fuente
+  ancha. Y va en ráfagas, porque un zumbido continuo se vuelve ruido de fondo
+  en diez segundos.
+- **Tus pasos.** Se disparan por **distancia recorrida** y no por tiempo, así
+  que el ritmo sale solo de lo rápido que vayas y empujar contra una pared no
+  suena: medido, una pisada cada 1,01 m andando, y 0 pisadas en dos segundos y
+  medio contra un tabique.
+- Dos deslizadores en Ajustes: «Canto de las sombras» y «Tus pasos».
+
+### Arreglado
+- **Ganar y hacer clic no reiniciaba.** Mostrar el cartel dejaba el ratón
+  capturado por el lienzo, así que el clic iba al lienzo y no al cartel: había
+  que apretar Escape primero. Ahora el cartel suelta el ratón al salir, y el
+  clic que reinicia lo vuelve a capturar.
+- **En la partida nueva no se podían tocar los interruptores**, y la `E` tiraba
+  una bengala. Reiniciar olvidaba las sombras y nada más: la partida siguiente
+  arrancaba con `won` puesto y las seis salas encendidas, pulsar una llave
+  devolvía `false`, y la `E` caía al `else`. Visto desde dentro parecía un
+  problema de los interruptores y no tenía nada que ver con ellos.
+- **Una sombra se puede clavar para medirla** (`place(..., { pin: true })`). Lo
+  que define a estas cosas es que se van cuando las mirás, así que toda prueba
+  que intente fotografiarla fotografiaba una sala vacía y concluía que no
+  estaba en la escena. Con el clavo, el pico de los ojos a 10,2 m en una sala
+  apagada mide **13 351×** el del cuarto vacío.
+- **La pantalla de entrada describía al bicho que se quitó dos versiones
+  antes** — «algo te busca por el ruido de tu luz», «vas a oírla irse» — y lo
+  que había debajo decía que las sombras «se van si les das con la luz», que ya
+  tampoco era verdad. Se quedó porque nadie lee la pantalla de entrada de su
+  propio juego: se la salta a ciegas desde la segunda vez. Hay una prueba que
+  busca esas frases.
+- **Dos suites de pruebas no se ejecutaban nunca.** Estaban declaradas después
+  del bucle que las ejecuta: se registraban, nadie las llamaba, y el resumen
+  decía «todo en verde» sin haberlas mirado. Una de ellas era la del relieve y
+  las llaves, añadida la versión anterior. Ahora declarar una suite tarde lanza
+  un error con el motivo. Un test que no corre es peor que no tenerlo, porque
+  además dice que sí.
+
 ## [0.21.1] - 2026-12-30
 
 Repaso de limpieza. No cambia nada de lo que se ve: la imagen sale idéntica a
