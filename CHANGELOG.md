@@ -4,6 +4,30 @@ Todos los cambios notables de este proyecto se documentan en este archivo.
 
 El formato está basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/).
 
+## [0.17.0] - 2026-12-30
+
+### Arreglado
+- **La figura nunca aparecía.** Caminaba derecho hacia donde te oyó y resbalaba
+  contra lo que chocara, que alcanza para rodear una esquina y no para cruzar
+  una puerta: para pasar una puerta casi siempre hay que alejarse primero del
+  objetivo. Medido antes de tocar nada: de cuarenta persecuciones con la luz
+  encendida noventa segundos seguidos llegaban **cero**, y doce no se movían
+  del sitio. Ahora llegan 43 de 53, con una mediana de 23 s.
+- **El borde de la ventana la dejaba encerrada afuera.** La pared que cierra lo
+  que está cargado está ahí para que no se vea el vacío, y no tiene puerta
+  porque no es nada. Quien camina ahora la cruza; quien mira la sigue viendo.
+- **Nacía dentro de un prop.** El generador pone bloques de hasta metro y medio
+  en algunas salas, y el centro de una celda a veces es exactamente ese bloque.
+  Nacer y caminar preguntaban cosas distintas; ahora preguntan la misma.
+- El alcance del oído sube de 34 a 48 m.
+
+### Añadido
+- `salas/pathfind.js`: cómo se va de una sala a otra. No mira ni una caja — sale
+  de las mismas dos preguntas con las que el edificio se construye a sí mismo:
+  dos celdas vecinas están abiertas si son la misma sala, y si no, si hay
+  puerta. Por eso funciona igual dentro de lo que está cargado que fuera, que
+  es justo donde la figura pasa media persecución.
+
 ## [0.16.0] - 2026-12-29
 
 ### Añadido
