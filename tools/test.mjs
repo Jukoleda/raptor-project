@@ -2506,6 +2506,12 @@ suite("salas", async () => {
         api.bounces = 3;
         api.debug = 0;
         api.player.pitch = -4;
+        // Sin la figura: esto mide lo que cuesta una muestra de luz, y la
+        // figura son tres cajas más por rayo en los dos lados de la
+        // comparación — un costo fijo que achica la proporción y la vuelve
+        // sobre otra cosa.
+        const cazandoAntes = api.hunting;
+        api.hunting = false;
         const medir = async (k) => {
             api.setLightSamples(k);
             const hasta = Date.now() + 60000;
@@ -2525,6 +2531,7 @@ suite("salas", async () => {
         const varias = await medir(4);
         api.setLightSamples(null);
         api.lamps = false;
+        api.hunting = cazandoAntes;
         return { una, varias };
     });
     const sesgo = Math.abs(luces.una.media - luces.varias.media) / luces.varias.media;
@@ -2983,8 +2990,15 @@ suite("salas", async () => {
         const nace = q0 ? Math.hypot(q0.x - p.x, q0.z - p.z) : 0;
 
         api.flashing = true;          // el botón apretado: le estás diciendo dónde estás
+        // Esperar en SEGUNDOS DE JUEGO y no de reloj. Con el rasterizador por
+        // software un segundo de pared son dos fotogramas, y dt va con tope de
+        // 0,05: setenta y cinco segundos de reloj pueden ser siete de juego, y
+        // entonces lo que se mide es la velocidad del emulador.
         let espera_ms = 0;
-        while (!api.caught && espera_ms < 75000) { await espera(500); espera_ms += 500; }
+        while (!api.caught && api.survived < 60 && espera_ms < 240000) {
+            await espera(500);
+            espera_ms += 500;
+        }
         const alcanzo = api.caught;
         const aguanto = api.survived;
         const oyo = api.hunter.timesHeard;
@@ -3413,39 +3427,208 @@ suite("salas", async () => {
         costs.con < costs.sin / 3,
         `${costs.sin.toFixed(0)} sin rejilla contra ${costs.con.toFixed(0)} con ella (${(costs.sin / costs.con).toFixed(1)}×)`);
 
+    // La cacería arranca encendida. Estuvo tres rondas apagada detrás del
+    // engranaje, en un desplegable, y las tres veces el informe fue «nunca
+    // apareció»: en un teléfono nadie abre un panel de ajustes a buscar un
+    // modo que no sabe que existe. Un juego que hay que encender es una
+    // opción, no un juego.
+    //
+    // En una página RECIÉN ABIERTA, porque de eso habla. Preguntándoselo a
+    // esta, que lleva cuarenta pruebas encima, la respuesta es sobre el estado
+    // en que la dejó la última.
+    const recien = await open("salas.html");
+    await recien.page.waitForFunction(() => !!window.raptorSalas, { timeout: 60000 });
+    const arranque = await recien.page.evaluate(() => {
+        const api = window.raptorSalas;
+        const p = api.player.position;
+        const q = api.hunter.position;
+        return {
+            cazando: api.hunting,
+            cajas: api.hunterBoxCount,
+            naceA: q ? Math.hypot(q.x - p.x, q.z - p.z) : 0,
+        };
+    });
+    await recien.page.close();
+    ok("la cacería empieza encendida, sin tocar ningún ajuste",
+        arranque.cazando && arranque.cajas === 3 && arranque.naceA > 8 && arranque.naceA < 30,
+        `al cargar ya está cazando, con sus tres cajas en la escena, naciendo a `
+        + `${arranque.naceA.toFixed(0)} m`);
+
+    // Una bengala es un emisor de área, y su tamaño decide a la vez lo que
+    // alumbra y lo ruidosa que es. A diez centímetros la estimación de luz
+    // directa es casi un rayo apuntando a un punto, y la imagen salía con más
+    // ruido que dibujo. Eso es lo que se veía como borrón: no es desenfoque,
+    // es ruido tapado por el filtro.
+    //
+    // Se mide el ruido CONTRA EL BRILLO DE LOS MISMOS PÍXELES. Promediando el
+    // brillo sobre toda la pantalla y la aspereza sólo sobre lo iluminado, un
+    // encuadre con mucho negro hunde el cociente y lo que se mide es hacia
+    // dónde miraba la cámara cuando le tocó el turno a esta prueba.
+    const bengala = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        const espera = (ms) => new Promise((r) => setTimeout(r, ms));
+        const antes = { escala: api.scaleIndex, auto: api.autoScale, reb: api.bounces,
+            den: api.denoise, lamps: api.lamps, caza: api.hunting,
+            tope: api.maxSamples, yaw: api.player.yaw, pitch: api.player.pitch };
+        api.autoScale = false; api.scaleIndex = 0; api.bounces = 2; api.denoise = 0;
+        api.lamps = false; api.torchHold = true; api.flashing = false;
+        api.hunting = false; api.clearBurst(); api.clearFlares();
+        api.debug = 0;
+        // Otra prueba de esta misma página deja el tope de muestras en uno, y
+        // con un tope de uno no se acumula nada: medir el ruido sobre una sola
+        // muestra es medir el tope, no la bengala.
+        api.maxSamples = Infinity;
+
+        // Mirando a una pared que esté a tiro, como quien tira una bengala.
+        const p = api.player;
+        p.pitch = 0;
+        let elegido = p.yaw;
+        for (let a = 0; a < 360; a += 15) {
+            const rad = (a * Math.PI) / 180;
+            const dir = { x: Math.sin(rad), y: 0, z: Math.cos(rad) };
+            const ojo = { x: p.position.x, y: p.position.y + p.eyeHeight, z: p.position.z };
+            const golpe = api.castRay(api.world.boxes, ojo, dir, 30);
+            const t = golpe ? golpe.t : 30;
+            if (t > 2 && t < 7) { elegido = a; break; }
+        }
+        p.yaw = elegido;
+
+        const mide = () => {
+            const px = api.readShown();
+            const [w, h] = api.traceSize;
+            let luz = 0;
+            let aspereza = 0;
+            let pares = 0;
+            const total = (w - 2) * (h - 2);
+            for (let y = 1; y < h - 1; y++) {
+                for (let x = 1; x < w - 1; x++) {
+                    const k = (y * w + x) * 4;
+                    const k2 = (y * w + x + 1) * 4;
+                    const l = (px[k] + px[k + 1] + px[k + 2]) / 3;
+                    const l2 = (px[k2] + px[k2 + 1] + px[k2 + 2]) / 3;
+                    if (l > 0.004 || l2 > 0.004) {
+                        luz += (l + l2) / 2;
+                        aspereza += Math.abs(l - l2);
+                        pares++;
+                    }
+                }
+            }
+            return {
+                iluminadoPct: (100 * pares) / total,
+                brillo: pares > 0 ? luz / pares : 0,
+                aspereza: pares > 0 ? aspereza / pares : 0,
+            };
+        };
+
+        api.resetAccumulation();
+        await espera(1600);
+        const aOscuras = mide();
+
+        api.fireFlare();
+        await espera(400);
+        api.resetAccumulation();
+        await espera(3000);
+        const conBengala = mide();
+        const cuantas = api.flares.length;
+
+        api.clearFlares();
+        api.maxSamples = antes.tope;
+        api.hunting = antes.caza;
+        api.scaleIndex = antes.escala; api.autoScale = antes.auto; api.bounces = antes.reb;
+        api.denoise = antes.den; api.lamps = antes.lamps;
+        api.player.yaw = antes.yaw; api.player.pitch = antes.pitch;
+        api.resetAccumulation();
+        return { aOscuras, conBengala, cuantas };
+    });
+    const ruidoSobreLuz = bengala.conBengala.aspereza / Math.max(1e-6, bengala.conBengala.brillo);
+    ok("una bengala alumbra bastante más de lo que ensucia",
+        bengala.cuantas === 1
+        && bengala.aOscuras.iluminadoPct < 1
+        && bengala.conBengala.iluminadoPct > 20
+        && ruidoSobreLuz < 0.6,
+        `una sola bengala ilumina el ${bengala.conBengala.iluminadoPct.toFixed(0)} % de la `
+        + `pantalla (${bengala.aOscuras.iluminadoPct.toFixed(1)} % a oscuras) con un brillo de `
+        + `${bengala.conBengala.brillo.toFixed(4)} y una aspereza de `
+        + `${bengala.conBengala.aspereza.toFixed(4)} sobre los mismos píxeles — `
+        + `${ruidoSobreLuz.toFixed(2)} veces el brillo`);
+
     ok("salas: sin errores", errors.length === 0, errors.join(" | "));
     await page.close();
 
-    // --- Los dos sticks, en un teléfono ---
+    // --- Las dos mitades, en un teléfono ---
     // Cuatro botones de flecha pueden decir "adelante" pero no "adelante y un
-    // poco a la izquierda", y no pueden decir a qué velocidad.
+    // poco a la izquierda", y no pueden decir a qué velocidad. Y un disco
+    // clavado en una esquina hay que encontrarlo antes de moverse, que a
+    // oscuras es mirarte el pulgar en vez de mirar la sala: cada mitad de la
+    // pantalla es su propio stick y el centro queda donde pongas el dedo.
     const phone = await open("salas.html", devices["iPhone 12"]);
     await phone.page.waitForFunction(() => !!window.raptorSalas, { timeout: 25000 });
     await phone.page.evaluate(() => { window.raptorSalas.setScale(0); window.raptorSalas.bounces = 1; });
     await phone.page.waitForTimeout(800);
 
-    const placed = await phone.page.evaluate(() => {
+    const mitades = await phone.page.evaluate(() => {
         const stage = document.querySelector("#stage").getBoundingClientRect();
-        return [...document.querySelectorAll(".stick")].map((node) => {
+        const zonas = [...document.querySelectorAll(".zone")].map((node) => {
             const box = node.getBoundingClientRect();
-            const cap = node.querySelector(".cap");
             return {
+                lado: node.classList.contains("left") ? "izq" : "der",
                 visible: getComputedStyle(node).display !== "none",
                 dentro: box.left >= stage.left - 1 && box.right <= stage.right + 1
                     && box.bottom <= stage.bottom + 1 && box.top >= stage.top - 1,
-                // La etiqueta va encima del disco: debajo se cae de la pantalla.
-                capDentro: !cap || cap.getBoundingClientRect().top >= stage.top - 1,
+                anchoPct: (100 * box.width) / stage.width,
+                left: box.left, right: box.right, top: box.top,
             };
         });
+        // Y lo que de verdad rompe un juego táctil: que la zona se trague los
+        // botones. Un pulgar que apunta a BENGALA no quiere además girar.
+        const tapables = [...document.querySelectorAll(".tbtn")].map((b) => {
+            const r = b.getBoundingClientRect();
+            const encima = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            return { texto: b.textContent, suyo: b.contains(encima) || encima === b };
+        });
+        // Los de arriba —engranaje, pantalla completa— tienen que seguir
+        // recibiendo el toque ellos. Sólo los visibles: uno oculto tiene un
+        // rectángulo de cero en el origen, y preguntar quién está en (0,0)
+        // devuelve cualquier cosa y hace fallar una prueba que no miró nada.
+        const gearSuyo = [...document.querySelectorAll("button")]
+            .filter((b) => {
+                const r = b.getBoundingClientRect();
+                return r.width > 8 && r.height > 8 && getComputedStyle(b).display !== "none";
+            })
+            .every((b) => {
+                const r = b.getBoundingClientRect();
+                const encima = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                return b.contains(encima) || encima === b;
+            });
+        return { zonas, tapables, gearSuyo, stageTop: stage.top };
     });
-    ok("en el teléfono hay dos sticks y caben en pantalla",
-        placed.length === 2 && placed.every((p) => p.visible && p.dentro && p.capDentro),
-        JSON.stringify(placed));
+    const izq = mitades.zonas.find((z) => z.lado === "izq");
+    const der = mitades.zonas.find((z) => z.lado === "der");
+    ok("en el teléfono cada mitad de la pantalla es su propio stick",
+        mitades.zonas.length === 2
+        && mitades.zonas.every((z) => z.visible && z.dentro)
+        && Math.abs(izq.anchoPct - 50) < 2 && Math.abs(der.anchoPct - 50) < 2
+        && Math.abs(izq.right - der.left) < 2,
+        `dos zonas de ${izq.anchoPct.toFixed(0)} % y ${der.anchoPct.toFixed(0)} % que se tocan `
+        + `en el medio, dentro del lienzo, y empiezan ${(izq.top - mitades.stageTop).toFixed(0)} px `
+        + `por debajo del borde para dejar libre la fila de datos`);
 
+    ok("y los botones siguen por encima de las zonas",
+        mitades.tapables.length >= 3 && mitades.tapables.every((b) => b.suyo) && mitades.gearSuyo,
+        `${mitades.tapables.length} botones (${mitades.tapables.map((b) => b.texto).join(", ")}) `
+        + `reciben el toque ellos y no la zona de debajo`);
+
+
+    // Arrastra dentro de una mitad. Ya no hay un disco al que apuntar: se
+    // toca donde sea de la zona y el centro queda ahí, así que la prueba
+    // empieza en el medio de la mitad, que es donde caería un pulgar.
     const dragStick = async (selector, dx, dy) => {
         const box = await phone.page.locator(selector).boundingBox();
-        const cx = box.x + box.width / 2;
-        const cy = box.y + box.height / 2;
+        // Al tercio de ancho y al tercio de alto, no en el centro: en la mitad
+        // derecha el centro es la columna de botones, que recibe el toque ella
+        // —como debe— y entonces lo que se mide es el botón y no la zona.
+        const cx = box.x + box.width / 3;
+        const cy = box.y + box.height / 3;
         await phone.page.mouse.move(cx, cy);
         await phone.page.mouse.down();
         await phone.page.mouse.move(cx + dx, cy + dy, { steps: 4 });
@@ -3463,13 +3646,13 @@ suite("salas", async () => {
     const start = await phone.page.evaluate(() => ({
         yaw: window.raptorSalas.player.yaw, pos: { ...window.raptorSalas.player.position },
     }));
-    const looked = await dragStick(".stick.right", 44, 0);
-    ok("el stick derecho gira la cámara",
+    const looked = await dragStick(".zone.right", 44, 0);
+    ok("la mitad derecha gira la cámara",
         Math.abs(looked.yaw - start.yaw) > 10 && looked.look.x > 0.5,
         JSON.stringify({ antes: start.yaw, despues: looked.yaw, x: looked.look.x }));
 
-    const walked = await dragStick(".stick.left", 0, -44);
-    ok("el izquierdo camina",
+    const walked = await dragStick(".zone.left", 0, -44);
+    ok("la mitad izquierda camina",
         Math.hypot(walked.pos.x - start.pos.x, walked.pos.z - start.pos.z) > 0.3 && walked.move.y < -0.5,
         JSON.stringify({ antes: start.pos, despues: walked.pos, y: walked.move.y }));
 
@@ -3546,6 +3729,137 @@ suite("primera persona", async () => {
 });
 
 // --- Phone ---------------------------------------------------------------
+
+suite("sticks de media pantalla", async () => {
+    const { page, context } = await open("salas.html", devices["Pixel 7"]);
+    await page.waitForFunction(() => window.raptorSalas, null, { timeout: 60000 });
+    await page.evaluate(() => {
+        const a = window.raptorSalas;
+        a.autoScale = false; a.scaleIndex = 0; a.bounces = 1; a.denoise = 0; a.hunting = false;
+    });
+    const vp = page.viewportSize();
+
+    // Lo que hace que un stick sin sitio valga la pena: que el centro quede
+    // donde pusiste el dedo. Un disco clavado en una esquina hay que
+    // encontrarlo antes de moverse, y a oscuras eso es mirarte el pulgar.
+    const anclaje = await page.evaluate(({ w, h }) => {
+        const zona = document.querySelector(".zone.left");
+        const disco = zona.querySelector(".float");
+        const puntos = [[0.08, 0.30], [0.40, 0.75], [0.22, 0.55]];
+        const vistos = [];
+        for (const [fx, fy] of puntos) {
+            const x = Math.round(w * fx);
+            const y = Math.round(h * fy);
+            const ev = (type) => zona.dispatchEvent(new PointerEvent(type, {
+                pointerId: 9, clientX: x, clientY: y, bubbles: true, cancelable: true }));
+            ev("pointerdown");
+            const r = zona.getBoundingClientRect();
+            vistos.push({
+                pedido: [x, y],
+                puesto: [Math.round(parseFloat(disco.style.left) + r.left),
+                    Math.round(parseFloat(disco.style.top) + r.top)],
+                visible: zona.classList.contains("on"),
+            });
+            ev("pointerup");
+        }
+        return { vistos, ocultoAlSoltar: !zona.classList.contains("on") };
+    }, { w: vp.width, h: vp.height });
+    const desvios = anclaje.vistos.map((v) => Math.hypot(v.pedido[0] - v.puesto[0], v.pedido[1] - v.puesto[1]));
+    ok("el stick se ancla donde pongas el dedo, en cualquier parte de su mitad",
+        desvios.every((d) => d < 2) && anclaje.vistos.every((v) => v.visible) && anclaje.ocultoAlSoltar,
+        `tres toques repartidos por la mitad izquierda, el centro cae a menos de `
+        + `${Math.max(...desvios).toFixed(1)} px de cada uno, y al soltar desaparece`);
+
+    // Y que la mitad derecha sea suya: un pulgar en la derecha no mueve.
+    const separadas = await page.evaluate(({ w, h }) => {
+        const api = window.raptorSalas;
+        const der = document.querySelector(".zone.right");
+        const antes = { x: api.player.position.x, z: api.player.position.z, yaw: api.player.yaw };
+        const x = Math.round(w * 0.8);
+        const y = Math.round(h * 0.5);
+        const ev = (type, dx = 0) => der.dispatchEvent(new PointerEvent(type, {
+            pointerId: 11, clientX: x + dx, clientY: y, bubbles: true, cancelable: true }));
+        ev("pointerdown");
+        ev("pointermove", 60);
+        return new Promise((res) => setTimeout(() => {
+            ev("pointerup");
+            res({
+                giro: Math.abs(api.player.yaw - antes.yaw),
+                anduvo: Math.hypot(api.player.position.x - antes.x, api.player.position.z - antes.z),
+            });
+        }, 700));
+    }, { w: vp.width, h: vp.height });
+    ok("y la mitad derecha mira sin caminar",
+        separadas.giro > 1 && separadas.anduvo < 0.05,
+        `arrastrando a la derecha gira ${separadas.giro.toFixed(0)}° y camina `
+        + `${separadas.anduvo.toFixed(3)} m`);
+
+    // Dos toques y arrastrás: corrés. En un teléfono no hay ninguna tecla que
+    // apretar a la vez, así que el aviso tiene que ser el gesto.
+    //
+    // Las dos carreras salen del MISMO sitio y en la MISMA dirección, elegida
+    // porque hay diez metros libres delante. Sin eso lo que se mide es dónde
+    // está la pared: midiendo a ojo me daba 2,34 m caminando contra 2,25 m
+    // corriendo, que no es que no corra — es que las dos chocaban.
+    const correr = await page.evaluate(({ w, h }) => {
+        const api = window.raptorSalas;
+        const zona = document.querySelector(".zone.left");
+        const x = Math.round(w * 0.25);
+        const y = Math.round(h * 0.45);
+        const espera = (ms) => new Promise((r) => setTimeout(r, ms));
+
+        // Un rumbo con sitio: se prueban vueltas enteras y se queda el que más
+        // despejado esté.
+        const p = api.player;
+        const casa = { x: p.position.x, y: p.position.y, z: p.position.z };
+        let mejorYaw = p.yaw;
+        let mejorT = 0;
+        for (let a = 0; a < 360; a += 15) {
+            const rad = (a * Math.PI) / 180;
+            const dir = { x: Math.sin(rad), y: 0, z: Math.cos(rad) };
+            const ojo = { x: casa.x, y: casa.y + p.eyeHeight, z: casa.z };
+            const golpe = api.castRay(api.world.boxes, ojo, dir, 20);
+            const t = golpe ? golpe.t : 20;
+            if (t > mejorT) { mejorT = t; mejorYaw = a; }
+        }
+
+        const tirar = async (id, doble) => {
+            p.position.x = casa.x; p.position.z = casa.z;
+            p.yaw = mejorYaw;
+            const ev = (type, dy = 0) => zona.dispatchEvent(new PointerEvent(type, {
+                pointerId: id, clientX: x, clientY: y + dy, bubbles: true, cancelable: true }));
+            if (doble) { ev("pointerdown"); await espera(70); ev("pointerup"); await espera(70); }
+            ev("pointerdown");
+            const marcado = zona.classList.contains("boost");
+            const antes = { x: p.position.x, z: p.position.z };
+            ev("pointermove", -70);
+            await espera(800);
+            const d = Math.hypot(p.position.x - antes.x, p.position.z - antes.z);
+            ev("pointerup", -70);
+            await espera(250);
+            return { d, marcado };
+        };
+
+        return (async () => {
+            const uno = await tirar(31, false);
+            const dos = await tirar(33, true);
+            return {
+                caminando: uno.d, corriendo: dos.d,
+                marcado: dos.marcado, marcadoDeMas: uno.marcado,
+                sueltoDespues: !zona.classList.contains("boost"),
+                despejado: mejorT,
+            };
+        })();
+    }, { w: vp.width, h: vp.height });
+    ok("y dos toques seguidos antes de arrastrar hacen correr",
+        correr.marcado && !correr.marcadoDeMas && correr.sueltoDespues
+        && correr.corriendo > correr.caminando * 1.25,
+        `con ${correr.despejado.toFixed(0)} m libres delante, un toque recorre `
+        + `${correr.caminando.toFixed(2)} m y dos ${correr.corriendo.toFixed(2)} m en el mismo `
+        + `rato, un toque solo no marca carrera, y al soltar el dedo deja de correr`);
+
+    await context.close();
+});
 
 suite("mobile", async () => {
     for (const file of ["dyno.html", "drive.html", "sprites.html", "bosque.html", "muro.html"]) {
