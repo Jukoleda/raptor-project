@@ -1578,41 +1578,66 @@ Tres cosas que sólo aparecieron midiendo:
   función. Preguntar una cosa al nacer y otra al moverse es exactamente cómo se
   nace dentro de una pared y no se sale nunca.
 
-### El modo «Te caza»
+### Gente sombra
 
-El edificio ya estaba a oscuras y ya tenías pulsos de luz. Lo que faltaba para
-que eso fuera un juego no era un monstruo: era que **la luz costara algo**. Sin
-costo, la oscuridad es una molestia; con costo, cada vez que apretás el botón
-estás eligiendo entre ver y que te vean, y ésa es la decisión entera.
+Lo que había aquí era un perseguidor: te oía, venía y te alcanzaba. Funcionaba,
+y jugarlo dejó claro que el miedo no estaba ahí. Lo que asusta de un pasillo a
+oscuras no es que algo corra hacia vos. Es la sensación de que algo se quedó
+mirándote desde el marco de la puerta, y de que ya no está cuando volvés a
+mirar.
 
-Lo que hay en la oscuridad no te ve. Oye la luz. Toda la luz que hacés pasa por
-una sola función, así que la regla no tiene casos especiales: la linterna
-encendida le repite dónde estás cada 0,4 s, una ráfaga se lo dice una vez desde
-donde la tiraste, y una bengala **sigue sonando donde cayó** — lo que la
-convierte en un señuelo sin que nadie lo programara como tal. Es la única forma
-que hay de mentirle.
+Así que éstas no persiguen y **nunca te tocan**. No hay forma de perder. La
+tensión no es el riesgo: es que no se puede comprobar nada.
 
-Lo que oye no es exacto, y ahí está el juego. El error crece con la distancia:
-0,16 m a tres metros contra 1,66 m a treinta. De cerca sabe dónde estás; de
-lejos sabe por dónde. Por eso conviene alumbrar lejos y rápido en vez de poco y
-a menudo, y por eso quedarse quieto escuchando es una jugada y no una pausa.
+Tres reglas, y ninguna necesita trazar casi nada:
 
-Los pasos no dicen dónde está. Decirlo sería quitar el juego. Dicen cuánto se
-acercó, que es lo que vos sabrías: más fuerte y más a menudo. Son medio segundo
-de ruido con una envolvente, generados en el momento sin cargar nada; lo que
-los hace sonar a paso y no a pitido es que el tono cae de 96 a 42 Hz mientras
-suena.
+1. **Sólo salen donde el edificio tiene un borde del que asomarse.** Los apunta
+   `buildWindow` mientras construye la geometría —46 marcos de puerta y 56
+   esquinas de bloque en una ventana— así que no hay forma de que aparezca una
+   de pie en mitad del salón. Y como salen de la geometría, no hace falta
+   comprobar nada en tiempo de ejecución.
+2. **Alumbrarlas no las borra: tardan medio segundo.** Ese medio segundo es
+   todo el efecto. Es el tiempo justo para que te dé tiempo a verla y no a
+   convencerte de que la viste. Rozarlas con el borde del haz no cuenta.
+3. **Si te acercás, se van antes de que llegues**, sin aviso y aunque no lleves
+   la luz encendida.
 
-Va más lenta que vos a propósito —1,55 m/s contra tus 2,6— así que siempre se
-le puede sacar ventaja caminando y nunca perderla quedándote quieto.
+Y hubo una cuarta que no estaba y hacía falta: **se van solas al rato**. Sin
+eso salían una vez y se quedaban ahí para siempre, porque lo único que las
+echaba era la luz o acercarte. Medido: **tres apariciones en dos minutos
+enteros**. Una sombra que no se va deja de ser una sombra y pasa a ser un
+mueble. Con un plazo de 7 a 17 segundos son **23 apariciones** en los mismos dos
+minutos, entre 7,5 y 16 m, y girando despacio tenés una en el campo de visión
+**la mitad del tiempo**.
 
-**Y va por uniformes, no por la escena.** Son tres cajas y un test de caja más
-por rayo; meterla en la textura de la escena obligaría a rehacer textura,
-rejilla y empaquetado en cada fotograma para mover tres cajas. Eso trajo una
-trampa que sí caí: empaquetar sólo cuando da un paso deja la figura invisible
-para el trazador si cualquier otra cosa la mueve, y a oscuras eso no se nota
-nunca. Ahora se empaqueta siempre — son dieciocho números — y lo condicional es
-sólo tirar lo acumulado, que es lo que de verdad cuesta.
+#### Asomarse e irse son el mismo gesto
+
+Un trazador de caminos no tiene transparencia: no hay forma de desvanecer una
+figura. Pero tampoco hace falta. El cuerpo vive **detrás** del borde y sale 58
+cm hacia adelante al asomarse, así que irse es meterse otra vez — y lo que la
+oculta es la misma pared de la que salió, que es exactamente lo que haría
+alguien escondido en un marco.
+
+La inclinación va por el mismo camino. Una caja alineada a los ejes no puede
+girar, así que son **tres cajas escalonadas**: los pies atrás, el torso 24 cm
+por delante, y la barra de los ojos un poco más. A la escala de una figura
+entrevista medio segundo a doce metros, ese escalón se lee como alguien
+inclinado.
+
+El cuerpo es casi negro pero **no negro del todo**: una caja de albedo cero no
+devuelve un solo fotón y se lee como un agujero recortado en la pared, no como
+una persona. Lo único que emite es la barra de los ojos, y no está en la lista
+de luces — se ve a oscuras, pero no ilumina nada. Mirar y alumbrar son dos
+cosas distintas.
+
+#### La trampa que costó 27× de calidad
+
+La imagen no acumulaba con una presencia delante. Ocho segundos quieto daban
+**siete muestras**, y el juego entero se veía a través del ruido.
+
+Es geometría que se mueve, así que hay que tirar lo acumulado — pero yo lo
+tiraba cuando *había* una, no cuando se *movía*. Una asomada del todo y quieta
+es geometría estática. Distinguir las dos cosas: **7 muestras → 190**.
 
 ### La ruleta rusa
 

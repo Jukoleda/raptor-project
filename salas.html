@@ -6,7 +6,7 @@
     <title>Las Salas — trazado de rayos en tiempo real</title>
     <!--
         GENERATED FILE — do not edit by hand.
-        Source: components/render/projection.js, components/render/screen.js, components/camera.js, components/raptorEngine.js, components/ui/dom.js, components/ui/fullscreen.js, components/ui/loadingScreen.js, components/scenes/sceneManager.js, components/input/keyboard.js, components/input/touchpad.js, components/render/texture.js, components/assets/assets.js, components/audio/mixer.js, components/math/angles.js, components/render3d/camera3d.js, components/app.js, components/ui/index.js, components/render/renderTarget.js, components/render/screenPass.js, components/controls/firstPerson.js, salas/world.js, salas/grid.js, salas/tracer.js, salas/denoise.js, salas/autoScale.js, salas/photons.js, salas/pathfind.js, salas/hunter.js, salas/main.js + vendor/gl-matrix-min.js
+        Source: components/render/projection.js, components/render/screen.js, components/camera.js, components/raptorEngine.js, components/ui/dom.js, components/ui/fullscreen.js, components/ui/loadingScreen.js, components/scenes/sceneManager.js, components/input/keyboard.js, components/input/touchpad.js, components/render/texture.js, components/assets/assets.js, components/audio/mixer.js, components/math/angles.js, components/render3d/camera3d.js, components/app.js, components/ui/index.js, components/render/renderTarget.js, components/render/screenPass.js, components/controls/firstPerson.js, salas/world.js, salas/grid.js, salas/tracer.js, salas/denoise.js, salas/autoScale.js, salas/photons.js, salas/shades.js, salas/main.js + vendor/gl-matrix-min.js
         Regenerate with: node tools/build.mjs
         This file is fully self-contained: open it directly in any browser.
     -->
@@ -3629,6 +3629,8 @@ const SWITCH_PLATE = [0.72, 0.74, 0.70];
 // Hasta donde llega el brazo. Generoso a proposito: pelearse con un radio de
 // interaccion no es la clase de dificultad que este juego quiere tener.
 const SWITCH_REACH = 1.9;
+// Cuanto se mete el cuerpo desde la jamba hacia el hueco.
+const JAMB_IN = 0.3;
 
 // Lo que da una lampara de techo.
 //
@@ -3792,7 +3794,7 @@ const box = (min, max, { albedo = FLOOR_COLOR, emissive = [0, 0, 0], material = 
     albedo, emissive, material, passable, edge,
 });
 
-function wallRun(out, { axis, centre, from, to, height, albedo, material, doorway, edge = false }) {
+function wallRun(out, { axis, centre, from, to, height, albedo, material, doorway, edge = false }, perches = null) {
     const half = WALL / 2;
     const push = (a0, a1, y0, y1) => {
         if (a1 - a0 < 1e-4 || y1 - y0 < 1e-4) return;
@@ -3805,6 +3807,16 @@ function wallRun(out, { axis, centre, from, to, height, albedo, material, doorwa
     push(from, mid - DOOR_WIDTH / 2, 0, height);
     push(mid + DOOR_WIDTH / 2, to, 0, height);
     push(mid - DOOR_WIDTH / 2, mid + DOOR_WIDTH / 2, DOOR_HEIGHT, height);
+
+    // Los dos lados del marco. Es donde se queda algo que te mira: pegado a la
+    // jamba, medio cuerpo dentro de la otra sala. Lo apunta quien abre el
+    // hueco porque es el unico sitio del codigo que sabe donde quedo.
+    if (perches) {
+        for (const lado of [-1, 1]) {
+            const a = mid + lado * (DOOR_WIDTH / 2 - JAMB_IN);
+            perches.push(axis === "x" ? { x: centre, z: a, kind: "puerta" } : { x: a, z: centre, kind: "puerta" });
+        }
+    }
 }
 
 // --- The window -----------------------------------------------------------
@@ -3822,6 +3834,10 @@ function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lamps = tr
     const boxes = [];
     const lights = [];
     const rooms = new Map();
+    // Donde puede quedarse algo que se asoma: marcos de puerta y esquinas de
+    // los bloques. Las apunta quien las construye, que es el unico que sabe
+    // donde quedaron.
+    const perches = [];
 
     const c0 = centre.c - radius;
     const c1 = centre.c + radius;
@@ -3903,7 +3919,7 @@ function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lamps = tr
                 material: MATERIAL.DIFFUSE,
                 doorway: other !== null && hasDoor(c, r, 1, seed),
                 edge: other === null,
-            });
+            }, perches);
         }
     }
 
@@ -3962,12 +3978,16 @@ function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lamps = tr
                 const fuera = cara + (lado.nx + lado.nz) * SWITCH_OUT;
                 const ejeMin = Math.min(cara, fuera);
                 const ejeMax = Math.max(cara, fuera);
+                // `box` toma ARRAYS, no {x,y,z}. Pasarle objetos no da ningún
+                // error: min[0] es undefined y la caja entera sale con las seis
+                // coordenadas sin definir, invisible. Estuvo así una versión
+                // entera porque la ronda que lo escribió no corrió la suite.
                 const min = lado.nx !== 0
-                    ? { x: ejeMin, y: SWITCH_HEIGHT - SWITCH_TALL, z: lado.a - SWITCH_W }
-                    : { x: lado.a - SWITCH_W, y: SWITCH_HEIGHT - SWITCH_TALL, z: ejeMin };
+                    ? [ejeMin, SWITCH_HEIGHT - SWITCH_TALL, lado.a - SWITCH_W]
+                    : [lado.a - SWITCH_W, SWITCH_HEIGHT - SWITCH_TALL, ejeMin];
                 const max = lado.nx !== 0
-                    ? { x: ejeMax, y: SWITCH_HEIGHT + SWITCH_TALL, z: lado.a + SWITCH_W }
-                    : { x: lado.a + SWITCH_W, y: SWITCH_HEIGHT + SWITCH_TALL, z: ejeMax };
+                    ? [ejeMax, SWITCH_HEIGHT + SWITCH_TALL, lado.a + SWITCH_W]
+                    : [lado.a + SWITCH_W, SWITCH_HEIGHT + SWITCH_TALL, ejeMax];
                 boxes.push(box(min, max, {
                     albedo: SWITCH_PLATE,
                     emissive: encendida ? SWITCH_GLOW_ON : SWITCH_GLOW,
@@ -4004,6 +4024,15 @@ function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lamps = tr
                     material: shiny ? MATERIAL.MIRROR : MATERIAL.DIFFUSE,
                 },
             ));
+            // Y sus cuatro esquinas, que son el otro sitio donde algo se queda
+            // medio escondido: un borde del que asomar medio cuerpo.
+            for (const [sx, sz] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) {
+                perches.push({
+                    x: info.anchor.x + ox + sx * (w + 0.26),
+                    z: info.anchor.z + oz + sz * (w + 0.26),
+                    kind: "bloque",
+                });
+            }
         }
     }
 
@@ -4055,6 +4084,10 @@ function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lamps = tr
         // juega lleva la cuenta de cuáles pulsó; aquí sólo están las que se
         // ven desde donde está parado.
         switches,
+        // Marcos de puerta y esquinas de bloque: los sitios donde algo que se
+        // asoma puede quedarse. Salen de la geometría al construirla, así que
+        // no hay forma de que apunten a un sitio que no existe.
+        perches,
         rooms: roomList,
         centre,
         radius,
@@ -4407,7 +4440,12 @@ function buildGrid(boxes, { cells = GRID_CELLS, margin = 0.5, bigShare = 0.4 } =
 // escena: una sola caja que se mueve obligaria a rehacer textura, rejilla y
 // empaquetado cada fotograma —4,5 ms en un teléfono— para mover una caja. Por
 // uniformes cuesta un test de caja más por rayo, y ya está.
-const HUNTER_BOXES = 3;
+// Cuantas cajas hay para figuras. Tres por sombra, tres sombras: una caja
+// baja, un torso desplazado hacia donde se asoma —una caja alineada a los ejes
+// no puede inclinarse, asi que la inclinacion se hace a escalones— y la barra
+// de los ojos, que es la unica que brilla. Por eso el color y la emision van
+// por caja y no por figura.
+const FIGURE_BOXES = 9;
 
 const RR_FIRST_BOUNCE = 2;
 // Y entre qué valores se acota la probabilidad de sobrevivir. El tope de abajo
@@ -4477,11 +4515,11 @@ uniform int   uSparkCount;
 uniform float uRoulette;
 
 // La figura. Tres cajas, su color, y cuantas de ellas valen ahora mismo.
-uniform vec3  uHunterMin[${HUNTER_BOXES}];
-uniform vec3  uHunterMax[${HUNTER_BOXES}];
-uniform vec3  uHunterAlbedo;
-uniform vec3  uHunterGlow;
-uniform int   uHunterCount;
+uniform vec3  uFigMin[${FIGURE_BOXES}];
+uniform vec3  uFigMax[${FIGURE_BOXES}];
+uniform vec3  uFigAlbedo[${FIGURE_BOXES}];
+uniform vec3  uFigEmissive[${FIGURE_BOXES}];
+uniform int   uFigCount;
 
 // La linterna. Va con el jugador, así que no es geometría de la escena: no se
 // ve la bombilla, se ve lo que alumbra.
@@ -4681,18 +4719,23 @@ bool traverse(vec3 ro, vec3 rd, float maxDist, bool anyHit,
 // textura: esas describen un edificio que no se mueve, y rehacerlas cada
 // fotograma para mover tres cajas costaria mas que probarlas a mano en cada
 // rayo. Son tres tests de caja; la rejilla ahorra cientos.
-bool hunterHit(vec3 ro, vec3 rd, float maxT, out float bestT, out vec3 bestLo) {
+bool figureHit(vec3 ro, vec3 rd, float maxT, out float bestT, out vec3 bestLo,
+               out vec3 bestAlbedo, out vec3 bestEmissive) {
     bool hit = false;
     bestT = maxT;
     vec3 invDir = 1.0 / rd;
-    for (int i = 0; i < ${HUNTER_BOXES}; i++) {
-        if (i >= uHunterCount) break;
+    for (int i = 0; i < ${FIGURE_BOXES}; i++) {
+        if (i >= uFigCount) break;
         float t;
         vec3 lo;
         gTests += 1.0;
-        if (slab(ro, invDir, uHunterMin[i], uHunterMax[i], t, lo) && t > 0.0 && t < bestT) {
+        if (slab(ro, invDir, uFigMin[i], uFigMax[i], t, lo) && t > 0.0 && t < bestT) {
             bestT = t;
             bestLo = lo;
+            // El color y la emision se cogen aqui dentro, con el indice del
+            // bucle: en GLSL ES 1.0 un uniforme solo se indexa asi.
+            bestAlbedo = uFigAlbedo[i];
+            bestEmissive = uFigEmissive[i];
             hit = true;
         }
     }
@@ -4709,11 +4752,13 @@ bool traceScene(vec3 ro, vec3 rd, out float bestT, out vec3 normal,
     // despues y no antes es lo que la deja quedar tapada por una puerta.
     float ht;
     vec3 hlo;
-    if (uHunterCount > 0 && hunterHit(ro, rd, edificio ? bestT : INF, ht, hlo)) {
+    vec3 hAlbedo;
+    vec3 hEmissive;
+    if (uFigCount > 0 && figureHit(ro, rd, edificio ? bestT : INF, ht, hlo, hAlbedo, hEmissive)) {
         bestT = ht;
         normal = faceNormal(hlo, rd);
-        albedo = uHunterAlbedo;
-        emissive = uHunterGlow;
+        albedo = hAlbedo;
+        emissive = hEmissive;
         material = 0.0;
         return true;
     }
@@ -4736,7 +4781,9 @@ bool occluded(vec3 ro, vec3 rd, float maxDist) {
     // sombra, y algo sin sombra se lee como pegado encima de la imagen.
     float ht;
     vec3 hlo;
-    return uHunterCount > 0 && hunterHit(ro, rd, maxDist, ht, hlo);
+    vec3 ha;
+    vec3 he;
+    return uFigCount > 0 && figureHit(ro, rd, maxDist, ht, hlo, ha, he);
 }
 
 // --- Sampling -------------------------------------------------------------
@@ -5751,430 +5798,292 @@ function createPhotons({
     };
 }
 
-// ===== salas/pathfind.js =====
-// Cómo se va de una sala a otra en un edificio que no existe.
+// ===== salas/shades.js =====
+// --- Gente sombra --------------------------------------------------------
 //
-// Caminar hacia el objetivo y resbalar contra lo que choque alcanza para
-// rodear una esquina y no para cruzar una puerta: para pasar una puerta casi
-// siempre hay que alejarse primero del objetivo, y eso un deslizamiento no lo
-// hace nunca. Medido antes de escribir esto: de cuarenta persecuciones con la
-// luz encendida noventa segundos seguidos, llegaron cero, y doce no se
-// movieron del sitio.
+// Lo que había antes aquí era un perseguidor: te oía, venía y te alcanzaba.
+// Funcionaba, y jugarlo dejó claro que el miedo no estaba ahí. Lo que asusta
+// de un pasillo a oscuras no es que algo corra hacia vos: es la sensación de
+// que algo se quedó mirándote desde el marco de la puerta y ya no está cuando
+// volvés a mirar.
 //
-// Lo que lo arregla no es geometría sino las mismas dos preguntas con las que
-// el edificio se construye a sí mismo. Entre dos celdas vecinas se pasa si son
-// la misma sala —y entonces ni siquiera hay pared— o si hay puerta. Las dos
-// salen del hash, así que buscar camino no necesita mirar ni una caja, y
-// funciona igual en la celda de al lado que a cincuenta kilómetros de acá.
-
-// Cuántas celdas se visitan como mucho antes de rendirse. Es un edificio
-// infinito: sin un tope, una celda encerrada manda a buscar para siempre.
-const MAX_VISITED = 900;
-// Y hasta dónde se busca. Más lejos que esto no hace falta: no te puede oír
-// desde ahí.
-const MAX_CELLS_AWAY = 9;
-
-const key = (c, r) => `${c},${r}`;
-
-// ¿Se pasa de una celda a su vecina? Las dos direcciones dan la misma
-// respuesta, que es lo que uno espera de una puerta y lo que hace que un
-// camino se pueda recorrer al revés.
-function openBetween(a, b, seed) {
-    const dc = b.c - a.c;
-    const dr = b.r - a.r;
-    if (Math.abs(dc) + Math.abs(dr) !== 1) return false;
-    if (roomIdOf(a.c, a.r, seed) === roomIdOf(b.c, b.r, seed)) return true;
-    // La pared vive en la línea de la celda de más a la derecha o más abajo, y
-    // la puerta se pregunta por esa celda. Preguntando por la otra se obtiene
-    // la puerta de la pared de al lado, que es un muro distinto: el camino
-    // entonces cruza por donde no hay hueco.
-    if (dc !== 0) {
-        const c = Math.max(a.c, b.c);
-        return hasDoor(c, a.r, 0, seed);
-    }
-    const r = Math.max(a.r, b.r);
-    return hasDoor(a.c, r, 1, seed);
-}
-
-// Por dónde se cruza, en coordenadas del mundo: el medio del hueco. Cuando las
-// dos celdas son la misma sala no hay pared y el punto sólo es un sitio por el
-// que pasar, que está igual de bien.
-function crossing(a, b, seed) {
-    if (b.c !== a.c) {
-        const c = Math.max(a.c, b.c);
-        return {
-            x: colEdge(c, seed),
-            z: (rowEdge(a.r, seed) + rowEdge(a.r + 1, seed)) / 2,
-        };
-    }
-    const r = Math.max(a.r, b.r);
-    return {
-        x: (colEdge(a.c, seed) + colEdge(a.c + 1, seed)) / 2,
-        z: rowEdge(r, seed),
-    };
-}
-
-// El centro de una celda.
-function centreOf(c, r, seed) {
-    return {
-        x: (colEdge(c, seed) + colEdge(c + 1, seed)) / 2,
-        z: (rowEdge(r, seed) + rowEdge(r + 1, seed)) / 2,
-    };
-}
-
-// Anchura por la que se pasa. Una puerta mide DOOR_WIDTH; dentro de una misma
-// sala el paso es la celda entera.
-function gapWidth(a, b, seed) {
-    return roomIdOf(a.c, a.r, seed) === roomIdOf(b.c, b.r, seed) ? CELL : DOOR_WIDTH;
-}
-
-// Camino de celdas de `from` a `to`, ambas incluidas, o null si no lo hay
-// dentro del tope. Primero en anchura, que en una retícula sin costes da el
-// camino más corto en número de salas — y el número de salas es lo que
-// importa, porque cada una cuesta una puerta.
-function findPath(from, to, seed, {
-    maxVisited = MAX_VISITED,
-    maxAway = MAX_CELLS_AWAY,
-} = {}) {
-    if (from.c === to.c && from.r === to.r) return [{ c: from.c, r: from.r }];
-    if (Math.max(Math.abs(to.c - from.c), Math.abs(to.r - from.r)) > maxAway) return null;
-
-    const start = { c: from.c, r: from.r };
-    const vistas = new Map([[key(start.c, start.r), null]]);
-    let frontera = [start];
-    let visitadas = 0;
-
-    while (frontera.length > 0 && visitadas < maxVisited) {
-        const siguiente = [];
-        for (const celda of frontera) {
-            visitadas++;
-            for (const [dc, dr] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-                const vecina = { c: celda.c + dc, r: celda.r + dr };
-                if (Math.max(Math.abs(vecina.c - start.c), Math.abs(vecina.r - start.r)) > maxAway) continue;
-                const k = key(vecina.c, vecina.r);
-                if (vistas.has(k)) continue;
-                if (!openBetween(celda, vecina, seed)) continue;
-                vistas.set(k, celda);
-                if (vecina.c === to.c && vecina.r === to.r) {
-                    // Desandar. Se guarda de quién se vino, no el camino
-                    // entero por rama: un camino por celda visitada es, en una
-                    // retícula, copiar el mismo prefijo cientos de veces.
-                    const camino = [vecina];
-                    let paso = celda;
-                    while (paso) {
-                        camino.push(paso);
-                        paso = vistas.get(key(paso.c, paso.r));
-                    }
-                    return camino.reverse();
-                }
-                siguiente.push(vecina);
-            }
-        }
-        frontera = siguiente;
-    }
-    return null;
-}
-
-// Lo mismo, pero desde puntos del mundo: la pregunta que de verdad se hace
-// quien camina.
-function routeBetween(fromPoint, toPoint, seed, options = {}) {
-    return findPath(
-        cellAt(fromPoint.x, fromPoint.z, seed),
-        cellAt(toPoint.x, toPoint.z, seed),
-        seed,
-        options,
-    );
-}
-
-// ===== salas/hunter.js =====
-// Lo que hay en la oscuridad.
+// Así que estas no persiguen. Se quedan en los bordes —marcos de puerta,
+// esquinas de bloque—, se asoman, y se van si las alumbrás o si te acercás.
+// Nunca te tocan. No hay forma de perder: la tensión no es el riesgo, es no
+// saber si lo que viste estaba.
 //
-// No te ve. Oye la luz. Cada vez que encendés algo —el pulso de la linterna,
-// una bengala, una ráfaga— sabe desde dónde salió, y va para allá. Esa es toda
-// la regla, y es la que convierte "alumbrar" en una decisión: ver y que te
-// vean son el mismo acto.
+// Tres reglas, y las tres se cumplen sin trazar casi nada:
 //
-// Lo que oye no es exacto. El error crece con la distancia, así que un pulso
-// pegado a ella la trae encima y uno lejano sólo le da un rumbo. Eso es lo que
-// hace que valga la pena alumbrar lejos y rápido en vez de poco y a menudo.
+//   1. Sólo nacen donde el edificio tiene un borde del que asomarse, y esos
+//      los apunta quien construye la geometría, así que no pueden aparecer
+//      flotando en mitad de una sala.
+//   2. Alumbrarlas no las borra de golpe: tardan medio segundo en irse. Ese
+//      medio segundo es todo — es el tiempo justo para que te dé tiempo a
+//      verla y no a convencerte de que la viste.
+//   3. Si te acercás, se van antes de que llegues. Nunca se puede comprobar
+//      que había algo.
 //
-// Va más lenta que vos a propósito: siempre se le puede sacar ventaja
-// caminando, nunca perderla quedándose quieto.
+// Y no se desvanecen con transparencia, que un trazador de caminos no tiene:
+// se meten detrás del mismo marco del que salieron. Asomarse e irse son el
+// mismo gesto al derecho y al revés.
 
-const HUNTER_SPEED = 2.3;       // el jugador camina a 2.6; antes 1.55,
-// y a esa velocidad no te alcanzaba nunca si estabas explorando: lo que se
-// veía desde adentro era que no existía.
-const HUNTER_RADIUS = 0.33;
-const HUNTER_HEIGHT = 2.05;
-const HUNTER_CATCH = 0.8;       // a esta distancia te alcanzó
-const HUNTER_HEARING = 48;      // más lejos que esto, un pulso no llega
-const HUNTER_CONFUSION = 0.085; // metros de error por metro de distancia
-// Pálida, pero no tanto como para quemarse en el haz. Con 0,74 lo que el
-// pulso agarra es una mancha blanca sin forma: justo el detalle de la
-// silueta, que es lo único que hay para leer, se pierde en el centro del cono.
-const HUNTER_ALBEDO = [0.47, 0.45, 0.42];
-// Y brilla un poco por sí misma. Sin esto es invisible hasta que la tenés
-// encima: a veinte metros, en un edificio a oscuras, el haz de la linterna ya
-// no llega, así que una figura que sólo refleja luz es una figura que nadie ve
-// llegar nunca. Es poco —se lee como una mancha pálida en el fondo, no como
-// una lámpara— pero es lo que hace que el modo se pueda aprender jugando.
-const HUNTER_GLOW = [0.055, 0.045, 0.05];
-// Cuánto tarda en rendirse y quedarse quieta cuando llegó adonde oyó algo y no
-// había nadie. Quieta es peor que buscando: no sabés dónde quedó.
-const HUNTER_PATIENCE = 6;
-// Cuánto se apunta más allá del hueco al cruzar una puerta, en metros.
-const CROSS_OVER = 0.9;
+const MAX_SHADES = 3;
+const SHADE_BOXES = 3;          // por sombra: piernas, torso y los ojos
 
-const dist2D = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
+const SHADE_HEIGHT = 1.84;
+const SHADE_HALF = 0.21;        // medio ancho del cuerpo
+const SHADE_DEEP = 0.15;        // medio fondo
+const LEAN_OUT = 0.24;          // cuánto se adelanta el torso al asomarse
+const HIDE_BACK = 0.62;         // cuánto se mete detrás del marco al irse
 
-function createHunter({
-    speed = HUNTER_SPEED,
-    radius = HUNTER_RADIUS,
-    height = HUNTER_HEIGHT,
-    catchAt = HUNTER_CATCH,
-    hearing = HUNTER_HEARING,
-    confusion = HUNTER_CONFUSION,
-    patience = HUNTER_PATIENCE,
+// Casi negro, pero no negro del todo: una caja de albedo cero no devuelve un
+// solo fotón y se lee como un agujero recortado en la pared. Un poco de gris
+// hace que el haz de la linterna la encuentre, que es lo que hay que poder
+// hacer.
+const SHADE_ALBEDO = [0.045, 0.045, 0.055];
+// Los ojos. Emiten, así que se ven a oscuras sin que nadie los alumbre, y no
+// están en la lista de luces: no iluminan nada. Mirar y alumbrar son dos cosas
+// distintas, y estas sólo hacen la primera.
+const EYE_GLOW = [2.6, 4.1, 3.8];
+
+const LIT_PATIENCE = 0.5;       // segundos bajo la luz antes de irse
+const VANISH_NEAR = 4.6;        // metros: más cerca que esto y ya no está
+const APPEAR_MIN = 6.5;
+const APPEAR_MAX = 20.0;
+const PEEK_TIME = 0.42;         // lo que tarda en asomarse o en meterse
+const REST_MIN = 1.8;
+const REST_MAX = 6.0;
+// Cuanto aguanta una asomada antes de irse por su cuenta. Sin esto sale una
+// vez y se queda para siempre, porque lo unico que la echaba era la luz o que
+// te acercaras: medido, tres apariciones en dos minutos enteros. Y una sombra
+// que no se va deja de ser una sombra — pasa a ser un mueble. Lo que inquieta
+// es justamente que ya no este cuando vuelvas a mirar.
+const LINGER_MIN = 7.0;
+const LINGER_MAX = 17.0;
+// El coseno del cono que cuenta como «le diste con la luz». Más estrecho que
+// el haz entero a propósito: rozarla con el borde del cono no basta.
+const TORCH_COS = 0.82;
+
+const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+
+function createShades({
+    count = MAX_SHADES,
     random = Math.random,
-    // La semilla del edificio. Hace falta para saber por dónde se pasa de una
-    // sala a otra, que sale del hash igual que las paredes.
-    seed = 1,
+    patience = LIT_PATIENCE,
+    nearLimit = VANISH_NEAR,
 } = {}) {
-    let pos = null;            // null = todavía no entró en el edificio
-    let target = null;         // lo último que oyó
-    let idle = 0;              // segundos desde que llegó al objetivo
-    let heardCount = 0;
-    let wandering = false;     // se rindió y se está yendo a otra parte
-    // El camino de salas hasta el objetivo, y por qué tramo va. Sin esto
-    // camina en línea recta y resbala contra lo que choque, que alcanza para
-    // rodear una esquina y no para cruzar una puerta — para pasar una puerta
-    // casi siempre hay que alejarse primero del objetivo.
-    let route = null;
+    // `peek` va de 0 a 1: 0 es escondida del todo detrás del borde, 1 asomada.
+    // No hay estado «apareciendo» aparte — asomarse ES aparecer.
+    const shades = [];
+    for (let i = 0; i < count; i++) {
+        shades.push({ x: 0, z: 0, ox: 0, oz: 1, peek: 0, out: false,
+            wait: random() * REST_MAX, litFor: 0, linger: 0, kind: null });
+    }
 
-    // La misma prueba que usa el jugador: un cuadrado contra cajas alineadas,
-    // y las cajas que quedan por encima de la cabeza o por debajo de los pies
-    // no son paredes sino decorado — eso es lo que deja pasar bajo un dintel.
-    const blocked = (boxes, x, z, y = pos.y) => {
-        const feet = y;
-        const head = y + height;
-        for (const b of boxes) {
-            if (b.passable) continue;
-            // El borde de la ventana no es una pared del edificio: está ahí
-            // para que no se vea el vacío. Quien camina sí lo cruza, y por eso
-            // caminar no se decide mirando las cajas sino el hash, que sabe
-            // dónde están las puertas también fuera de lo que hay cargado.
-            if (b.edge) continue;
-            if (b.max.y <= feet + 0.05 || b.min.y >= head) continue;
-            if (x + radius <= b.min.x || x - radius >= b.max.x) continue;
-            if (z + radius <= b.min.z || z - radius >= b.max.z) continue;
+    let seen = 0;        // cuántas llegaste a tener delante
+    let lastLit = 0;     // cuántas ahuyentaste con la luz
+
+    // ¿Se ve este punto desde el ojo? Un rayo, y sólo al nacer o al medir si
+    // la luz le llega: no es algo que haya que preguntar cada fotograma.
+    const visible = (boxes, eye, point) => {
+        const dx = point.x - eye.x;
+        const dy = point.y - eye.y;
+        const dz = point.z - eye.z;
+        const d = Math.hypot(dx, dy, dz);
+        if (d < 1e-3) return true;
+        const dir = { x: dx / d, y: dy / d, z: dz / d };
+        return !castRay(boxes, eye, dir, d - 0.25);
+    };
+
+    const placeOne = (shade, { perches, boxes, eye, player }) => {
+        if (!perches || perches.length === 0) return false;
+        // Una decena de intentos al azar y no un recorrido de las cien: lo que
+        // hace falta es un sitio bueno, no el mejor, y recorrerlas todas cada
+        // vez que una se va es trabajo por fotograma que nadie va a notar.
+        for (let intento = 0; intento < 12; intento++) {
+            const p = perches[Math.floor(random() * perches.length) % perches.length];
+            const dx = player.x - p.x;
+            const dz = player.z - p.z;
+            const d = Math.hypot(dx, dz);
+            if (d < APPEAR_MIN || d > APPEAR_MAX) continue;
+            // Lejos de las otras: dos asomadas por el mismo marco se leen como
+            // un error de dibujo, no como dos.
+            let pegada = false;
+            for (const otra of shades) {
+                if (otra === shade || !otra.out) continue;
+                if (Math.hypot(otra.x - p.x, otra.z - p.z) < 3.0) { pegada = true; break; }
+            }
+            if (pegada) continue;
+            // Y que se vea: una sombra detrás de una pared no la ve nadie, y
+            // la gracia es justamente que la veas de reojo.
+            if (!visible(boxes, eye, { x: p.x, y: 1.5, z: p.z })) continue;
+
+            shade.x = p.x;
+            shade.z = p.z;
+            shade.kind = p.kind;
+            shade.ox = dx / d;      // se asoma hacia vos
+            shade.oz = dz / d;
+            shade.peek = 0;
+            shade.litFor = 0;
+            shade.linger = LINGER_MIN + random() * (LINGER_MAX - LINGER_MIN);
+            shade.out = true;
+            seen += 1;
             return true;
         }
         return false;
     };
 
-    // Cuando se rinde no se queda clavada donde estaba: se va a otra sala.
-    //
-    // Quedarse quieta es silencio, y el silencio no enseña nada: el jugador
-    // nunca descubre que puede perderla. Irse se OYE alejarse, y con el sonido
-    // situado eso es la regla entera explicada sin una sola línea de texto.
-    const wanderOff = () => {
-        const aqui = cellAt(pos.x, pos.z, seed);
-        for (let intento = 0; intento < 12; intento++) {
-            const c = aqui.c + Math.round((random() * 2 - 1) * 4);
-            const r = aqui.r + Math.round((random() * 2 - 1) * 4);
-            if (c === aqui.c && r === aqui.r) continue;
-            if (!findPath(aqui, { c, r }, seed)) continue;
-            const p = centreOf(c, r, seed);
-            target = { x: p.x, z: p.z };
-            route = null;
-            idle = 0;
-            wandering = true;
-            return;
-        }
-        // Si no hay a dónde, quieta: es mejor que caminar contra una pared.
-        target = null;
-        route = null;
-        wandering = false;
-    };
-
     return {
-        get position() { return pos; },
-        get target() { return target; },
-        get active() { return pos !== null; },
-        get idleFor() { return idle; },
-        get routeLength() { return route ? route.length : 0; },
-        get timesHeard() { return heardCount; },
-        // True mientras se está yendo por su cuenta: no te está buscando.
-        get wandering() { return wandering; },
+        get shades() { return shades; },
+        get present() { return shades.filter((s) => s.out).length; },
+        get timesSeen() { return seen; },
+        get timesLit() { return lastLit; },
 
-        // ¿Cabe acá de pie? Es la MISMA pregunta que usa para caminar, a
-        // propósito: preguntar una cosa al nacer y otra al moverse es cómo se
-        // nace dentro de un prop y no se sale nunca. El generador pone bloques
-        // de hasta metro y medio en algunas salas, y el centro de una celda
-        // —que es donde conviene nacer, porque las paredes viven en las
-        // líneas— a veces es exactamente ese bloque.
-        canStandAt(boxes, point) {
-            return !blocked(boxes, point.x, point.z, point.y ?? 0);
-        },
-        place(point) {
-            pos = { x: point.x, y: point.y, z: point.z };
-            target = null;
-            wandering = false;
-            route = null;
-            idle = 0;
+        // Poner una donde se diga, mirando hacia un punto. Lo usa quien mide
+        // —no hay forma de medir que la luz echa a algo que elige su sitio al
+        // azar— y tambien valdria para colocarlas a mano el dia que haga
+        // falta. No se salta ninguna regla: a partir de aqui esta se comporta
+        // como las demas.
+        place({ x, z }, eye) {
+            const s = shades[0];
+            const dx = (eye ? eye.x : x) - x;
+            const dz = (eye ? eye.z : z + 1) - z;
+            const d = Math.hypot(dx, dz) || 1;
+            s.x = x; s.z = z; s.kind = "puesta";
+            s.ox = dx / d; s.oz = dz / d;
+            s.peek = 1; s.litFor = 0; s.out = true;
+            s.linger = LINGER_MIN + random() * (LINGER_MAX - LINGER_MIN);
+            seen += 1;
+            return s;
         },
 
         forget() {
-            pos = null; target = null; route = null; idle = 0; heardCount = 0;
-            wandering = false;
+            for (const s of shades) { s.out = false; s.peek = 0; s.wait = REST_MIN; s.litFor = 0; }
+            seen = 0;
+            lastLit = 0;
         },
 
-        // Un destello en `point`. Devuelve true si llegó a oírlo.
-        hear(point) {
-            if (!pos) return false;
-            const d = dist2D(pos, point);
-            if (d > hearing) return false;
-            // El error crece con la distancia: de cerca sabe dónde estás, de
-            // lejos sabe por dónde. Un error circular y no por eje, porque por
-            // eje la confusión tendría esquinas y se notaría.
-            const radio = d * confusion;
-            const ang = random() * Math.PI * 2;
-            const r = Math.sqrt(random()) * radio;
-            target = {
-                x: point.x + Math.cos(ang) * r,
-                y: point.y,
-                z: point.z + Math.sin(ang) * r,
-            };
-            idle = 0;
-            heardCount += 1;
-            wandering = false;     // te oyó: deja de irse y vuelve a venir
-            route = null;      // lo que oyó es nuevo: el camino viejo ya no va
-            return true;
-        },
-
-        // Un paso. Devuelve si te alcanzó y a qué distancia quedó, que es lo
-        // único que el juego necesita saber de ella.
-        update(dt, boxes, player) {
-            if (!pos) return { caught: false, distance: Infinity, moving: false };
-
-            let moving = false;
-            if (target) {
-                // A dónde apuntar ahora: no al objetivo, sino al hueco por el
-                // que se sale de esta sala hacia la siguiente del camino. El
-                // objetivo sólo se persigue directo cuando ya se está en su
-                // sala; antes de eso, apuntarle derecho es apuntarle a una
-                // pared.
-                const aqui = cellAt(pos.x, pos.z, seed);
-                if (!route || route[0].c !== aqui.c || route[0].r !== aqui.r) {
-                    route = routeBetween(pos, target, seed);
-                }
-
-                let hacia = target;
-                if (route && route.length > 1) {
-                    const hueco = crossing(route[0], route[1], seed);
-                    // Y un poco MÁS ALLÁ del hueco, dentro de la sala que
-                    // viene. Apuntando al hueco exacto se queda clavada ahí:
-                    // parada sobre la línea de la pared, la celda en la que
-                    // está sigue siendo la de antes, así que vuelve a pedir el
-                    // mismo camino y a apuntar al punto donde ya está. Lo
-                    // medí: llegaba a 9,9 m y se quedaba los noventa segundos.
-                    const centro = centreOf(route[1].c, route[1].r, seed);
-                    const vx = centro.x - hueco.x;
-                    const vz = centro.z - hueco.z;
-                    const v = Math.hypot(vx, vz) || 1;
-                    hacia = {
-                        x: hueco.x + (vx / v) * CROSS_OVER,
-                        z: hueco.z + (vz / v) * CROSS_OVER,
-                    };
-                }
-
-                const dx = hacia.x - pos.x;
-                const dz = hacia.z - pos.z;
-                const d = Math.hypot(dx, dz);
-
-                const ultimo = !route || route.length <= 1;
-                if (ultimo && d < 0.35) {
-                    // Llegó adonde oyó algo. Si no había nadie, espera:
-                    // quieta es peor que buscando, porque deja de darte
-                    // pistas de dónde quedó.
-                    idle += dt;
-                    if (idle > patience) wanderOff();
-                } else {
-                    const paso = Math.min(speed * dt, d);
-                    const ux = (dx / d) * paso;
-                    const uz = (dz / d) * paso;
-                    const eraX = pos.x;
-                    const eraZ = pos.z;
-
-                    // Un eje por vez, igual que el jugador: una dirección
-                    // bloqueada no cancela la libre.
-                    if (!blocked(boxes, pos.x + ux, pos.z)) pos.x += ux;
-                    if (!blocked(boxes, pos.x, pos.z + uz)) pos.z += uz;
-
-                    // Y si no se movió, rodear: un paso perpendicular, al lado
-                    // que esté libre. Esto es lo que saca de un prop —el
-                    // generador los pone en medio de algunas salas— sin
-                    // necesitar que el camino los conozca. Un paso por
-                    // fotograma alcanza: en cuanto se sale de la sombra del
-                    // bloque, el rumbo de siempre vuelve a funcionar.
-                    if (pos.x === eraX && pos.z === eraZ) {
-                        const px = -uz;
-                        const pz = ux;
-                        if (!blocked(boxes, pos.x + px, pos.z + pz)) {
-                            pos.x += px; pos.z += pz;
-                        } else if (!blocked(boxes, pos.x - px, pos.z - pz)) {
-                            pos.x -= px; pos.z -= pz;
+        // `torch` es null con la linterna apagada, o { dir } con el haz.
+        update(dt, { perches, boxes, eye, torch = null } = {}) {
+            const player = { x: eye.x, z: eye.z };
+            // Las que acaban de salir. Quien dibuja no necesita saberlo, pero
+            // quien suena sí: un roce situado donde apareció es lo que te hace
+            // girar la cabeza, y girar la cabeza es todo el juego.
+            const aparecieron = [];
+            // Y si alguna se MOVIO. No es lo mismo que «hay alguna»: una
+            // asomada del todo y quieta es geometria estatica, y tratarla como
+            // movimiento tira lo acumulado en cada fotograma. Medido: con una
+            // presencia delante, quedarse quieto ocho segundos daba SIETE
+            // muestras. El juego entero se veia a traves del ruido.
+            let movio = false;
+            for (const s of shades) {
+                if (!s.out) {
+                    s.wait -= dt;
+                    if (s.wait <= 0) {
+                        if (placeOne(s, { perches, boxes, eye, player })) {
+                            aparecieron.push({ x: s.x, y: 1.0, z: s.z });
+                            movio = true;
+                        } else {
+                            s.wait = 0.5;    // no había sitio: se reintenta pronto
                         }
                     }
+                    continue;
+                }
 
-                    // Y moverse se mide por haberse movido, no por que una rama
-                    // haya corrido. Apuntando justo a un eje, el paso del otro
-                    // es cero: preguntar si cabe en `pos.z + 0` es preguntar
-                    // por donde ya está, que está libre, así que sumaba cero y
-                    // se daba por movida. Quedaba congelada diciendo que
-                    // caminaba — `idle` no subía nunca, no replanificaba nunca,
-                    // y desde adentro eso se ve igual que si no existiera.
-                    const avanzo = Math.hypot(pos.x - eraX, pos.z - eraZ);
-                    moving = avanzo > paso * 0.2;
-                    if (!moving) {
-                        // Atascada de verdad: el camino no sirve. Tirarlo y
-                        // volver a pedirlo es mejor que esperar.
-                        route = null;
-                        idle += dt;
-                        if (idle > patience) wanderOff();
-                    }
+                const dx = s.x - eye.x;
+                const dz = s.z - eye.z;
+                const d = Math.hypot(dx, dz);
+
+                // ¿Le estás dando con la luz? Se mide en el centro del pecho y
+                // no en los pies: los pies de algo que se asoma siguen detrás
+                // del marco, y alumbrarle un pie no es verla.
+                let alumbrada = false;
+                if (torch && d > 1e-3) {
+                    const pecho = { x: s.x, y: 1.25, z: s.z };
+                    const hx = pecho.x - eye.x;
+                    const hy = pecho.y - eye.y;
+                    const hz = pecho.z - eye.z;
+                    const h = Math.hypot(hx, hy, hz) || 1;
+                    const coseno = (hx * torch.dir.x + hy * torch.dir.y + hz * torch.dir.z) / h;
+                    alumbrada = coseno > TORCH_COS && visible(boxes, eye, pecho);
+                }
+
+                // Lo que la echa: la luz sostenida medio segundo, o que te
+                // acerques. Lo segundo sin aviso ninguno — nunca se llega a
+                // comprobar que había algo.
+                let yendose = false;
+                s.linger -= dt;
+                if (s.linger <= 0) {
+                    yendose = true;          // se cansó de mirarte
+                } else if (d < nearLimit) {
+                    yendose = true;
+                } else if (alumbrada) {
+                    s.litFor += dt;
+                    if (s.litFor >= patience) { yendose = true; if (s.peek > 0.5) lastLit += 1; }
+                } else {
+                    s.litFor = Math.max(0, s.litFor - dt * 0.7);
+                }
+
+                const paso = dt / PEEK_TIME;
+                const antes = s.peek;
+                s.peek = clamp01(s.peek + (yendose ? -paso : paso));
+                if (Math.abs(s.peek - antes) > 1e-4) movio = true;
+                if (yendose && s.peek <= 0) {
+                    s.out = false;
+                    movio = true;
+                    s.wait = REST_MIN + random() * (REST_MAX - REST_MIN);
                 }
             }
-
-            const distance = dist2D(pos, player);
-            return { caught: distance < catchAt, distance, moving };
+            return {
+                present: shades.filter((x) => x.out && x.peek > 0.02).length,
+                appeared: aparecieron,
+                moved: movio,
+            };
         },
 
-        // Las tres cajas que la dibujan: cuerpo, cabeza y una sombra de pies.
-        // No es una figura detallada y no hace falta que lo sea: lo que se ve
-        // de esto es un vistazo de medio segundo cuando el pulso la agarra.
+        // Las cajas que la dibujan. Tres, y la inclinación se hace a escalones
+        // porque una caja alineada a los ejes no puede girar: el torso sale
+        // más que las piernas y la cabeza más que el torso. A escala de una
+        // figura entrevista medio segundo, un escalón de veinte centímetros se
+        // lee como alguien inclinado, que era lo que hacía falta.
         boxes() {
-            if (!pos) return [];
-            const w = radius * 0.86;
-            const cabeza = 0.19;
-            // El cuerpo llega hasta dentro de la cabeza, no hasta debajo. Con
-            // los números justos queda un dedo de aire entre las dos y lo que
-            // se ve es una cabeza flotando, que da risa y no miedo.
-            const cuello = pos.y + height - cabeza * 2;
-            return [
-                {
-                    min: { x: pos.x - w, y: pos.y + 0.12, z: pos.z - w * 0.6 },
-                    max: { x: pos.x + w, y: cuello + cabeza * 0.7, z: pos.z + w * 0.6 },
-                },
-                {
-                    min: { x: pos.x - cabeza, y: cuello, z: pos.z - cabeza },
-                    max: { x: pos.x + cabeza, y: pos.y + height, z: pos.z + cabeza },
-                },
-                {
-                    min: { x: pos.x - w * 0.8, y: pos.y, z: pos.z - w * 0.5 },
-                    max: { x: pos.x + w * 0.8, y: pos.y + 0.12, z: pos.z + w * 0.5 },
-                },
-            ];
+            const out = [];
+            for (const s of shades) {
+                if (!s.out || s.peek <= 0.02) continue;
+                // Escondida detrás del borde cuando peek es 0, fuera cuando es 1.
+                const atras = (1 - s.peek) * HIDE_BACK;
+                const bx = s.x - s.ox * atras;
+                const bz = s.z - s.oz * atras;
+                const incl = s.peek * LEAN_OUT;
+
+                const cuerpo = (y0, y1, adelanto, ancho, fondo, albedo, emissive) => {
+                    const cx = bx + s.ox * adelanto;
+                    const cz = bz + s.oz * adelanto;
+                    // El ancho va en el eje de la cara y el fondo en el otro,
+                    // aproximado al eje dominante: una caja no gira.
+                    const haciaX = Math.abs(s.ox) > Math.abs(s.oz);
+                    const ex = haciaX ? fondo : ancho;
+                    const ez = haciaX ? ancho : fondo;
+                    out.push({
+                        min: { x: cx - ex, y: y0, z: cz - ez },
+                        max: { x: cx + ex, y: y1, z: cz + ez },
+                        albedo, emissive,
+                    });
+                };
+
+                cuerpo(0, 0.96, 0, SHADE_HALF * 0.86, SHADE_DEEP, SHADE_ALBEDO, [0, 0, 0]);
+                cuerpo(0.96, SHADE_HEIGHT, incl, SHADE_HALF, SHADE_DEEP, SHADE_ALBEDO, [0, 0, 0]);
+                // Los ojos: una barra fina en la cara de delante de la cabeza.
+                const ojoY = SHADE_HEIGHT - 0.22;
+                const brillo = [
+                    EYE_GLOW[0] * s.peek,
+                    EYE_GLOW[1] * s.peek,
+                    EYE_GLOW[2] * s.peek,
+                ];
+                cuerpo(ojoY, ojoY + 0.055, incl * 1.5 + SHADE_DEEP * 0.75,
+                    SHADE_HALF * 0.62, 0.02, SHADE_ALBEDO, brillo);
+            }
+            return out.slice(0, MAX_SHADES * SHADE_BOXES);
         },
     };
 }
@@ -6202,7 +6111,6 @@ function createHunter({
 // to. Standing still, the blend is 1/n and the image is a true running average.
 // Moving, it is held at a floor: the result is a touch of ghosting instead of a
 // full reset to raw noise every frame, and ghosting is far easier to look at.
-
 
 
 
@@ -6397,7 +6305,9 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     const WORLD_SEED = 20261229;
     // Hasta dónde llega el ruido de sus pasos. Más lejos que eso no es que se
     // oiga flojo: es que no se oye, y el silencio tiene que significar algo.
-    const STEPS_CARRY = 34;
+    // Hasta dónde se oye el roce de una que aparece. Más lejos que esto no es
+    // que suene flojo: es que no suena, y el silencio tiene que significar algo.
+    const SHUFFLE_CARRY = 26;
     // El edificio está a oscuras y la luz la llevás vos. Las lámparas del techo
     // siguen existiendo en el plano —`room.lit` dice cuáles— pero no se
     // construyen, así que encenderlas es volver a armar la ventana.
@@ -6430,25 +6340,22 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // cajitas.
     const photons = createPhotons();
     let sparkCount = 0;
-    // El modo de juego. Explorar es lo que había hasta ahora: alumbrás lo que
-    // querés y no pasa nada. Cazar añade la única regla que hace falta — algo
-    // que no te ve pero oye la luz — y con eso alumbrar deja de ser gratis.
-    // Cada cuánto la luz encendida le repite dónde estás. Un pulso corto le da
-    // una posición y se acabó; tenerla encendida se lo va diciendo. Esa
-    // diferencia es todo el juego.
-    const TORCH_TELLS_EVERY = 0.4;
-    const FLARE_TELLS_EVERY = 1.6;
-    let sinceHeard = 0;
-    let sinceFlare = 0;
+    // El modo de juego. «Solo» es el edificio y nada más. «Con sombras» añade
+    // las presencias: se asoman por los bordes, se van si las alumbrás o si te
+    // acercás, y nunca te tocan. No hay forma de perder a propósito — lo que
+    // tensa el edificio no es el riesgo, es no poder comprobar lo que viste.
 
-    let hunting = false;
-    const hunter = createHunter({ seed: WORLD_SEED });
-    let caught = false;
-    let survived = 0;         // segundos vivo en esta partida
-    let nearest = Infinity;   // lo más cerca que la tuviste
-    const hunterMin = new Float32Array(HUNTER_BOXES * 3);
-    const hunterMax = new Float32Array(HUNTER_BOXES * 3);
-    let hunterCount = 0;
+    // Las presencias. No persiguen y no alcanzan: se asoman por los bordes y
+    // se van si las alumbrás o si te acercás. Por eso ya no hay forma de
+    // perder — la tensión no es el riesgo, es no saber si lo que viste estaba.
+    let presences = true;
+    const shades = createShades({ random: Math.random });
+    let elapsed = 0;
+    const figMin = new Float32Array(FIGURE_BOXES * 3);
+    const figMax = new Float32Array(FIGURE_BOXES * 3);
+    const figAlbedo = new Float32Array(FIGURE_BOXES * 3);
+    const figEmissive = new Float32Array(FIGURE_BOXES * 3);
+    let figCount = 0;
 
     let roulette = true;
     let glowOn = true;
@@ -6533,45 +6440,13 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // Empezar. La figura entra lejos y por detrás: lo bastante para que la
     // primera vez que la oigas ya esté caminando, y no tanto como para que la
     // partida empiece con una persecución.
-    function startHunt() {
-        const casa = cellAt(player.position.x, player.position.z, WORLD_SEED);
-
-        // Nace en el CENTRO de una celda, no en un punto al azar a tantos
-        // metros. El centro de una celda está siempre dentro de una sala
-        // porque las paredes viven en las líneas; un punto al azar cae dentro
-        // de un tabique una de cada veinte veces, y una figura que nace
-        // dentro de una pared no sale nunca. Medido: 2 de 40 partidas
-        // empezaban con la cacería ya rota, y desde adentro no se nota.
-        const candidatas = [];
-        for (let dc = -4; dc <= 4; dc++) {
-            for (let dr = -4; dr <= 4; dr++) {
-                const lejos = Math.max(Math.abs(dc), Math.abs(dr));
-                // Anillo 2-3 y no 3-4. A cuatro celdas nace a casi treinta
-                // metros, que en un edificio a oscuras es fuera del alcance
-                // del haz, fuera del alcance del sonido de los pasos y a medio
-                // minuto de camino. Lo que se veía desde adentro era nada.
-                if (lejos < 2 || lejos > 3) continue;
-                candidatas.push({ c: casa.c + dc, r: casa.r + dr });
-            }
-        }
-        // Y que pueda llegar caminando: una celda encerrada es una partida sin
-        // cacería, y tampoco se nota desde adentro.
-        const buenas = candidatas.filter((cel) => {
-            if (!findPath(cel, casa, WORLD_SEED)) return false;
-            const punto = centreOf(cel.c, cel.r, WORLD_SEED);
-            return hunter.canStandAt(world.boxes, { x: punto.x, y: player.position.y, z: punto.z });
-        });
-        const lista = buenas.length > 0 ? buenas : candidatas;
-        const elegida = lista[Math.floor(Math.random() * lista.length)];
-        const punto = centreOf(elegida.c, elegida.r, WORLD_SEED);
-
-        hunter.place({ x: punto.x, y: player.position.y, z: punto.z });
-        caught = false;
-        survived = 0;
-        nearest = Infinity;
-        sinceHeard = TORCH_TELLS_EVERY;
-        sinceFlare = 0;
-        packHunter();
+    // Arrancar ya no es colocar nada: cada sombra elige su borde cuando le
+    // toca salir, y para eso necesita saber dónde estás. Lo único que hay que
+    // hacer aquí es olvidar la partida anterior.
+    function startShades() {
+        shades.forget();
+        elapsed = 0;
+        packFigures();
         resetAccumulation();
     }
 
@@ -6579,7 +6454,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // cargar: es medio segundo de ruido filtrado con una envolvente, y lo que
     // lo hace sonar a paso y no a pitido es que el tono cae mientras suena.
     let thump = null;
-    function stepSound() {
+    // El roce de algo que se mueve en una sala de al lado. Es el mismo golpe
+    // grave que hacían los pasos de lo que había antes, pero a la mitad de
+    // velocidad y mucho más bajo: no quiere avisarte, quiere que gires la
+    // cabeza sin estar seguro de por qué.
+    function shuffleSound() {
         if (thump) return thump;
         const ctx = app.audio.context;
         if (!ctx) return null;
@@ -6599,54 +6478,19 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         return thump;
     }
 
-    // Lo que oís de ella.
-    //
-    // Escribí aquí que decir dónde está «sería quitar el juego». Estaba
-    // equivocado, y jugarlo lo demostró: un paso que sólo dice CUÁNTO falta y
-    // no DE DÓNDE no te deja ninguna jugada. Oírla cerca y no saber para qué
-    // lado correr no es tensión, es una moneda al aire. La dirección no quita
-    // el juego: es lo único que lo hace existir.
-    //
-    // Y el volumen ya no se calcula a mano. La distancia la hace el panoreador
-    // con un modelo inverso, que es física; lo que sigue siendo una decisión
-    // de diseño, y por eso sigue escrito acá, es el RITMO: de lejos un paso
-    // cada 1,25 s, encima tuyo uno cada 0,45.
-    let sinceStep = 0;
-    function hunterSound(dt, point, distance, moving) {
-        if (!moving || !point || !app.audio.available) return;
-        if (distance > STEPS_CARRY) return;
-        const cerca = Math.max(0, Math.min(1, 1 - distance / 26));
-        sinceStep += dt;
-        if (sinceStep < 1.25 - cerca * 0.8) return;
-        sinceStep = 0;
-        const buf = stepSound();
-        if (buf) {
-            app.audio.play(buf, {
-                volume: 1.7,
-                rate: 0.82 + cerca * 0.3,
-                position: { x: point.x, y: point.y + 0.1, z: point.z },
-                refDistance: 2.5,
-                rolloff: 1.1,
-            });
-        }
-    }
-
-    function endHunt() {
-        caught = true;
-        hunterCount = 0;
-        resetAccumulation();
-        showResult();
-    }
-
-    function packHunter() {
-        const cajas = hunting && !caught ? hunter.boxes() : [];
-        hunterCount = Math.min(cajas.length, HUNTER_BOXES);
-        hunterMin.fill(0);
-        hunterMax.fill(0);
-        for (let i = 0; i < hunterCount; i++) {
+    function packFigures() {
+        const cajas = presences ? shades.boxes() : [];
+        figCount = Math.min(cajas.length, FIGURE_BOXES);
+        figMin.fill(0);
+        figMax.fill(0);
+        figAlbedo.fill(0);
+        figEmissive.fill(0);
+        for (let i = 0; i < figCount; i++) {
             const b = cajas[i];
-            hunterMin[i * 3] = b.min.x; hunterMin[i * 3 + 1] = b.min.y; hunterMin[i * 3 + 2] = b.min.z;
-            hunterMax[i * 3] = b.max.x; hunterMax[i * 3 + 1] = b.max.y; hunterMax[i * 3 + 2] = b.max.z;
+            figMin[i * 3] = b.min.x; figMin[i * 3 + 1] = b.min.y; figMin[i * 3 + 2] = b.min.z;
+            figMax[i * 3] = b.max.x; figMax[i * 3 + 1] = b.max.y; figMax[i * 3 + 2] = b.max.z;
+            figAlbedo.set(b.albedo, i * 3);
+            figEmissive.set(b.emissive, i * 3);
         }
     }
 
@@ -6662,9 +6506,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
     // Avisarle. Todo lo que ilumina pasa por acá, que es lo que hace que la
     // regla sea una sola: la luz es lo que te delata, venga de donde venga.
-    function makeNoise(point) {
-        if (hunting && !caught) hunter.hear(point || eyePoint());
-    }
+    // Ya no hay nadie a quien avisar: estas no oyen, miran. Se queda la
+    // función porque los sitios que hacían ruido —una bengala al caer, una
+    // chispa al chocar— siguen existiendo, y el día que algo vuelva a oír
+    // tiene que engancharse en un sitio y no en seis.
+    function makeNoise() {}
 
     function pickLights() {
         // Las chispas primero y sin pasar por el sorteo de cercanía. Son pocas,
@@ -6848,7 +6694,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
     function flipSwitch() {
         const sw = switchInReach();
-        if (!sw || won || caught) return false;
+        if (!sw || won) return false;
         litRooms.add(sw.id);
         const buf = clickSound();
         if (buf) {
@@ -6863,11 +6709,12 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         rebuildWorld(windowCell);
         if (litRooms.size >= GOAL) {
             won = true;
-            hunter.forget();
+            shades.forget();
+            packFigures();
             overTitle.textContent = "La planta está encendida";
-            overLine.textContent = `Encendiste ${GOAL} salas en ${survived.toFixed(0)} s. `
-                + `La oíste ${hunter.timesHeard} ${hunter.timesHeard === 1 ? "vez" : "veces"} `
-                + `y lo más cerca que estuvo fue ${nearest.toFixed(1)} m.`;
+            overLine.textContent = `Encendiste ${GOAL} salas en ${elapsed.toFixed(0)} s. `
+                + `Viste ${shades.timesSeen} ${shades.timesSeen === 1 ? "presencia" : "presencias"}`
+                + `${shades.timesLit > 0 ? `, y ${shades.timesLit} se fueron porque les diste con la luz` : ""}.`;
             overlay.classList.add("show");
         }
         refreshHud();
@@ -6960,28 +6807,29 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     const sampleLabel = el("span", { textContent: "0" });
     const lightsLabel = el("span", { textContent: "0 / 6" });
     const roomLabel = el("span", { textContent: "—" });
-    const huntLabel = el("span", { textContent: "—" });
+    const shadeLabel = el("span", { textContent: "—" });
     // La chapa de la cacería no dice dónde está: decir dónde está sería quitar
     // el juego. Dice cuánto aguantás y si te oyó, que es lo que vos sabés.
-    const huntChip = el("div", { className: "chip" }, [
-        el("small", { textContent: "AGUANTE" }), huntLabel,
+    const shadeChip = el("div", { className: "chip" }, [
+        el("small", { textContent: "SOMBRAS" }), shadeLabel,
     ]);
-    huntChip.style.display = "none";
+    shadeChip.style.display = "none";
     app.addOverlay(el("div", { className: "hud" }, [
         el("div", { className: "chip" }, [el("small", { textContent: "LUCES" }), lightsLabel]),
         el("div", { className: "chip" }, [el("small", { textContent: "MUESTRAS" }), sampleLabel]),
         el("div", { className: "chip" }, [el("small", { textContent: "FPS" }), fpsLabel]),
         el("div", { className: "chip" }, [el("small", { textContent: "SALA" }), roomLabel]),
-        huntChip,
+        shadeChip,
     ]));
 
     function refreshHud() {
         lightsLabel.textContent = `${litRooms.size} / ${GOAL}`;
-        reachHint.classList.toggle("show", !won && !caught && switchInReach() !== null);
-        huntChip.style.display = hunting ? "" : "none";
-        if (hunting) {
-            huntLabel.textContent = caught ? "—"
-                : `${survived.toFixed(0)} s${hunter.timesHeard > 0 ? " · te oyó" : ""}`;
+        reachHint.classList.toggle("show", !won && switchInReach() !== null);
+        shadeChip.style.display = presences ? "" : "none";
+        if (presences) {
+            shadeLabel.textContent = shades.present > 0
+                ? `${shades.present} cerca`
+                : `${shades.timesSeen} vistas`;
         }
     }
 
@@ -7067,14 +6915,13 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // from a shading one — and it is the clearest way to show what the bounces
     // are actually contributing.
     const modeCtl = select("Modo", [
-        [0, "Explorar"],
-        [1, "Te caza"],
-    ], 0, (v) => {
-        hunting = v === 1;
+        [0, "Solo"],
+        [1, "Con sombras"],
+    ], 1, (v) => {
+        presences = v === 1;
         overlay.classList.remove("show");
-        caught = false;
-        if (hunting) startHunt();
-        else { hunter.forget(); packHunter(); resetAccumulation(); }
+        if (presences) startShades();
+        else { shades.forget(); packFigures(); resetAccumulation(); }
         refreshHud();
     });
 
@@ -7140,9 +6987,9 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 document.createTextNode("clava una bengala donde apuntes"),
             ]),
             el("div", { style: "color:#c9a79c" }, [
-                document.createTextNode("En "), el("kbd", { textContent: "Tab" }),
-                document.createTextNode(" podés poner el modo «Te caza»: algo que no te ve, pero oye la luz. "),
-                document.createTextNode("Cada vez que alumbrás sabe desde dónde."),
+                document.createTextNode("No estás solo. Se quedan en los marcos y en las esquinas, se asoman, "),
+                document.createTextNode("y se van si les das con la luz o si te acercás. "),
+                document.createTextNode("No te tocan nunca: no vas a poder comprobar lo que viste."),
             ]),
             el("div", {}, [
                 el("kbd", { textContent: "Tab" }), document.createTextNode(" ajustes (y encender las lámparas del techo) · "),
@@ -7180,16 +7027,9 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         overLine,
         el("div", { className: "again", textContent: "Hacé clic para volver a empezar" }),
     ]);
-    overlay.addEventListener("pointerdown", (e) => { e.stopPropagation(); startHunt(); overlay.classList.remove("show"); });
+    overlay.addEventListener("pointerdown", (e) => { e.stopPropagation(); startShades(); overlay.classList.remove("show"); });
     app.addOverlay(overlay);
 
-    function showResult() {
-        const seg = Math.round(survived);
-        overLine.textContent = `Aguantaste ${seg} ${seg === 1 ? "segundo" : "segundos"} y la oíste `
-            + `${hunter.timesHeard} ${hunter.timesHeard === 1 ? "vez" : "veces"}. `
-            + `Lo más cerca que estuvo antes de esto: ${nearest.toFixed(1)} m.`;
-        overlay.classList.add("show");
-    }
 
     function toggleSettings(on = !settings.classList.contains("show")) {
         settings.classList.toggle("show", on);
@@ -7346,62 +7186,50 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         const torchLitNow = torchOn
             && (!torchHold || mouseFlash || app.keyboard.isDown(" "));
 
-        // La figura. Camina, y como es geometría que se mueve hay que tirar lo
-        // acumulado Y marcar la guía: la guía son normales y profundidad, así
-        // que una figura que avanzó deja una guía que describe dónde estaba.
-        if (hunting && !caught && hunter.active) {
-            survived += dt;
-            // La linterna encendida la sigue llamando. Un pulso corto le da
-            // una posición vieja; tenerla encendida le da la tuya, siempre.
-            if (torchLitNow) {
-                sinceHeard += dt;
-                if (sinceHeard > TORCH_TELLS_EVERY) { makeNoise(); sinceHeard = 0; }
-            } else {
-                sinceHeard = TORCH_TELLS_EVERY;   // el primer pulso avisa ya
-            }
-            // Y una bengala encendida sigue sonando donde está, no donde estás.
-            if (flares.length > 0) {
-                sinceFlare += dt;
-                if (sinceFlare > FLARE_TELLS_EVERY) {
-                    const f = flares[flares.length - 1];
-                    makeNoise({
-                        x: (f.min.x + f.max.x) / 2,
-                        y: (f.min.y + f.max.y) / 2,
-                        z: (f.min.z + f.max.z) / 2,
+        // Las presencias. Son geometría que se mueve, así que hay que tirar lo
+        // acumulado Y marcar la guía: la guía son normales y profundidad, y
+        // una figura que se asomó deja una guía que describe dónde no está.
+        if (presences) {
+            elapsed += dt;
+            // Los oídos van donde la cámara, cada fotograma: de otro modo un
+            // sonido se sitúa contra dónde estabas, no dónde estás, y girar la
+            // cabeza no cambiaría de qué lado se oye.
+            const ojo = {
+                x: player.position.x,
+                y: player.position.y + player.eyeHeight,
+                z: player.position.z,
+            };
+            app.audio.listener({ position: ojo, forward: player.direction, up: { x: 0, y: 1, z: 0 } });
+
+            const antes = figCount;
+            const paso = shades.update(dt, {
+                perches: world.perches,
+                boxes: world.boxes,
+                eye: ojo,
+                // El haz, sólo cuando está encendido de verdad. Lo que las
+                // echa es la luz sostenida, no tener la linterna en la mano.
+                torch: torchLitNow ? { dir: player.direction } : null,
+            });
+            for (const donde of paso.appeared) {
+                const lejos = Math.hypot(donde.x - ojo.x, donde.z - ojo.z);
+                if (lejos > SHUFFLE_CARRY) continue;
+                const buf = shuffleSound();
+                if (buf) {
+                    app.audio.play(buf, {
+                        volume: 0.9, rate: 0.52, position: donde, refDistance: 3, rolloff: 1.2,
                     });
-                    sinceFlare = 0;
                 }
             }
-
-            const paso = hunter.update(dt, world.boxes, player.position);
-            nearest = Math.min(nearest, paso.distance);
-            // Los oídos van donde la cámara, cada fotograma: de otro modo el
-            // paso se sitúa contra dónde estabas, no dónde estás, y girar la
-            // cabeza no cambiaría de qué lado se oye.
-            app.audio.listener({
-                position: {
-                    x: player.position.x,
-                    y: player.position.y + player.eyeHeight,
-                    z: player.position.z,
-                },
-                forward: player.direction,
-                up: { x: 0, y: 1, z: 0 },
-            });
-            hunterSound(dt, hunter.position, paso.distance, paso.moving);
-            // Empaquetar siempre, no sólo al moverse: son dieciocho números y
-            // no cuesta nada, y hacerlo condicional deja una trampa donde
-            // cualquier otra cosa que mueva la figura la deja invisible hasta
-            // que dé un paso. Lo que sí es condicional es tirar lo acumulado,
-            // que eso sí cuesta.
-            packHunter();
-            if (paso.moving) {
+            packFigures();
+            // Sólo cuando alguna se MOVIÓ, no cuando hay alguna. Una asomada
+            // del todo y quieta es geometría estática: tratarla como
+            // movimiento dejaba la imagen en siete muestras después de ocho
+            // segundos sin mover un dedo, y todo el juego se veía a través
+            // del ruido.
+            if (paso.moved || figCount !== antes) {
                 samples = Math.min(samples, SPARK_TRAIL);
-                // La guía son normales y profundidad: una figura que avanzó
-                // deja una guía que describe dónde estaba, y el filtro
-                // arrastraría sus bordes por la pared de atrás.
                 guideStale = true;
             }
-            if (paso.caught) endHunt();
         }
 
         if (photons.update(dt, world.boxes)) {
@@ -7586,11 +7414,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 uLightCount: litCount,
                 uSparkCount: sparkCount,
                 uRoulette: roulette ? 1 : 0,
-                uHunterMin: hunterMin,
-                uHunterMax: hunterMax,
-                uHunterAlbedo: HUNTER_ALBEDO,
-                uHunterGlow: hunting && !caught ? HUNTER_GLOW : [0, 0, 0],
-                uHunterCount: hunterCount,
+                uFigMin: figMin,
+                uFigMax: figMax,
+                uFigAlbedo: figAlbedo,
+                uFigEmissive: figEmissive,
+                uFigCount: figCount,
                 uTorchPos: torchAt(right, up),
                 uTorchDir: [forward.x, forward.y, forward.z],
                 uTorchColor: torchOn && (!torchHold || flashing)
@@ -7698,8 +7526,8 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // Todo eso estaba mal y lo arreglé, y seguía sin aparecer, porque en un
     // teléfono nadie abre un panel de ajustes a buscar un modo que no sabe que
     // existe. Un juego que hay que encender no es un juego: es una opción.
-    hunting = true;
-    startHunt();
+    presences = true;
+    startShades();
     refreshHud();
 
     // Debug handle for the console and the test suite.
@@ -7735,12 +7563,6 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         get world() { return world; },
         get seed() { return WORLD_SEED; },
         cellAt(x, z) { return cellAt(x, z, WORLD_SEED); },
-        route() {
-            const t = hunter.target;
-            if (!t || !hunter.position) return null;
-            return findPath(cellAt(hunter.position.x, hunter.position.z, WORLD_SEED),
-                cellAt(t.x, t.z, WORLD_SEED), WORLD_SEED);
-        },
         get windowCell() { return windowCell; },
         rebuildWorld, WORLD_SEED, WINDOW_RADIUS,
         get torchPower() { return torchPower; },
@@ -7755,8 +7577,6 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         // error en JavaScript: gana la última, en silencio. Es la segunda vez
         // que ese choque me manda a buscar un fallo que no existía.
         get litRoomCount() { return litRooms.size; },
-        get windowCell() { return windowCell; },
-        rebuildWorld,
         get goal() { return GOAL; },
         get won() { return won; },
         fireBurst,
@@ -7766,19 +7586,17 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         // cuesta que alumbren. Son dos pases distintos y conviene saber cuál.
         get litCount() { return litCount; },
         castRay,
-        hunter,
-        startHunt, endHunt,
-        get hunting() { return hunting; },
-        set hunting(v) {
-            hunting = !!v;
+        startShades,
+        get presences() { return presences; },
+        set presences(v) {
+            presences = !!v;
             overlay.classList.remove("show");
-            caught = false;
-            if (hunting) startHunt(); else { hunter.forget(); packHunter(); resetAccumulation(); }
+            if (presences) startShades(); else { shades.forget(); packFigures(); resetAccumulation(); }
             refreshHud();
         },
-        get caught() { return caught; },
-        get survived() { return survived; },
-        get hunterBoxCount() { return hunterCount; },
+        get shades() { return shades; },
+        get elapsed() { return elapsed; },
+        get figureBoxCount() { return figCount; },
         get roulette() { return roulette; },
         set roulette(v) { roulette = !!v; resetAccumulation(); },
         get autoSteps() { return autoSteps; },

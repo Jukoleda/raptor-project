@@ -72,6 +72,8 @@ export const SWITCH_PLATE = [0.72, 0.74, 0.70];
 // Hasta donde llega el brazo. Generoso a proposito: pelearse con un radio de
 // interaccion no es la clase de dificultad que este juego quiere tener.
 export const SWITCH_REACH = 1.9;
+// Cuanto se mete el cuerpo desde la jamba hacia el hueco.
+const JAMB_IN = 0.3;
 
 // Lo que da una lampara de techo.
 //
@@ -235,7 +237,7 @@ const box = (min, max, { albedo = FLOOR_COLOR, emissive = [0, 0, 0], material = 
     albedo, emissive, material, passable, edge,
 });
 
-function wallRun(out, { axis, centre, from, to, height, albedo, material, doorway, edge = false }) {
+function wallRun(out, { axis, centre, from, to, height, albedo, material, doorway, edge = false }, perches = null) {
     const half = WALL / 2;
     const push = (a0, a1, y0, y1) => {
         if (a1 - a0 < 1e-4 || y1 - y0 < 1e-4) return;
@@ -248,6 +250,16 @@ function wallRun(out, { axis, centre, from, to, height, albedo, material, doorwa
     push(from, mid - DOOR_WIDTH / 2, 0, height);
     push(mid + DOOR_WIDTH / 2, to, 0, height);
     push(mid - DOOR_WIDTH / 2, mid + DOOR_WIDTH / 2, DOOR_HEIGHT, height);
+
+    // Los dos lados del marco. Es donde se queda algo que te mira: pegado a la
+    // jamba, medio cuerpo dentro de la otra sala. Lo apunta quien abre el
+    // hueco porque es el unico sitio del codigo que sabe donde quedo.
+    if (perches) {
+        for (const lado of [-1, 1]) {
+            const a = mid + lado * (DOOR_WIDTH / 2 - JAMB_IN);
+            perches.push(axis === "x" ? { x: centre, z: a, kind: "puerta" } : { x: a, z: centre, kind: "puerta" });
+        }
+    }
 }
 
 // --- The window -----------------------------------------------------------
@@ -265,6 +277,10 @@ export function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lam
     const boxes = [];
     const lights = [];
     const rooms = new Map();
+    // Donde puede quedarse algo que se asoma: marcos de puerta y esquinas de
+    // los bloques. Las apunta quien las construye, que es el unico que sabe
+    // donde quedaron.
+    const perches = [];
 
     const c0 = centre.c - radius;
     const c1 = centre.c + radius;
@@ -346,7 +362,7 @@ export function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lam
                 material: MATERIAL.DIFFUSE,
                 doorway: other !== null && hasDoor(c, r, 1, seed),
                 edge: other === null,
-            });
+            }, perches);
         }
     }
 
@@ -405,12 +421,16 @@ export function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lam
                 const fuera = cara + (lado.nx + lado.nz) * SWITCH_OUT;
                 const ejeMin = Math.min(cara, fuera);
                 const ejeMax = Math.max(cara, fuera);
+                // `box` toma ARRAYS, no {x,y,z}. Pasarle objetos no da ningún
+                // error: min[0] es undefined y la caja entera sale con las seis
+                // coordenadas sin definir, invisible. Estuvo así una versión
+                // entera porque la ronda que lo escribió no corrió la suite.
                 const min = lado.nx !== 0
-                    ? { x: ejeMin, y: SWITCH_HEIGHT - SWITCH_TALL, z: lado.a - SWITCH_W }
-                    : { x: lado.a - SWITCH_W, y: SWITCH_HEIGHT - SWITCH_TALL, z: ejeMin };
+                    ? [ejeMin, SWITCH_HEIGHT - SWITCH_TALL, lado.a - SWITCH_W]
+                    : [lado.a - SWITCH_W, SWITCH_HEIGHT - SWITCH_TALL, ejeMin];
                 const max = lado.nx !== 0
-                    ? { x: ejeMax, y: SWITCH_HEIGHT + SWITCH_TALL, z: lado.a + SWITCH_W }
-                    : { x: lado.a + SWITCH_W, y: SWITCH_HEIGHT + SWITCH_TALL, z: ejeMax };
+                    ? [ejeMax, SWITCH_HEIGHT + SWITCH_TALL, lado.a + SWITCH_W]
+                    : [lado.a + SWITCH_W, SWITCH_HEIGHT + SWITCH_TALL, ejeMax];
                 boxes.push(box(min, max, {
                     albedo: SWITCH_PLATE,
                     emissive: encendida ? SWITCH_GLOW_ON : SWITCH_GLOW,
@@ -447,6 +467,15 @@ export function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lam
                     material: shiny ? MATERIAL.MIRROR : MATERIAL.DIFFUSE,
                 },
             ));
+            // Y sus cuatro esquinas, que son el otro sitio donde algo se queda
+            // medio escondido: un borde del que asomar medio cuerpo.
+            for (const [sx, sz] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) {
+                perches.push({
+                    x: info.anchor.x + ox + sx * (w + 0.26),
+                    z: info.anchor.z + oz + sz * (w + 0.26),
+                    kind: "bloque",
+                });
+            }
         }
     }
 
@@ -498,6 +527,10 @@ export function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lam
         // juega lleva la cuenta de cuáles pulsó; aquí sólo están las que se
         // ven desde donde está parado.
         switches,
+        // Marcos de puerta y esquinas de bloque: los sitios donde algo que se
+        // asoma puede quedarse. Salen de la geometría al construirla, así que
+        // no hay forma de que apunten a un sitio que no existe.
+        perches,
         rooms: roomList,
         centre,
         radius,

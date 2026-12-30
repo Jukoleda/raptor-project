@@ -53,7 +53,12 @@ import { MAX_CELL_BOXES, MAX_CELL_STEPS, MAX_BIG_BOXES } from "./grid.js";
 // escena: una sola caja que se mueve obligaria a rehacer textura, rejilla y
 // empaquetado cada fotograma —4,5 ms en un teléfono— para mover una caja. Por
 // uniformes cuesta un test de caja más por rayo, y ya está.
-export const HUNTER_BOXES = 3;
+// Cuantas cajas hay para figuras. Tres por sombra, tres sombras: una caja
+// baja, un torso desplazado hacia donde se asoma —una caja alineada a los ejes
+// no puede inclinarse, asi que la inclinacion se hace a escalones— y la barra
+// de los ojos, que es la unica que brilla. Por eso el color y la emision van
+// por caja y no por figura.
+export const FIGURE_BOXES = 9;
 
 export const RR_FIRST_BOUNCE = 2;
 // Y entre qué valores se acota la probabilidad de sobrevivir. El tope de abajo
@@ -123,11 +128,11 @@ uniform int   uSparkCount;
 uniform float uRoulette;
 
 // La figura. Tres cajas, su color, y cuantas de ellas valen ahora mismo.
-uniform vec3  uHunterMin[${HUNTER_BOXES}];
-uniform vec3  uHunterMax[${HUNTER_BOXES}];
-uniform vec3  uHunterAlbedo;
-uniform vec3  uHunterGlow;
-uniform int   uHunterCount;
+uniform vec3  uFigMin[${FIGURE_BOXES}];
+uniform vec3  uFigMax[${FIGURE_BOXES}];
+uniform vec3  uFigAlbedo[${FIGURE_BOXES}];
+uniform vec3  uFigEmissive[${FIGURE_BOXES}];
+uniform int   uFigCount;
 
 // La linterna. Va con el jugador, así que no es geometría de la escena: no se
 // ve la bombilla, se ve lo que alumbra.
@@ -327,18 +332,23 @@ bool traverse(vec3 ro, vec3 rd, float maxDist, bool anyHit,
 // textura: esas describen un edificio que no se mueve, y rehacerlas cada
 // fotograma para mover tres cajas costaria mas que probarlas a mano en cada
 // rayo. Son tres tests de caja; la rejilla ahorra cientos.
-bool hunterHit(vec3 ro, vec3 rd, float maxT, out float bestT, out vec3 bestLo) {
+bool figureHit(vec3 ro, vec3 rd, float maxT, out float bestT, out vec3 bestLo,
+               out vec3 bestAlbedo, out vec3 bestEmissive) {
     bool hit = false;
     bestT = maxT;
     vec3 invDir = 1.0 / rd;
-    for (int i = 0; i < ${HUNTER_BOXES}; i++) {
-        if (i >= uHunterCount) break;
+    for (int i = 0; i < ${FIGURE_BOXES}; i++) {
+        if (i >= uFigCount) break;
         float t;
         vec3 lo;
         gTests += 1.0;
-        if (slab(ro, invDir, uHunterMin[i], uHunterMax[i], t, lo) && t > 0.0 && t < bestT) {
+        if (slab(ro, invDir, uFigMin[i], uFigMax[i], t, lo) && t > 0.0 && t < bestT) {
             bestT = t;
             bestLo = lo;
+            // El color y la emision se cogen aqui dentro, con el indice del
+            // bucle: en GLSL ES 1.0 un uniforme solo se indexa asi.
+            bestAlbedo = uFigAlbedo[i];
+            bestEmissive = uFigEmissive[i];
             hit = true;
         }
     }
@@ -355,11 +365,13 @@ bool traceScene(vec3 ro, vec3 rd, out float bestT, out vec3 normal,
     // despues y no antes es lo que la deja quedar tapada por una puerta.
     float ht;
     vec3 hlo;
-    if (uHunterCount > 0 && hunterHit(ro, rd, edificio ? bestT : INF, ht, hlo)) {
+    vec3 hAlbedo;
+    vec3 hEmissive;
+    if (uFigCount > 0 && figureHit(ro, rd, edificio ? bestT : INF, ht, hlo, hAlbedo, hEmissive)) {
         bestT = ht;
         normal = faceNormal(hlo, rd);
-        albedo = uHunterAlbedo;
-        emissive = uHunterGlow;
+        albedo = hAlbedo;
+        emissive = hEmissive;
         material = 0.0;
         return true;
     }
@@ -382,7 +394,9 @@ bool occluded(vec3 ro, vec3 rd, float maxDist) {
     // sombra, y algo sin sombra se lee como pegado encima de la imagen.
     float ht;
     vec3 hlo;
-    return uHunterCount > 0 && hunterHit(ro, rd, maxDist, ht, hlo);
+    vec3 ha;
+    vec3 he;
+    return uFigCount > 0 && figureHit(ro, rd, maxDist, ht, hlo, ha, he);
 }
 
 // --- Sampling -------------------------------------------------------------
