@@ -1440,6 +1440,31 @@ variación de velocidad las ocho van en formación y lo que se ve es una fila
 india subiendo por una pared; los siete fotogramas son a la vez menos ruido y
 la estela.
 
+### Por qué «nunca apareció» tres veces
+
+La primera vez era navegación: no sabía cruzar una puerta. La segunda vez
+—arreglada la navegación— seguía sin aparecer, y la causa era otra:
+
+- **Iba a 1,55 m/s contra tus 2,6.** Si estabas explorando, nunca te alcanzaba.
+- **Nacía a 19-28 metros**, que en un edificio a oscuras es fuera del alcance
+  del haz, fuera del alcance del sonido de los pasos y a medio minuto de
+  camino. Lo que se veía desde adentro era nada.
+- **No brillaba.** Una figura que sólo refleja luz, a veinte metros donde el
+  haz ya no llega, es una figura que nadie ve venir.
+
+Y debajo de eso, un bug que hacía invisible el problema: **«se movió» no
+significaba haberse movido**. Apuntando justo a un eje el paso del otro es
+cero, y preguntar si cabe en `pos.z + 0` es preguntar por donde ya está, que
+está libre — así que sumaba cero y se daba por movida. Quedaba congelada contra
+una pared diciendo que caminaba: no acumulaba paciencia, no replanificaba
+nunca. Mi propia instrumentación decía «nunca trabada» porque le preguntaba lo
+mismo que estaba mal.
+
+Lo que faltaba de verdad era **una prueba del modo entero en la página**. Todo
+lo de la figura estaba probado con el módulo suelto, y cada pieza pasaba. El
+conjunto no llegaba. Ahora hay una que afirma lo único que le importa a quien
+juega: si te quedás quieto alumbrando, te alcanza — y dice en cuántos segundos.
+
 ### Cómo se va de una sala a otra
 
 Lo que hace que el modo «Te caza» exista no es la figura: es que sepa llegar.

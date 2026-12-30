@@ -126,6 +126,7 @@ uniform float uRoulette;
 uniform vec3  uHunterMin[${HUNTER_BOXES}];
 uniform vec3  uHunterMax[${HUNTER_BOXES}];
 uniform vec3  uHunterAlbedo;
+uniform vec3  uHunterGlow;
 uniform int   uHunterCount;
 
 // La linterna. Va con el jugador, así que no es geometría de la escena: no se
@@ -358,7 +359,7 @@ bool traceScene(vec3 ro, vec3 rd, out float bestT, out vec3 normal,
         bestT = ht;
         normal = faceNormal(hlo, rd);
         albedo = uHunterAlbedo;
-        emissive = vec3(0.0);
+        emissive = uHunterGlow;
         material = 0.0;
         return true;
     }

@@ -14,7 +14,9 @@ import { routeBetween, crossing, centreOf } from "./pathfind.js";
 // Va más lenta que vos a propósito: siempre se le puede sacar ventaja
 // caminando, nunca perderla quedándose quieto.
 
-export const HUNTER_SPEED = 1.55;      // metros por segundo; vos caminás a 2,6
+export const HUNTER_SPEED = 2.3;       // el jugador camina a 2.6; antes 1.55,
+// y a esa velocidad no te alcanzaba nunca si estabas explorando: lo que se
+// veía desde adentro era que no existía.
 export const HUNTER_RADIUS = 0.33;
 export const HUNTER_HEIGHT = 2.05;
 export const HUNTER_CATCH = 0.8;       // a esta distancia te alcanzó
@@ -24,6 +26,12 @@ export const HUNTER_CONFUSION = 0.085; // metros de error por metro de distancia
 // pulso agarra es una mancha blanca sin forma: justo el detalle de la
 // silueta, que es lo único que hay para leer, se pierde en el centro del cono.
 export const HUNTER_ALBEDO = [0.47, 0.45, 0.42];
+// Y brilla un poco por sí misma. Sin esto es invisible hasta que la tenés
+// encima: a veinte metros, en un edificio a oscuras, el haz de la linterna ya
+// no llega, así que una figura que sólo refleja luz es una figura que nadie ve
+// llegar nunca. Es poco —se lee como una mancha pálida en el fondo, no como
+// una lámpara— pero es lo que hace que el modo se pueda aprender jugando.
+export const HUNTER_GLOW = [0.055, 0.045, 0.05];
 // Cuánto tarda en rendirse y quedarse quieta cuando llegó adonde oyó algo y no
 // había nadie. Quieta es peor que buscando: no sabés dónde quedó.
 export const HUNTER_PATIENCE = 6;
@@ -81,6 +89,7 @@ export function createHunter({
         get target() { return target; },
         get active() { return pos !== null; },
         get idleFor() { return idle; },
+        get routeLength() { return route ? route.length : 0; },
         get timesHeard() { return heardCount; },
 
         // ¿Cabe acá de pie? Es la MISMA pregunta que usa para caminar, a
@@ -174,17 +183,42 @@ export function createHunter({
                     const paso = Math.min(speed * dt, d);
                     const ux = (dx / d) * paso;
                     const uz = (dz / d) * paso;
+                    const eraX = pos.x;
+                    const eraZ = pos.z;
+
                     // Un eje por vez, igual que el jugador: una dirección
-                    // bloqueada no cancela la libre. Con el camino resuelto
-                    // esto ya no tiene que rodear nada — es sólo lo que evita
-                    // que se incruste en una jamba al cruzar en diagonal.
-                    if (!blocked(boxes, pos.x + ux, pos.z)) { pos.x += ux; moving = true; }
-                    if (!blocked(boxes, pos.x, pos.z + uz)) { pos.z += uz; moving = true; }
+                    // bloqueada no cancela la libre.
+                    if (!blocked(boxes, pos.x + ux, pos.z)) pos.x += ux;
+                    if (!blocked(boxes, pos.x, pos.z + uz)) pos.z += uz;
+
+                    // Y si no se movió, rodear: un paso perpendicular, al lado
+                    // que esté libre. Esto es lo que saca de un prop —el
+                    // generador los pone en medio de algunas salas— sin
+                    // necesitar que el camino los conozca. Un paso por
+                    // fotograma alcanza: en cuanto se sale de la sombra del
+                    // bloque, el rumbo de siempre vuelve a funcionar.
+                    if (pos.x === eraX && pos.z === eraZ) {
+                        const px = -uz;
+                        const pz = ux;
+                        if (!blocked(boxes, pos.x + px, pos.z + pz)) {
+                            pos.x += px; pos.z += pz;
+                        } else if (!blocked(boxes, pos.x - px, pos.z - pz)) {
+                            pos.x -= px; pos.z -= pz;
+                        }
+                    }
+
+                    // Y moverse se mide por haberse movido, no por que una rama
+                    // haya corrido. Apuntando justo a un eje, el paso del otro
+                    // es cero: preguntar si cabe en `pos.z + 0` es preguntar
+                    // por donde ya está, que está libre, así que sumaba cero y
+                    // se daba por movida. Quedaba congelada diciendo que
+                    // caminaba — `idle` no subía nunca, no replanificaba nunca,
+                    // y desde adentro eso se ve igual que si no existiera.
+                    const avanzo = Math.hypot(pos.x - eraX, pos.z - eraZ);
+                    moving = avanzo > paso * 0.2;
                     if (!moving) {
-                        // Los dos ejes bloqueados con un camino en la mano es
-                        // que el camino no sirve. Tirarlo y volver a pedirlo
-                        // es mejor que esperar: esperar contra una pared es
-                        // exactamente lo que hacía antes de todo esto.
+                        // Atascada de verdad: el camino no sirve. Tirarlo y
+                        // volver a pedirlo es mejor que esperar.
                         route = null;
                         idle += dt;
                         if (idle > patience) target = null;

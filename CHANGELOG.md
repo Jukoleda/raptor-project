@@ -4,6 +4,32 @@ Todos los cambios notables de este proyecto se documentan en este archivo.
 
 El formato está basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/).
 
+## [0.18.0] - 2026-12-30
+
+### Arreglado
+- **La figura seguía sin aparecer**, y esta vez no era navegación sino tres
+  números y un bug. Caminaba a 1,55 m/s contra tus 2,6: si estabas explorando
+  no te alcanzaba nunca. Nacía a 19-28 m, que a oscuras es fuera del alcance
+  del haz, fuera del alcance de los pasos y a medio minuto de camino. Y no
+  brillaba, así que tampoco se la veía venir. Ahora nace a 13-22 m, camina a
+  2,3 y se lee como una forma pálida en el fondo.
+- **«Se movió» no significaba haberse movido.** Apuntando justo a un eje, el
+  paso del otro es cero, y preguntar si cabe en `pos.z + 0` es preguntar por
+  donde ya está, que está libre: sumaba cero y se daba por movida. Quedaba
+  congelada contra una pared diciendo que caminaba, sin acumular paciencia y
+  sin replanificar nunca. Ahora se mide por haberse movido, y si no pudo, da
+  un paso perpendicular para rodear.
+- **Había dos `get traceSize()` en el mismo objeto.** JavaScript acepta la
+  clave repetida sin decir nada y gana la última, así que lo que medía con eso
+  leía `undefined` y afirmaba cero sobre cero. Es lo que me hizo recortar una
+  prueba de la figura en 0.16.0.
+
+### Añadido
+- Prueba del **modo entero en la página**, no del módulo suelto: si te quedás
+  quieto alumbrando, te alcanza. Es la que faltaba — cada pieza estaba probada
+  y el conjunto no llegaba, y por eso «nunca apareció» sobrevivió dos rondas.
+- Prueba de que **se la ve a oscuras** sin apuntarle con nada.
+
 ## [0.17.0] - 2026-12-30
 
 ### Arreglado
