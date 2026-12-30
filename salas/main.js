@@ -28,7 +28,7 @@ import ScreenPass, { dataTexture } from "../components/render/screenPass.js";
 import FirstPerson from "../components/controls/firstPerson.js";
 import { clamp } from "../components/math/angles.js";
 import {
-    buildWindow, spawnPoint, cellAt, nearestLights, packScene, MATERIAL, CELL, LIT_ROOMS,
+    buildWindow, spawnPoint, cellAt, nearestLights, packScene, MATERIAL, LIT_ROOMS,
     makeFlare, castRay, MAX_FLARES,
     SWITCH_REACH,
 } from "./world.js";
@@ -39,7 +39,7 @@ import {
 import { ATROUS_FRAGMENT, ATROUS_PASSES } from "./denoise.js";
 import { createAutoScale } from "./autoScale.js";
 import { createPhotons, MAX_PHOTONS } from "./photons.js";
-import { createShades, VANISH_NEAR } from "./shades.js";
+import { createShades } from "./shades.js";
 
 const STYLES = `
     html, body { height: 100%; overflow: hidden; }
@@ -350,14 +350,18 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     const lightColor = new Float32Array(MAX_LIGHTS * 3);
     let litCount = 0;
 
-    // Las cajas de la figura, a los uniformes. Se vuelve a hacer cada
-    // fotograma en que se mueve, y es una copia de dieciocho números: por eso
-    // va por uniformes y no por la escena, donde moverla costaría rehacer
-    // textura, rejilla y empaquetado enteros.
-    // Empezar. La figura entra lejos y por detrás: lo bastante para que la
-    // primera vez que la oigas ya esté caminando, y no tanto como para que la
-    // partida empiece con una persecución.
-    // Arrancar ya no es colocar nada: cada sombra elige su borde cuando le
+    // Dónde están tus ojos. De aquí sale todo: la cámara, el haz de la
+    // linterna, el origen de una bengala y los oídos. Estaba escrito a mano en
+    // cinco sitios, que es cinco sitios donde `eyeHeight` puede quedar fuera.
+    function eyePoint() {
+        return {
+            x: player.position.x,
+            y: player.position.y + player.eyeHeight,
+            z: player.position.z,
+        };
+    }
+
+    // Arrancar no es colocar nada: cada sombra elige su borde cuando le
     // toca salir, y para eso necesita saber dónde estás. Lo único que hay que
     // hacer aquí es olvidar la partida anterior.
     function startShades() {
@@ -410,24 +414,6 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             figEmissive.set(b.emissive, i * 3);
         }
     }
-
-    // Dónde están tus ojos. Es desde donde sale toda la luz que hacés, así que
-    // es también lo que la figura oye.
-    function eyePoint() {
-        return {
-            x: player.position.x,
-            y: player.position.y + player.eyeHeight,
-            z: player.position.z,
-        };
-    }
-
-    // Avisarle. Todo lo que ilumina pasa por acá, que es lo que hace que la
-    // regla sea una sola: la luz es lo que te delata, venga de donde venga.
-    // Ya no hay nadie a quien avisar: estas no oyen, miran. Se queda la
-    // función porque los sitios que hacían ruido —una bengala al caer, una
-    // chispa al chocar— siguen existiendo, y el día que algo vuelva a oír
-    // tiene que engancharse en un sitio y no en seis.
-    function makeNoise() {}
 
     function pickLights() {
         // Las chispas primero y sin pasar por el sorteo de cercanía. Son pocas,
@@ -622,7 +608,6 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         // Y lo oye. Encender una luz es el ruido más grande que podés hacer
         // acá dentro, y tiene que costarte algo: el juego entero es esa
         // moneda, y una llave gratis lo dejaría sin cara ni cruz.
-        makeNoise({ x: sw.x, y: sw.y, z: sw.z });
         rebuildWorld(windowCell);
         if (litRooms.size >= GOAL) {
             won = true;
@@ -640,11 +625,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
     function fireFlare() {
         if (!player) return false;
-        const eye = {
-            x: player.position.x,
-            y: player.position.y + player.eyeHeight,
-            z: player.position.z,
-        };
+        const eye = eyePoint();
         const hit = castRay(world.boxes, eye, player.direction, 45);
         if (!hit) return false;
         flares.push(makeFlare(hit.point, hit.normal));
@@ -652,10 +633,6 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         // caja y una luz, y las dos cosas tienen un sitio contado en el shader.
         while (flares.length > MAX_FLARES) flares.shift();
         rebuildWorld(windowCell);
-        // Una bengala también se oye, pero desde donde cayó y no desde donde
-        // estás. Eso la convierte en un señuelo: tirala lejos y la figura se
-        // va para allá. Es la única forma que hay de mentirle.
-        makeNoise({ x: hit.point.x, y: hit.point.y, z: hit.point.z });
         return true;
     }
 
@@ -665,13 +642,8 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // pasa. Una chispa que se cuela por una puerta alumbra la sala de al lado.
     function fireBurst() {
         if (!player) return 0;
-        const eye = {
-            x: player.position.x,
-            y: player.position.y + player.eyeHeight,
-            z: player.position.z,
-        };
+        const eye = eyePoint();
         const n = photons.fire(eye, player.direction, { count: MAX_PHOTONS });
-        makeNoise(eye);
         pickLights();
         resetAccumulation();
         return n;
@@ -725,8 +697,8 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     const lightsLabel = el("span", { textContent: "0 / 6" });
     const roomLabel = el("span", { textContent: "—" });
     const shadeLabel = el("span", { textContent: "—" });
-    // La chapa de la cacería no dice dónde está: decir dónde está sería quitar
-    // el juego. Dice cuánto aguantás y si te oyó, que es lo que vos sabés.
+    // La chapa no dice dónde están: decirlo sería quitar el juego. Dice
+    // cuántas tenés cerca ahora y cuántas llevás vistas, que es lo que sabrías.
     const shadeChip = el("div", { className: "chip" }, [
         el("small", { textContent: "SOMBRAS" }), shadeLabel,
     ]);
@@ -1111,11 +1083,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             // Los oídos van donde la cámara, cada fotograma: de otro modo un
             // sonido se sitúa contra dónde estabas, no dónde estás, y girar la
             // cabeza no cambiaría de qué lado se oye.
-            const ojo = {
-                x: player.position.x,
-                y: player.position.y + player.eyeHeight,
-                z: player.position.z,
-            };
+            const ojo = eyePoint();
             app.audio.listener({ position: ojo, forward: player.direction, up: { x: 0, y: 1, z: 0 } });
 
             const antes = figCount;
@@ -1271,10 +1239,25 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             const width = targets[0].width;
             const height = targets[0].height;
 
+            const camPos = eyePoint();
             const forward = player.direction;
             const worldUp = { x: 0, y: 1, z: 0 };
             const right = normalise(cross(forward, worldUp));
             const up = cross(right, forward);
+
+            // Los dos pases ven la misma cámara, y tienen que verla igual: el
+            // de presentación dibuja las chispas encima de lo que trazó el
+            // primero, así que una diferencia de un solo uniforme pone el halo
+            // de una chispa a un lado de donde está la chispa. Escritos dos
+            // veces, eso es un error de copiar y pegar esperando a ocurrir.
+            const camara = {
+                uCamPos: [camPos.x, camPos.y, camPos.z],
+                uCamForward: [forward.x, forward.y, forward.z],
+                uCamRight: [right.x, right.y, right.z],
+                uCamUp: [up.x, up.y, up.z],
+                uTanHalfFov: Math.tan((CAMERA_FOV * Math.PI) / 360),
+                uAspect: width / height,
+            };
 
             // Standing still this is a running average, 1/n, which keeps
             // converging for as long as you stand there. Moving, it is set by
@@ -1306,13 +1289,8 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             // completa mientras converge, que es cuando se nota.
             const liveBounces = shift > 1e-5 ? Math.min(bounces, MOVING_BOUNCES) : bounces;
             trace.set({
+                ...camara,
                 uResolution: [width, height],
-                uCamPos: [player.position.x, player.position.y + player.eyeHeight, player.position.z],
-                uCamForward: [forward.x, forward.y, forward.z],
-                uCamRight: [right.x, right.y, right.z],
-                uCamUp: [up.x, up.y, up.z],
-                uTanHalfFov: Math.tan((CAMERA_FOV * Math.PI) / 360),
-                uAspect: width / height,
                 uScene: sceneTexture,
                 uSceneSize: [packed.width, packed.height],
                 uBoxCount: world.boxes.length,
@@ -1409,15 +1387,10 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
             RenderTarget.unbind(gl, canvas);
             present.set({
+                ...camara,
                 uImage: shown,
                 uExposure: exposure,
                 uGuide: guideTarget,
-                uCamPos: [player.position.x, player.position.y + player.eyeHeight, player.position.z],
-                uCamForward: [forward.x, forward.y, forward.z],
-                uCamRight: [right.x, right.y, right.z],
-                uCamUp: [up.x, up.y, up.z],
-                uTanHalfFov: Math.tan((CAMERA_FOV * Math.PI) / 360),
-                uAspect: width / height,
                 uSparkPos: sparkPos,
                 uSparkColor: sparkColor,
                 uSparkCount: glowOn ? sparkCount : 0,
@@ -1435,14 +1408,14 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     };
     app.add(renderer);
 
-    // Y la cacería empieza encendida.
+    // Y las presencias empiezan encendidas.
     //
-    // Estaba detrás del engranaje, en un desplegable, apagada por defecto. Se
-    // reportó tres veces como «nunca apareció» y las tres veces busqué el
-    // fallo en la figura: en cómo camina, en lo rápido que va, en si se la ve.
-    // Todo eso estaba mal y lo arreglé, y seguía sin aparecer, porque en un
-    // teléfono nadie abre un panel de ajustes a buscar un modo que no sabe que
-    // existe. Un juego que hay que encender no es un juego: es una opción.
+    // Esto estuvo detrás del engranaje, en un desplegable, apagado por defecto.
+    // Se reportó tres veces como «nunca apareció» y las tres veces busqué el
+    // fallo en lo que había en la oscuridad. Había fallos de verdad y los
+    // arreglé, y seguía sin aparecer, porque en un teléfono nadie abre un
+    // panel de ajustes a buscar un modo que no sabe que existe. Un juego que
+    // hay que encender no es un juego: es una opción.
     presences = true;
     startShades();
     refreshHud();

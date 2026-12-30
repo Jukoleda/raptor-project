@@ -49,15 +49,15 @@ import { MAX_CELL_BOXES, MAX_CELL_STEPS, MAX_BIG_BOXES } from "./grid.js";
 // queda un 10 % más ruidosa a igualdad de tiempo, así que ahí ya no es gratis
 // sino un cambio de calidad por velocidad. Entrando en el 2 son 20 % más de
 // fotogramas con el mismo ruido a los mismos segundos.
-// Cuántas cajas forman la figura que te caza. Van por uniformes y no por la
-// escena: una sola caja que se mueve obligaria a rehacer textura, rejilla y
-// empaquetado cada fotograma —4,5 ms en un teléfono— para mover una caja. Por
-// uniformes cuesta un test de caja más por rayo, y ya está.
-// Cuantas cajas hay para figuras. Tres por sombra, tres sombras: una caja
-// baja, un torso desplazado hacia donde se asoma —una caja alineada a los ejes
-// no puede inclinarse, asi que la inclinacion se hace a escalones— y la barra
-// de los ojos, que es la unica que brilla. Por eso el color y la emision van
-// por caja y no por figura.
+// Cuantas cajas hay para figuras. Van por uniformes y no por la escena: una
+// sola caja que se mueve obligaria a rehacer textura, rejilla y empaquetado
+// cada fotograma —4,5 ms en un telefono— para mover una caja; por uniformes
+// cuesta un test de caja mas por rayo y ya esta.
+//
+// Son tres por sombra y tres sombras: una caja baja, un torso desplazado hacia
+// donde se asoma —una caja alineada a los ejes no puede inclinarse, asi que la
+// inclinacion se hace a escalones— y la barra de los ojos, que es la unica que
+// brilla. Por eso el color y la emision van por caja y no por figura.
 export const FIGURE_BOXES = 9;
 
 export const RR_FIRST_BOUNCE = 2;
@@ -81,18 +81,26 @@ export const MAX_BOUNCES = 6;
 export const MOVING_LIGHT_SAMPLES = 1;
 export const STILL_LIGHT_SAMPLES = 4;
 
-export const traceFragment = (LIGHT_SAMPLES) => `
-precision highp float;
-
-varying vec2 vUv;
-
+// La camara, declarada una sola vez para los dos shaders. Los dos tienen que
+// verla igual: el pase de presentacion dibuja el halo de las chispas encima de
+// lo que trazo el primero, asi que una diferencia entre las dos listas pone el
+// halo a un lado de donde esta la chispa. Escritas por separado, mantenerlas
+// en sincronia es trabajo manual que nadie recuerda hacer.
+const CAMERA_UNIFORMS = `
 uniform vec2  uResolution;
 uniform vec3  uCamPos;
 uniform vec3  uCamForward;
 uniform vec3  uCamRight;
 uniform vec3  uCamUp;
 uniform float uTanHalfFov;
-uniform float uAspect;
+uniform float uAspect;`;
+
+export const traceFragment = (LIGHT_SAMPLES) => `
+precision highp float;
+
+varying vec2 vUv;
+
+${CAMERA_UNIFORMS}
 
 uniform sampler2D uScene;      // 4 texels per box: min+mat, max, albedo, emissive
 uniform vec2  uSceneSize;
@@ -127,7 +135,9 @@ uniform int   uSparkCount;
 // permite comprobar justamente eso en vez de declararlo.
 uniform float uRoulette;
 
-// La figura. Tres cajas, su color, y cuantas de ellas valen ahora mismo.
+// Las figuras. Sus cajas, el color y la emision de cada una, y cuantas valen
+// ahora mismo. Van por uniformes y no por la escena: moverlas ahi costaria
+// rehacer textura, rejilla y empaquetado enteros en cada fotograma.
 uniform vec3  uFigMin[${FIGURE_BOXES}];
 uniform vec3  uFigMax[${FIGURE_BOXES}];
 uniform vec3  uFigAlbedo[${FIGURE_BOXES}];
@@ -229,6 +239,26 @@ vec2 cellListAt(vec2 cell) {
         (cell.y + 0.5) / uGridDims.y)).rg;
 }
 
+// Una caja contra el rayo, y se queda con ella si es la mas cercana hasta
+// ahora. Estaba escrito tres veces —sin rejilla, cajas grandes, y dentro de
+// cada celda— y es el bucle mas interno del trazador entero: cambiarlo en dos
+// de los tres sitios deja un edificio que se ve distinto segun por donde pase
+// el rayo, que es la clase de fallo que no se encuentra mirando.
+//
+// Va por inout y no devolviendo una estructura porque GLSL ES 1.0 no las
+// tiene comodas, y los tres sitios ya llevaban estas tres variables delante.
+bool testBox(vec3 ro, vec3 invDir, float row, inout float bestT, inout float bestRow, inout vec3 bestLo) {
+    vec4 a = sceneTexel(row, 0.0);
+    vec4 b = sceneTexel(row, 1.0);
+    gTests += 1.0;
+    float tNear;
+    vec3 lo;
+    if (!slab(ro, invDir, a.xyz, b.xyz, tNear, lo)) return false;
+    if (tNear <= EPS || tNear >= bestT) return false;
+    bestT = tNear; bestRow = row; bestLo = lo;
+    return true;
+}
+
 // One traversal for both questions a ray asks. The anyHit flag is the
 // difference between "what is the nearest thing" and "is there anything at
 // all", and a shadow ray only ever asks the second, so it stops at the first
@@ -248,15 +278,7 @@ bool traverse(vec3 ro, vec3 rd, float maxDist, bool anyHit,
         for (int i = 0; i < ${MAX_BOXES}; i++) {
             if (float(i) >= uBoxCount) break;
             float row = float(i);
-            vec4 a = sceneTexel(row, 0.0);
-            vec4 b = sceneTexel(row, 1.0);
-            gTests += 1.0;
-            float tNear;
-            vec3 lo;
-            if (!slab(ro, invDir, a.xyz, b.xyz, tNear, lo)) continue;
-            if (tNear <= EPS || tNear >= bestT) continue;
-            bestT = tNear; bestRow = row; bestLo = lo;
-            if (anyHit) return true;
+            if (testBox(ro, invDir, row, bestT, bestRow, bestLo) && anyHit) return true;
         }
         return bestRow >= 0.0;
     }
@@ -266,15 +288,7 @@ bool traverse(vec3 ro, vec3 rd, float maxDist, bool anyHit,
     for (int i = 0; i < ${MAX_BIG_BOXES}; i++) {
         if (float(i) >= uBigCount) break;
         float row = uBigBoxes[i];
-        vec4 a = sceneTexel(row, 0.0);
-        vec4 b = sceneTexel(row, 1.0);
-        gTests += 1.0;
-        float tNear;
-        vec3 lo;
-        if (!slab(ro, invDir, a.xyz, b.xyz, tNear, lo)) continue;
-        if (tNear <= EPS || tNear >= bestT) continue;
-        bestT = tNear; bestRow = row; bestLo = lo;
-        if (anyHit) return true;
+        if (testBox(ro, invDir, row, bestT, bestRow, bestLo) && anyHit) return true;
     }
 
     // --- DDA through the grid ---
@@ -303,15 +317,7 @@ bool traverse(vec3 ro, vec3 rd, float maxDist, bool anyHit,
         for (int k = 0; k < ${MAX_CELL_BOXES}; k++) {
             if (float(k) >= list.y) break;
             float row = boxIndexAt(list.x + float(k));
-            vec4 a = sceneTexel(row, 0.0);
-            vec4 b = sceneTexel(row, 1.0);
-            gTests += 1.0;
-            float tNear;
-            vec3 lo;
-            if (!slab(ro, invDir, a.xyz, b.xyz, tNear, lo)) continue;
-            if (tNear <= EPS || tNear >= bestT) continue;
-            bestT = tNear; bestRow = row; bestLo = lo;
-            if (anyHit) return true;
+            if (testBox(ro, invDir, row, bestT, bestRow, bestLo) && anyHit) return true;
         }
 
         // The whole point: once the nearest hit so far lies inside the cell we
@@ -328,7 +334,7 @@ bool traverse(vec3 ro, vec3 rd, float maxDist, bool anyHit,
 // Nearest hit, with the surface it belongs to. Only the geometry is read while
 // searching — two texels a box — and the material is fetched once, after, for
 // the box that won.
-// La figura, probada aparte de la escena. No esta en la rejilla ni en la
+// Las figuras, probadas aparte de la escena. No estan en la rejilla ni en la
 // textura: esas describen un edificio que no se mueve, y rehacerlas cada
 // fotograma para mover tres cajas costaria mas que probarlas a mano en cada
 // rayo. Son tres tests de caja; la rejilla ahorra cientos.
@@ -361,7 +367,7 @@ bool traceScene(vec3 ro, vec3 rd, out float bestT, out vec3 normal,
     float bestRow;
     bool edificio = traverse(ro, rd, INF, false, bestT, bestLo, bestRow);
 
-    // Y la figura, si esta mas cerca que la pared que haya detras. Probarla
+    // Y las figuras, si alguna esta mas cerca que la pared de detras. Probarlas
     // despues y no antes es lo que la deja quedar tapada por una puerta.
     float ht;
     vec3 hlo;
@@ -390,7 +396,7 @@ bool occluded(vec3 ro, vec3 rd, float maxDist) {
     vec3 lo;
     float row;
     if (traverse(ro, rd, maxDist, true, t, lo, row)) return true;
-    // La figura tapa la luz como cualquier otra cosa. Sin esto no tiene
+    // Una figura tapa la luz como cualquier otra cosa. Sin esto no tiene
     // sombra, y algo sin sombra se lee como pegado encima de la imagen.
     float ht;
     vec3 hlo;
@@ -747,7 +753,7 @@ vec3 trace(vec3 ro, vec3 rd, out float detail) {
 
         // Solo en el primer choque, y solo en lo que no emite ni refleja: una
         // junta sobre una lampara es una grieta en la lampara, y sobre la
-        // figura que te caza son azulejos sobre el monstruo.
+        // sombra que se asoma son azulejos sobre el monstruo.
         if (bounce == 0 && material < 0.5 && dot(emissive, emissive) <= 0.0) {
             // Cuanto mide un pixel SOBRE ESTA SUPERFICIE: el angulo que
             // abarca un pixel por lo lejos que esta, dividido por lo de canto
@@ -953,13 +959,7 @@ uniform float uExposure;
 // El halo no tiene ruido que quitar: es una formula cerrada, no una muestra.
 // Lo que no tiene ruido no pasa por el quitarruidos.
 uniform sampler2D uGuide;      // normal en xyz, distancia del primer choque en a
-uniform vec2  uResolution;
-uniform vec3  uCamPos;
-uniform vec3  uCamForward;
-uniform vec3  uCamRight;
-uniform vec3  uCamUp;
-uniform float uTanHalfFov;
-uniform float uAspect;
+${CAMERA_UNIFORMS}
 uniform vec3  uSparkPos[${MAX_LIGHTS}];
 uniform vec3  uSparkColor[${MAX_LIGHTS}];
 uniform int   uSparkCount;

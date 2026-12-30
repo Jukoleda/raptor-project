@@ -4436,15 +4436,15 @@ function buildGrid(boxes, { cells = GRID_CELLS, margin = 0.5, bigShare = 0.4 } =
 // queda un 10 % más ruidosa a igualdad de tiempo, así que ahí ya no es gratis
 // sino un cambio de calidad por velocidad. Entrando en el 2 son 20 % más de
 // fotogramas con el mismo ruido a los mismos segundos.
-// Cuántas cajas forman la figura que te caza. Van por uniformes y no por la
-// escena: una sola caja que se mueve obligaria a rehacer textura, rejilla y
-// empaquetado cada fotograma —4,5 ms en un teléfono— para mover una caja. Por
-// uniformes cuesta un test de caja más por rayo, y ya está.
-// Cuantas cajas hay para figuras. Tres por sombra, tres sombras: una caja
-// baja, un torso desplazado hacia donde se asoma —una caja alineada a los ejes
-// no puede inclinarse, asi que la inclinacion se hace a escalones— y la barra
-// de los ojos, que es la unica que brilla. Por eso el color y la emision van
-// por caja y no por figura.
+// Cuantas cajas hay para figuras. Van por uniformes y no por la escena: una
+// sola caja que se mueve obligaria a rehacer textura, rejilla y empaquetado
+// cada fotograma —4,5 ms en un telefono— para mover una caja; por uniformes
+// cuesta un test de caja mas por rayo y ya esta.
+//
+// Son tres por sombra y tres sombras: una caja baja, un torso desplazado hacia
+// donde se asoma —una caja alineada a los ejes no puede inclinarse, asi que la
+// inclinacion se hace a escalones— y la barra de los ojos, que es la unica que
+// brilla. Por eso el color y la emision van por caja y no por figura.
 const FIGURE_BOXES = 9;
 
 const RR_FIRST_BOUNCE = 2;
@@ -4468,18 +4468,26 @@ const MAX_BOUNCES = 6;
 const MOVING_LIGHT_SAMPLES = 1;
 const STILL_LIGHT_SAMPLES = 4;
 
-const traceFragment = (LIGHT_SAMPLES) => `
-precision highp float;
-
-varying vec2 vUv;
-
+// La camara, declarada una sola vez para los dos shaders. Los dos tienen que
+// verla igual: el pase de presentacion dibuja el halo de las chispas encima de
+// lo que trazo el primero, asi que una diferencia entre las dos listas pone el
+// halo a un lado de donde esta la chispa. Escritas por separado, mantenerlas
+// en sincronia es trabajo manual que nadie recuerda hacer.
+const CAMERA_UNIFORMS = `
 uniform vec2  uResolution;
 uniform vec3  uCamPos;
 uniform vec3  uCamForward;
 uniform vec3  uCamRight;
 uniform vec3  uCamUp;
 uniform float uTanHalfFov;
-uniform float uAspect;
+uniform float uAspect;`;
+
+const traceFragment = (LIGHT_SAMPLES) => `
+precision highp float;
+
+varying vec2 vUv;
+
+${CAMERA_UNIFORMS}
 
 uniform sampler2D uScene;      // 4 texels per box: min+mat, max, albedo, emissive
 uniform vec2  uSceneSize;
@@ -4514,7 +4522,9 @@ uniform int   uSparkCount;
 // permite comprobar justamente eso en vez de declararlo.
 uniform float uRoulette;
 
-// La figura. Tres cajas, su color, y cuantas de ellas valen ahora mismo.
+// Las figuras. Sus cajas, el color y la emision de cada una, y cuantas valen
+// ahora mismo. Van por uniformes y no por la escena: moverlas ahi costaria
+// rehacer textura, rejilla y empaquetado enteros en cada fotograma.
 uniform vec3  uFigMin[${FIGURE_BOXES}];
 uniform vec3  uFigMax[${FIGURE_BOXES}];
 uniform vec3  uFigAlbedo[${FIGURE_BOXES}];
@@ -4616,6 +4626,26 @@ vec2 cellListAt(vec2 cell) {
         (cell.y + 0.5) / uGridDims.y)).rg;
 }
 
+// Una caja contra el rayo, y se queda con ella si es la mas cercana hasta
+// ahora. Estaba escrito tres veces —sin rejilla, cajas grandes, y dentro de
+// cada celda— y es el bucle mas interno del trazador entero: cambiarlo en dos
+// de los tres sitios deja un edificio que se ve distinto segun por donde pase
+// el rayo, que es la clase de fallo que no se encuentra mirando.
+//
+// Va por inout y no devolviendo una estructura porque GLSL ES 1.0 no las
+// tiene comodas, y los tres sitios ya llevaban estas tres variables delante.
+bool testBox(vec3 ro, vec3 invDir, float row, inout float bestT, inout float bestRow, inout vec3 bestLo) {
+    vec4 a = sceneTexel(row, 0.0);
+    vec4 b = sceneTexel(row, 1.0);
+    gTests += 1.0;
+    float tNear;
+    vec3 lo;
+    if (!slab(ro, invDir, a.xyz, b.xyz, tNear, lo)) return false;
+    if (tNear <= EPS || tNear >= bestT) return false;
+    bestT = tNear; bestRow = row; bestLo = lo;
+    return true;
+}
+
 // One traversal for both questions a ray asks. The anyHit flag is the
 // difference between "what is the nearest thing" and "is there anything at
 // all", and a shadow ray only ever asks the second, so it stops at the first
@@ -4635,15 +4665,7 @@ bool traverse(vec3 ro, vec3 rd, float maxDist, bool anyHit,
         for (int i = 0; i < ${MAX_BOXES}; i++) {
             if (float(i) >= uBoxCount) break;
             float row = float(i);
-            vec4 a = sceneTexel(row, 0.0);
-            vec4 b = sceneTexel(row, 1.0);
-            gTests += 1.0;
-            float tNear;
-            vec3 lo;
-            if (!slab(ro, invDir, a.xyz, b.xyz, tNear, lo)) continue;
-            if (tNear <= EPS || tNear >= bestT) continue;
-            bestT = tNear; bestRow = row; bestLo = lo;
-            if (anyHit) return true;
+            if (testBox(ro, invDir, row, bestT, bestRow, bestLo) && anyHit) return true;
         }
         return bestRow >= 0.0;
     }
@@ -4653,15 +4675,7 @@ bool traverse(vec3 ro, vec3 rd, float maxDist, bool anyHit,
     for (int i = 0; i < ${MAX_BIG_BOXES}; i++) {
         if (float(i) >= uBigCount) break;
         float row = uBigBoxes[i];
-        vec4 a = sceneTexel(row, 0.0);
-        vec4 b = sceneTexel(row, 1.0);
-        gTests += 1.0;
-        float tNear;
-        vec3 lo;
-        if (!slab(ro, invDir, a.xyz, b.xyz, tNear, lo)) continue;
-        if (tNear <= EPS || tNear >= bestT) continue;
-        bestT = tNear; bestRow = row; bestLo = lo;
-        if (anyHit) return true;
+        if (testBox(ro, invDir, row, bestT, bestRow, bestLo) && anyHit) return true;
     }
 
     // --- DDA through the grid ---
@@ -4690,15 +4704,7 @@ bool traverse(vec3 ro, vec3 rd, float maxDist, bool anyHit,
         for (int k = 0; k < ${MAX_CELL_BOXES}; k++) {
             if (float(k) >= list.y) break;
             float row = boxIndexAt(list.x + float(k));
-            vec4 a = sceneTexel(row, 0.0);
-            vec4 b = sceneTexel(row, 1.0);
-            gTests += 1.0;
-            float tNear;
-            vec3 lo;
-            if (!slab(ro, invDir, a.xyz, b.xyz, tNear, lo)) continue;
-            if (tNear <= EPS || tNear >= bestT) continue;
-            bestT = tNear; bestRow = row; bestLo = lo;
-            if (anyHit) return true;
+            if (testBox(ro, invDir, row, bestT, bestRow, bestLo) && anyHit) return true;
         }
 
         // The whole point: once the nearest hit so far lies inside the cell we
@@ -4715,7 +4721,7 @@ bool traverse(vec3 ro, vec3 rd, float maxDist, bool anyHit,
 // Nearest hit, with the surface it belongs to. Only the geometry is read while
 // searching — two texels a box — and the material is fetched once, after, for
 // the box that won.
-// La figura, probada aparte de la escena. No esta en la rejilla ni en la
+// Las figuras, probadas aparte de la escena. No estan en la rejilla ni en la
 // textura: esas describen un edificio que no se mueve, y rehacerlas cada
 // fotograma para mover tres cajas costaria mas que probarlas a mano en cada
 // rayo. Son tres tests de caja; la rejilla ahorra cientos.
@@ -4748,7 +4754,7 @@ bool traceScene(vec3 ro, vec3 rd, out float bestT, out vec3 normal,
     float bestRow;
     bool edificio = traverse(ro, rd, INF, false, bestT, bestLo, bestRow);
 
-    // Y la figura, si esta mas cerca que la pared que haya detras. Probarla
+    // Y las figuras, si alguna esta mas cerca que la pared de detras. Probarlas
     // despues y no antes es lo que la deja quedar tapada por una puerta.
     float ht;
     vec3 hlo;
@@ -4777,7 +4783,7 @@ bool occluded(vec3 ro, vec3 rd, float maxDist) {
     vec3 lo;
     float row;
     if (traverse(ro, rd, maxDist, true, t, lo, row)) return true;
-    // La figura tapa la luz como cualquier otra cosa. Sin esto no tiene
+    // Una figura tapa la luz como cualquier otra cosa. Sin esto no tiene
     // sombra, y algo sin sombra se lee como pegado encima de la imagen.
     float ht;
     vec3 hlo;
@@ -5134,7 +5140,7 @@ vec3 trace(vec3 ro, vec3 rd, out float detail) {
 
         // Solo en el primer choque, y solo en lo que no emite ni refleja: una
         // junta sobre una lampara es una grieta en la lampara, y sobre la
-        // figura que te caza son azulejos sobre el monstruo.
+        // sombra que se asoma son azulejos sobre el monstruo.
         if (bounce == 0 && material < 0.5 && dot(emissive, emissive) <= 0.0) {
             // Cuanto mide un pixel SOBRE ESTA SUPERFICIE: el angulo que
             // abarca un pixel por lo lejos que esta, dividido por lo de canto
@@ -5340,13 +5346,7 @@ uniform float uExposure;
 // El halo no tiene ruido que quitar: es una formula cerrada, no una muestra.
 // Lo que no tiene ruido no pasa por el quitarruidos.
 uniform sampler2D uGuide;      // normal en xyz, distancia del primer choque en a
-uniform vec2  uResolution;
-uniform vec3  uCamPos;
-uniform vec3  uCamForward;
-uniform vec3  uCamRight;
-uniform vec3  uCamUp;
-uniform float uTanHalfFov;
-uniform float uAspect;
+${CAMERA_UNIFORMS}
 uniform vec3  uSparkPos[${MAX_LIGHTS}];
 uniform vec3  uSparkColor[${MAX_LIGHTS}];
 uniform int   uSparkCount;
@@ -6433,14 +6433,18 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     const lightColor = new Float32Array(MAX_LIGHTS * 3);
     let litCount = 0;
 
-    // Las cajas de la figura, a los uniformes. Se vuelve a hacer cada
-    // fotograma en que se mueve, y es una copia de dieciocho números: por eso
-    // va por uniformes y no por la escena, donde moverla costaría rehacer
-    // textura, rejilla y empaquetado enteros.
-    // Empezar. La figura entra lejos y por detrás: lo bastante para que la
-    // primera vez que la oigas ya esté caminando, y no tanto como para que la
-    // partida empiece con una persecución.
-    // Arrancar ya no es colocar nada: cada sombra elige su borde cuando le
+    // Dónde están tus ojos. De aquí sale todo: la cámara, el haz de la
+    // linterna, el origen de una bengala y los oídos. Estaba escrito a mano en
+    // cinco sitios, que es cinco sitios donde `eyeHeight` puede quedar fuera.
+    function eyePoint() {
+        return {
+            x: player.position.x,
+            y: player.position.y + player.eyeHeight,
+            z: player.position.z,
+        };
+    }
+
+    // Arrancar no es colocar nada: cada sombra elige su borde cuando le
     // toca salir, y para eso necesita saber dónde estás. Lo único que hay que
     // hacer aquí es olvidar la partida anterior.
     function startShades() {
@@ -6493,24 +6497,6 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             figEmissive.set(b.emissive, i * 3);
         }
     }
-
-    // Dónde están tus ojos. Es desde donde sale toda la luz que hacés, así que
-    // es también lo que la figura oye.
-    function eyePoint() {
-        return {
-            x: player.position.x,
-            y: player.position.y + player.eyeHeight,
-            z: player.position.z,
-        };
-    }
-
-    // Avisarle. Todo lo que ilumina pasa por acá, que es lo que hace que la
-    // regla sea una sola: la luz es lo que te delata, venga de donde venga.
-    // Ya no hay nadie a quien avisar: estas no oyen, miran. Se queda la
-    // función porque los sitios que hacían ruido —una bengala al caer, una
-    // chispa al chocar— siguen existiendo, y el día que algo vuelva a oír
-    // tiene que engancharse en un sitio y no en seis.
-    function makeNoise() {}
 
     function pickLights() {
         // Las chispas primero y sin pasar por el sorteo de cercanía. Son pocas,
@@ -6705,7 +6691,6 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         // Y lo oye. Encender una luz es el ruido más grande que podés hacer
         // acá dentro, y tiene que costarte algo: el juego entero es esa
         // moneda, y una llave gratis lo dejaría sin cara ni cruz.
-        makeNoise({ x: sw.x, y: sw.y, z: sw.z });
         rebuildWorld(windowCell);
         if (litRooms.size >= GOAL) {
             won = true;
@@ -6723,11 +6708,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
     function fireFlare() {
         if (!player) return false;
-        const eye = {
-            x: player.position.x,
-            y: player.position.y + player.eyeHeight,
-            z: player.position.z,
-        };
+        const eye = eyePoint();
         const hit = castRay(world.boxes, eye, player.direction, 45);
         if (!hit) return false;
         flares.push(makeFlare(hit.point, hit.normal));
@@ -6735,10 +6716,6 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         // caja y una luz, y las dos cosas tienen un sitio contado en el shader.
         while (flares.length > MAX_FLARES) flares.shift();
         rebuildWorld(windowCell);
-        // Una bengala también se oye, pero desde donde cayó y no desde donde
-        // estás. Eso la convierte en un señuelo: tirala lejos y la figura se
-        // va para allá. Es la única forma que hay de mentirle.
-        makeNoise({ x: hit.point.x, y: hit.point.y, z: hit.point.z });
         return true;
     }
 
@@ -6748,13 +6725,8 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // pasa. Una chispa que se cuela por una puerta alumbra la sala de al lado.
     function fireBurst() {
         if (!player) return 0;
-        const eye = {
-            x: player.position.x,
-            y: player.position.y + player.eyeHeight,
-            z: player.position.z,
-        };
+        const eye = eyePoint();
         const n = photons.fire(eye, player.direction, { count: MAX_PHOTONS });
-        makeNoise(eye);
         pickLights();
         resetAccumulation();
         return n;
@@ -6808,8 +6780,8 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     const lightsLabel = el("span", { textContent: "0 / 6" });
     const roomLabel = el("span", { textContent: "—" });
     const shadeLabel = el("span", { textContent: "—" });
-    // La chapa de la cacería no dice dónde está: decir dónde está sería quitar
-    // el juego. Dice cuánto aguantás y si te oyó, que es lo que vos sabés.
+    // La chapa no dice dónde están: decirlo sería quitar el juego. Dice
+    // cuántas tenés cerca ahora y cuántas llevás vistas, que es lo que sabrías.
     const shadeChip = el("div", { className: "chip" }, [
         el("small", { textContent: "SOMBRAS" }), shadeLabel,
     ]);
@@ -7194,11 +7166,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             // Los oídos van donde la cámara, cada fotograma: de otro modo un
             // sonido se sitúa contra dónde estabas, no dónde estás, y girar la
             // cabeza no cambiaría de qué lado se oye.
-            const ojo = {
-                x: player.position.x,
-                y: player.position.y + player.eyeHeight,
-                z: player.position.z,
-            };
+            const ojo = eyePoint();
             app.audio.listener({ position: ojo, forward: player.direction, up: { x: 0, y: 1, z: 0 } });
 
             const antes = figCount;
@@ -7354,10 +7322,25 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             const width = targets[0].width;
             const height = targets[0].height;
 
+            const camPos = eyePoint();
             const forward = player.direction;
             const worldUp = { x: 0, y: 1, z: 0 };
             const right = normalise(cross(forward, worldUp));
             const up = cross(right, forward);
+
+            // Los dos pases ven la misma cámara, y tienen que verla igual: el
+            // de presentación dibuja las chispas encima de lo que trazó el
+            // primero, así que una diferencia de un solo uniforme pone el halo
+            // de una chispa a un lado de donde está la chispa. Escritos dos
+            // veces, eso es un error de copiar y pegar esperando a ocurrir.
+            const camara = {
+                uCamPos: [camPos.x, camPos.y, camPos.z],
+                uCamForward: [forward.x, forward.y, forward.z],
+                uCamRight: [right.x, right.y, right.z],
+                uCamUp: [up.x, up.y, up.z],
+                uTanHalfFov: Math.tan((CAMERA_FOV * Math.PI) / 360),
+                uAspect: width / height,
+            };
 
             // Standing still this is a running average, 1/n, which keeps
             // converging for as long as you stand there. Moving, it is set by
@@ -7389,13 +7372,8 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             // completa mientras converge, que es cuando se nota.
             const liveBounces = shift > 1e-5 ? Math.min(bounces, MOVING_BOUNCES) : bounces;
             trace.set({
+                ...camara,
                 uResolution: [width, height],
-                uCamPos: [player.position.x, player.position.y + player.eyeHeight, player.position.z],
-                uCamForward: [forward.x, forward.y, forward.z],
-                uCamRight: [right.x, right.y, right.z],
-                uCamUp: [up.x, up.y, up.z],
-                uTanHalfFov: Math.tan((CAMERA_FOV * Math.PI) / 360),
-                uAspect: width / height,
                 uScene: sceneTexture,
                 uSceneSize: [packed.width, packed.height],
                 uBoxCount: world.boxes.length,
@@ -7492,15 +7470,10 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
             RenderTarget.unbind(gl, canvas);
             present.set({
+                ...camara,
                 uImage: shown,
                 uExposure: exposure,
                 uGuide: guideTarget,
-                uCamPos: [player.position.x, player.position.y + player.eyeHeight, player.position.z],
-                uCamForward: [forward.x, forward.y, forward.z],
-                uCamRight: [right.x, right.y, right.z],
-                uCamUp: [up.x, up.y, up.z],
-                uTanHalfFov: Math.tan((CAMERA_FOV * Math.PI) / 360),
-                uAspect: width / height,
                 uSparkPos: sparkPos,
                 uSparkColor: sparkColor,
                 uSparkCount: glowOn ? sparkCount : 0,
@@ -7518,14 +7491,14 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     };
     app.add(renderer);
 
-    // Y la cacería empieza encendida.
+    // Y las presencias empiezan encendidas.
     //
-    // Estaba detrás del engranaje, en un desplegable, apagada por defecto. Se
-    // reportó tres veces como «nunca apareció» y las tres veces busqué el
-    // fallo en la figura: en cómo camina, en lo rápido que va, en si se la ve.
-    // Todo eso estaba mal y lo arreglé, y seguía sin aparecer, porque en un
-    // teléfono nadie abre un panel de ajustes a buscar un modo que no sabe que
-    // existe. Un juego que hay que encender no es un juego: es una opción.
+    // Esto estuvo detrás del engranaje, en un desplegable, apagado por defecto.
+    // Se reportó tres veces como «nunca apareció» y las tres veces busqué el
+    // fallo en lo que había en la oscuridad. Había fallos de verdad y los
+    // arreglé, y seguía sin aparecer, porque en un teléfono nadie abre un
+    // panel de ajustes a buscar un modo que no sabe que existe. Un juego que
+    // hay que encender no es un juego: es una opción.
     presences = true;
     startShades();
     refreshHud();

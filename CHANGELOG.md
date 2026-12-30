@@ -4,6 +4,48 @@ Todos los cambios notables de este proyecto se documentan en este archivo.
 
 El formato está basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/).
 
+## [0.21.1] - 2026-12-30
+
+Repaso de limpieza. No cambia nada de lo que se ve: la imagen sale idéntica a
+muestras iguales, comprobado.
+
+### Añadido
+- **El build rechaza claves repetidas dentro de un mismo objeto.** Dos veces en
+  este proyecto una clave duplicada —las dos en el handle de depuración de Las
+  Salas, que tiene cien entradas— devolvió algo razonable pero de otra cosa.
+  JavaScript no se queja: se queda con la última, en silencio, y `node --check`
+  tampoco dice nada porque es código válido. Ahora el bundle no se escribe.
+  Comprobado reintroduciendo el fallo exacto: lo caza.
+
+### Cambiado
+- **El test de caja del trazador estaba escrito tres veces** —sin rejilla,
+  cajas grandes, y dentro de cada celda— y es el bucle más interno de todo el
+  renderizador. Ahora es una función. Medido a muestras fijas: la imagen sale
+  **igual al 0,00 %**, y la velocidad da 0,97× / 0,97× / 1,02× / 1,11× según el
+  orden en que se midan, o sea nada.
+- **La cámara se declaraba dos veces en GLSL** y se mandaba dos veces desde
+  JavaScript, una por pase. Los dos pases tienen que verla igual: el de
+  presentación dibuja el halo de las chispas encima de lo que trazó el primero,
+  así que una diferencia de un uniforme pone el halo a un lado de la chispa.
+- **El punto del ojo se armaba a mano en cinco sitios.** De ahí sale la cámara,
+  el haz, el origen de una bengala y los oídos; cinco sitios son cinco sitios
+  donde `eyeHeight` puede quedarse fuera.
+
+### Quitado
+- `salas/pathfind.js` y su suite. Buscaba camino por el hash sin mirar una sola
+  caja, y era para el perseguidor: desde que las sombras no caminan, no lo
+  llama nadie. Está en el historial si algo vuelve a necesitar andar.
+- `makeNoise()`, que había quedado como función vacía llamada desde tres
+  sitios «por si acaso», y dos importaciones sin usar.
+- Los comentarios que describían al perseguidor en código que ya es de las
+  sombras.
+
+### Medido de paso
+- El brillo medio de una escena **todavía está subiendo a 28 muestras**: 10 dan
+  0,441 y 28 dan 0,525. Comparar dos builds a tiempo fijo compara la velocidad
+  del emulador, no la imagen — es lo que hizo que un A/B diera «5,9 % distinto»
+  cuando los dos archivos daban los dos valores.
+
 ## [0.21.0] - 2026-12-30
 
 ### Añadido
