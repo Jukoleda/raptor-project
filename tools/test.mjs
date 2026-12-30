@@ -13,6 +13,7 @@
 // The graphics stack is software (SwiftShader), so this works headless on CI
 // with no GPU.
 
+import { readFile } from "fs/promises";
 import { spawnSync } from "child_process";
 import { fileURLToPath } from "url";
 import { dirname, join } from "path";
@@ -4115,6 +4116,139 @@ suite("mobile", async () => {
     }
 });
 
+
+suite("el azar y la cola", async () => {
+    // --- El generador ------------------------------------------------------
+    //
+    // El trazador pide millones de números al azar por fotograma y los usa
+    // para elegir direcciones. Si el generador no reparte bien, no sale ruido:
+    // salen direcciones preferidas, y la luz indirecta va sistemáticamente al
+    // sitio equivocado. Eso no se nota mirando —se ve como una imagen -- y no
+    // se va con más muestras, porque no es ruido, es sesgo.
+    //
+    // El que había encadenaba hash11 sobre flotantes consecutivos: media
+    // 0,4956 en vez de 0,5, y en dos dimensiones algunas direcciones salían un
+    // 30 % más a menudo que otras. Esta prueba es la guardia.
+    //
+    // Los hashes van transcritos a JS con Math.fround para imitar los floats
+    // de 32 bits del shader. Si se tocan allí, hay que tocarlos aquí.
+    const f = Math.fround;
+    const fract = (x) => f(x - Math.floor(x));
+    const hash12 = (x, y) => {
+        let p0 = fract(f(x * 0.1031)), p1 = fract(f(y * 0.1031)), p2 = fract(f(x * 0.1031));
+        const d = f(p0 * f(p1 + 33.33) + p1 * f(p2 + 33.33) + p2 * f(p0 + 33.33));
+        p0 = f(p0 + d); p1 = f(p1 + d); p2 = f(p2 + d);
+        return fract(f(f(p0 + p1) * p2));
+    };
+    // Tal y como lo pide el shader. El índice mueve LAS DOS componentes: con
+    // una sola, dos llamadas seguidas comparten la otra y los pares salen peor
+    // repartidos — chi² de 302 contra 252.
+    const rand = (px, py, k, frame) =>
+        hash12(f(px + f(k * 113.7)), f(py + f(frame * 0.7919) + f(k * 57.31)));
+
+    const G1 = 10, G2 = 16;
+    const uno = new Array(G1).fill(0);
+    const dos = new Array(G2 * G2).fill(0);
+    let suma = 0, n = 0, pares = 0;
+    for (let px = 0; px < 220; px++) {
+        for (let py = 0; py < 220; py++) {
+            for (let frame = 0; frame < 6; frame++) {
+                for (let k = 1; k <= 8; k += 2) {
+                    const a = rand(px, py, k, frame);
+                    const b = rand(px, py, k + 1, frame);
+                    suma += a + b; n += 2;
+                    uno[Math.min(G1 - 1, (a * G1) | 0)]++;
+                    uno[Math.min(G1 - 1, (b * G1) | 0)]++;
+                    dos[Math.min(G2 - 1, (a * G2) | 0) * G2 + Math.min(G2 - 1, (b * G2) | 0)]++;
+                    pares++;
+                }
+            }
+        }
+    }
+    const chi = (celdas, total) => {
+        const esp = total / celdas.length;
+        return celdas.reduce((s, c) => s + ((c - esp) ** 2) / esp, 0);
+    };
+    const media = suma / n;
+    const chi1 = chi(uno, n);
+    const chi2 = chi(dos, pares);
+    // Umbrales al 1 %: 21,7 con 9 grados de libertad, 310 con 255.
+    ok("el azar reparte bien de uno en uno",
+        Math.abs(media - 0.5) < 0.002 && chi1 < 21.7,
+        `${n.toLocaleString()} números: media ${media.toFixed(5)} (ideal 0,5) `
+        + `y chi² ${chi1.toFixed(0)} sobre diez décimos (umbral al 1 % 21,7; `
+        + `el generador anterior daba 0,49560 y 2317)`);
+    ok("y de dos en dos, que es como se pide una dirección",
+        chi2 < 310,
+        `${pares.toLocaleString()} pares en una rejilla de ${G2}×${G2}: chi² ${chi2.toFixed(0)} `
+        + `(umbral al 1 % 310; el anterior daba 13620, con direcciones que salían `
+        + `un 30 % más a menudo que otras)`);
+
+    // Y que nadie vuelva a encadenar hash11 sobre flotantes consecutivos.
+    const fuente = await readFile(join(root, "salas/tracer.js"), "utf8");
+    ok("y el shader no vuelve al generador encadenado",
+        !/gSeed\s*\+=\s*1\.0/.test(fuente) && /gWhite\s*\+=\s*1\.0/.test(fuente),
+        "rand() indexa el hash en vez de encadenarlo sobre su propia salida");
+
+    // --- La cola -----------------------------------------------------------
+    const { page } = await open("salas.html");
+    await page.waitForFunction(() => !!window.raptorSalas, { timeout: 60000 });
+    await page.mouse.click(600, 400);
+
+    const cola = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        const espera = (ms) => new Promise((r) => setTimeout(r, ms));
+        api.setScale(0); api.denoise = 0; api.presences = false;
+        api.clearFlares(); api.clearBurst();
+        const p = api.player; p.yaw = 35; p.pitch = -5;
+
+        // El fondo sale de la escena, no de una constante: con el edificio
+        // apagado no hay luz múltiple que reponer, y una constante pintaría de
+        // gris algo que tiene que estar negro.
+        api.lamps = false; await espera(300);
+        const apagado = api.tailAmbient;
+        api.lamps = true; await espera(400);
+        const encendido = api.tailAmbient;
+
+        const l = (a, o) => 0.2126 * a[o] + 0.7152 * a[o + 1] + 0.0722 * a[o + 2];
+        const foto = async (reb, prop, amb, n) => {
+            api.bounces = reb; api.tail = prop; api.tailAmbient = amb;
+            await espera(200); api.resetAccumulation();
+            const hasta = Date.now() + 120000;
+            while (api.samples < n && Date.now() < hasta) await espera(150);
+            return Float32Array.from(api.readShown());
+        };
+        const N = 60;
+        const ref = await foto(6, 0, 0, N);
+        const error = (a) => {
+            let d = 0, br = 0, n = 0;
+            for (let o = 0; o < a.length; o += 4) {
+                const c = l(a, o); d += Math.abs(c - l(ref, o)); br += c; n++;
+            }
+            return { d: d / n, br: br / n };
+        };
+        const base = error(ref).br;
+        const sin = error(await foto(2, 0, 0, N));
+        const con = error(await foto(2, 0.12, encendido, N));
+        api.tail = 0.12; api.tailAmbient = encendido;
+        return {
+            apagado, encendido,
+            luzSin: 100 * sin.br / base, luzCon: 100 * con.br / base,
+            errSin: sin.d, errCon: con.d,
+        };
+    });
+    ok("el fondo de la cola sale de la escena, y es cero a oscuras",
+        cola.apagado === 0 && cola.encendido > 0.02,
+        `con las lámparas apagadas vale ${cola.apagado} —un edificio a oscuras no `
+        + `tiene luz múltiple que reponer— y con la planta entera, ${cola.encendido.toFixed(4)}`);
+    ok("y estimar la luz que no se traza acerca dos rebotes a la verdad, gratis",
+        cola.errCon < cola.errSin * 0.85,
+        `contra seis rebotes: sin cola ${cola.errSin.toFixed(4)} de error y el `
+        + `${cola.luzSin.toFixed(1)} % de la luz; con cola ${cola.errCon.toFixed(4)} y el `
+        + `${cola.luzCon.toFixed(1)} % — ${(cola.errSin / cola.errCon).toFixed(2)}× mejor `
+        + `con el mismo número de rayos`);
+    await page.close();
+});
 
 suite("reiniciar y sonar", async () => {
     const { page } = await open("salas.html");

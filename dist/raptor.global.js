@@ -1,4 +1,4 @@
-// Raptor 0.22.0 — GENERADO por tools/build.mjs, no editar a mano.
+// Raptor 0.23.0 — GENERADO por tools/build.mjs, no editar a mano.
 // Fuente: raptor.js y sus dependencias (64 módulos).
 // Uso: <script src="raptor.global.js"></script> y luego window.Raptor.
 (function (root) {
@@ -7581,7 +7581,7 @@ class Engine {
 // generated single-file pages (engine.html, dyno.html, …) come from
 // `node tools/build.mjs`, which also emits dist/raptor.js for consumers.
 
-const VERSION = "0.22.0";
+const VERSION = "0.23.0";
 
 root.Raptor = {
     AIM_CYCLE: AIM_CYCLE,

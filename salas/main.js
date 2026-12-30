@@ -40,6 +40,7 @@ import { ATROUS_FRAGMENT, ATROUS_PASSES } from "./denoise.js";
 import { createAutoScale } from "./autoScale.js";
 import { createPhotons, MAX_PHOTONS } from "./photons.js";
 import { createShades } from "./shades.js";
+import { createSounds } from "./sounds.js";
 
 const STYLES = `
     html, body { height: 100%; overflow: hidden; }
@@ -195,6 +196,45 @@ const AUTO_CEILING = 56;
 const AUTO_DROP_PATIENCE = 1.2;
 const AUTO_CLIMB_PATIENCE = 5;
 // Rebotes como mucho mientras la cámara se mueve.
+// Los dos irracionales de la secuencia R2: el equivalente en dos dimensiones
+// de la razón áurea. Avanzar por ellos reparte las muestras de un píxel por el
+// cuadrado unidad mucho mejor que el azar, y a cualquier número de muestras,
+// no sólo a potencias de dos.
+// Cuatro irracionales, uno por dimensión repartida: dos para el punto dentro
+// del píxel y dos para la dirección del primer rebote. Tienen que ser DISTINTOS
+// entre sí — con el mismo en dos dimensiones, esas dos avanzan igual cada
+// fotograma y quedan emparejadas para siempre, que no se ve como ruido sino
+// como que la imagen converge a otro brillo. Los dos primeros son la secuencia
+// R2 (la razón áurea en dos dimensiones); los otros dos, la de tres menos su
+// tercer término.
+const SPREAD_ALPHAS = [
+    0.7548776662466927, 0.5698402909980532,
+    0.8191725133961644, 0.3379748378589020,
+];
+
+// Cuánto vale la luz que no se traza, como fracción de la recogida en el
+// último vértice. Sale de medir: con la cola en 0, los rebotes capturan el
+// 75,3 %, 89,1 %, 96,2 % y 98,5 % de la luz de la sala. Lo que falta es una
+// serie geométrica de razón ~0,4, y su suma es lo que esto repone.
+// La cola: lo que se repone de la luz que no se traza, y que sale de medir.
+// Con la cola en cero, los rebotes capturan el 75,3 %, 89,1 %, 96,2 % y 98,5 %
+// de la luz de la sala; lo que falta es una serie geométrica de razón ~0,4.
+//
+// Van las dos partes porque reponen cosas distintas. La proporcional sigue a
+// la luz directa del último vértice y es la que recoge lo que rebota de la
+// linterna. La de fondo llega igual a todas las caras, incluidas las que no
+// ven ninguna lámpara — que es justo donde la proporcional multiplica por cero
+// y donde el error se concentra. Medido a dos rebotes: sin cola 0,070 de
+// diferencia con la referencia; sólo proporcional, 0,051; las dos, 0,047.
+const TAIL_GAIN = 0.12;
+// Lo que vale un vatio-metro-cuadrado de lámpara como fondo. Calibrado para
+// que la planta entera encendida dé los 0,10 que midió el barrido.
+const TAIL_AMBIENT_K = 8.0e-5;
+let tailGain = TAIL_GAIN;
+let tailAmbient = 0;
+// Lo que el deslizador deja pasar de la cola, de 0 a 1.
+let tailScale = 1;
+
 const MOVING_BOUNCES = 2;
 // Sobre cuántos fotogramas se promedia mientras vuelan chispas: es a la vez
 // menos ruido y la estela que deja una. Corto y parpadea, largo y se arrastra.
@@ -224,14 +264,9 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // oiga flojo: es que no se oye, y el silencio tiene que significar algo.
     // Hasta dónde se oye el roce de una que aparece. Más lejos que esto no es
     // que suene flojo: es que no suena, y el silencio tiene que significar algo.
-    const SHUFFLE_CARRY = 26;
     // Hasta dónde se oye el canto de una sombra, y cuánto suena. Más lejos que
     // el roce: el roce es un aviso de una vez, el canto es lo que te dice que
     // sigue ahí.
-    const CHIRP_CARRY = 34;
-    let chirpOn = true;
-    let chirpVolume = 0.5;
-    let stepsOn = true;
     // El edificio está a oscuras y la luz la llevás vos. Las lámparas del techo
     // siguen existiendo en el plano —`room.lit` dice cuáles— pero no se
     // construyen, así que encenderlas es volver a armar la ventana.
@@ -274,6 +309,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // perder — la tensión no es el riesgo, es no saber si lo que viste estaba.
     let presences = true;
     const shades = createShades({ random: Math.random });
+    const sounds = createSounds(app.audio);
     let elapsed = 0;
     const figMin = new Float32Array(FIGURE_BOXES * 3);
     const figMax = new Float32Array(FIGURE_BOXES * 3);
@@ -374,7 +410,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // Volver a empezar las sombras, y nada más. Lo usa el selector de modo:
     // cambiar de «Solo» a «Con sombras» no tiene por qué borrarte la partida.
     function startShades() {
-        stopChirps();
+        sounds.stopChirps();
         shades.forget();
         packFigures();
         resetAccumulation();
@@ -398,174 +434,6 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         pickLights();
         refreshHud();
         resetAccumulation();
-    }
-
-    // Un golpe seco y grave, generado acá mismo. No hay ningún fichero que
-    // cargar: es medio segundo de ruido filtrado con una envolvente, y lo que
-    // lo hace sonar a paso y no a pitido es que el tono cae mientras suena.
-    let thump = null;
-    // El roce de algo que se mueve en una sala de al lado. Es el mismo golpe
-    // grave que hacían los pasos de lo que había antes, pero a la mitad de
-    // velocidad y mucho más bajo: no quiere avisarte, quiere que gires la
-    // cabeza sin estar seguro de por qué.
-    // --- Tus pasos -----------------------------------------------------------
-    //
-    // Se disparan por DISTANCIA RECORRIDA y no por tiempo: así el ritmo sale
-    // solo de lo rápido que vayas, corriendo o caminando, y no hay que llevar
-    // dos relojes ni enterarse de cuál de los dos modos está activo. Y si
-    // chocás contra una pared y no avanzás, no suenan — que es lo correcto, y
-    // con un reloj habría que acordarse de apagarlos.
-    const STEP_EVERY = 0.78;          // metros entre pisada
-    let desdeElPaso = 0;
-    let pisadaIzq = false;
-    let stepBuf = null;
-
-    function stepSound() {
-        if (stepBuf) return stepBuf;
-        const ctx = app.audio.context;
-        if (!ctx) return null;
-        const n = Math.floor(ctx.sampleRate * 0.22);
-        stepBuf = ctx.createBuffer(1, n, ctx.sampleRate);
-        const d = stepBuf.getChannelData(0);
-        let fase = 0;
-        for (let i = 0; i < n; i++) {
-            const t = i / n;
-            // Un golpe en suelo duro es un impacto corto con algo de cuerpo
-            // grave, no un tono: casi todo ruido filtrado a mano con una media
-            // móvil, más una caída de frecuencia muy breve debajo.
-            fase += (2 * Math.PI * (150 - 90 * t)) / ctx.sampleRate;
-            const cuerpo = Math.sin(fase) * 0.35 * Math.exp(-t * 30);
-            const roce = (Math.random() * 2 - 1) * Math.exp(-t * 16);
-            d[i] = (cuerpo + roce * 0.5) * Math.exp(-t * 5);
-        }
-        return stepBuf;
-    }
-
-    function footsteps(avanzado) {
-        if (!stepsOn || avanzado <= 0) return;
-        desdeElPaso += avanzado;
-        if (desdeElPaso < STEP_EVERY) return;
-        desdeElPaso = 0;
-        const buf = stepSound();
-        if (!buf) return;
-        // Izquierda y derecha alternan, un poco distintas: dos pisadas
-        // idénticas seguidas se oyen como un bucle, no como alguien andando.
-        pisadaIzq = !pisadaIzq;
-        app.audio.play(buf, {
-            volume: 0.5,
-            rate: pisadaIzq ? 1.0 : 0.93,
-        });
-    }
-
-    // --- El canto -----------------------------------------------------------
-    //
-    // Una langosta no hace un tono: hace un TREN DE PULSOS. Frota una pata
-    // contra el ala y cada diente del raspador da un golpe seco; lo que oís
-    // como «zumbido» son unos setenta de esos golpes por segundo. Por eso un
-    // seno con vibrato suena a sintetizador y esto suena a bicho — el timbre
-    // sale del ritmo de los pulsos, no de la forma de onda.
-    //
-    // Cada sombra tiene el suyo, con su propia velocidad de pulso y su propio
-    // tono: tres iguales se oyen como una sola fuente ancha, y tres distintas
-    // se oyen como tres cosas. Y eso importa porque el canto es lo único que
-    // dice cuántas hay.
-    const chirps = new Map();
-    function chirpSound(variante) {
-        if (chirps.has(variante)) return chirps.get(variante);
-        const ctx = app.audio.context;
-        if (!ctx) return null;
-        const dur = 1.1;
-        const n = Math.floor(ctx.sampleRate * dur);
-        const buf = ctx.createBuffer(1, n, ctx.sampleRate);
-        const d = buf.getChannelData(0);
-        // Tres bichos distintos: pulsos por segundo y tono del golpe.
-        const pulsos = [62, 74, 88][variante % 3];
-        const tono = [2350, 2900, 3400][variante % 3];
-        // Las ráfagas: suena un rato, calla otro. Un zumbido continuo se
-        // vuelve ruido de fondo y deja de significar nada en diez segundos.
-        const rafaga = 0.32, silencio = 0.26;
-        let fase = 0;
-        for (let i = 0; i < n; i++) {
-            const t = i / ctx.sampleRate;
-            const ciclo = t % (rafaga + silencio);
-            if (ciclo > rafaga) { d[i] = 0; continue; }
-            // Dentro de la ráfaga, la envolvente de cada pulso: un ataque
-            // instantáneo y una caída corta. Eso es el diente del raspador.
-            const dentro = (t * pulsos) % 1;
-            const golpe = Math.exp(-dentro * 13);
-            fase += (2 * Math.PI * tono) / ctx.sampleRate;
-            // Un poco de ruido mezclado con el tono: una pata rascando no es
-            // una cuerda, y el seno solo suena a flauta.
-            const cuerpo = Math.sin(fase) * 0.55 + (Math.random() * 2 - 1) * 0.45;
-            // Y la ráfaga entera entra y sale, que no empiece de un hachazo.
-            const sobre = Math.min(1, ciclo / 0.05) * Math.min(1, (rafaga - ciclo) / 0.07);
-            d[i] = cuerpo * golpe * sobre * 0.5;
-        }
-        chirps.set(variante, buf);
-        return buf;
-    }
-
-    function shuffleSound() {
-        if (thump) return thump;
-        const ctx = app.audio.context;
-        if (!ctx) return null;
-        const n = Math.floor(ctx.sampleRate * 0.5);
-        thump = ctx.createBuffer(1, n, ctx.sampleRate);
-        const d = thump.getChannelData(0);
-        let fase = 0;
-        for (let i = 0; i < n; i++) {
-            const t = i / n;
-            // El tono baja de 96 a 42 Hz mientras suena. Un tono fijo suena a
-            // nota; uno que cae suena a algo que golpeó el suelo.
-            fase += (2 * Math.PI * (96 - 54 * t)) / ctx.sampleRate;
-            const cuerpo = Math.sin(fase);
-            const aire = (Math.random() * 2 - 1) * 0.22 * Math.exp(-t * 26);
-            d[i] = (cuerpo * 0.8 + aire) * Math.exp(-t * 7);
-        }
-        return thump;
-    }
-
-    // El canto de las que están. Una voz en bucle por sombra, situada donde
-    // está ella y parada en cuanto se va.
-    //
-    // La voz NO sigue a la sombra: se sitúa al empezar y se queda. Eso es
-    // correcto aquí porque una sombra no se mueve mientras está —se asoma y se
-    // mete, pero no camina— y mover un panner cada fotograma por tres voces es
-    // trabajo por nada.
-    const voces = new Map();           // sombra -> voz
-    function updateChirps(ojo) {
-        for (const [sombra, voz] of voces) {
-            if (!sombra.out) {
-                // Con desvanecido: cortar un bucle en seco chasquea, y un
-                // chasquido justo cuando algo desaparece se lee como un fallo.
-                voz.stop(0.25);
-                voces.delete(sombra);
-            }
-        }
-        if (!chirpOn) return;
-        for (let i = 0; i < shades.shades.length; i++) {
-            const sombra = shades.shades[i];
-            if (!sombra.out || voces.has(sombra)) continue;
-            if (Math.hypot(sombra.x - ojo.x, sombra.z - ojo.z) > CHIRP_CARRY) continue;
-            const buf = chirpSound(i);
-            if (!buf) continue;
-            const voz = app.audio.play(buf, {
-                volume: chirpVolume,
-                loop: true,
-                // Cada una un poco distinta, también en velocidad: tres cantos
-                // exactos se oyen como una sola fuente ancha.
-                rate: 0.92 + i * 0.07,
-                position: { x: sombra.x, y: 1.3, z: sombra.z },
-                refDistance: 3.5,
-                rolloff: 1.3,
-            });
-            if (voz) voces.set(sombra, voz);
-        }
-    }
-
-    function stopChirps() {
-        for (const [, voz] of voces) voz.stop(0.2);
-        voces.clear();
     }
 
     function packFigures() {
@@ -614,6 +482,26 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             lightColor.set(light.emissive, i * 3);
         });
         litCount = todas.length;
+
+        // Y la irradiancia de fondo que repone la luz que no se traza.
+        //
+        // No puede ser una constante: con las lámparas apagadas no hay luz
+        // múltiple que reponer, y una constante pintaría de gris un edificio
+        // que tiene que estar negro. Sale de la escena — potencia por área
+        // emisora, repartida por lo que esa luz tiene que iluminar — así que
+        // va sola con cuántas salas encendiste.
+        //
+        // Las chispas quedan fuera a propósito. Duran un segundo y medio y
+        // vuelan: su luz múltiple no da tiempo a asentarse en la sala, y
+        // meterlas haría parpadear el fondo entero al disparar una ráfaga.
+        let potencia = 0;
+        for (const luz of near) {
+            const area = Math.max(
+                (luz.max.x - luz.min.x) * (luz.max.z - luz.min.z), 1e-4);
+            const brillo = (luz.emissive[0] + luz.emissive[1] + luz.emissive[2]) / 3;
+            potencia += brillo * area;
+        }
+        tailAmbient = TAIL_AMBIENT_K * potencia * tailScale;
     }
 
     // --- The player -------------------------------------------------------
@@ -720,26 +608,6 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // sabe es de qué color sale un píxel, y dónde cayó un disparo no es una
     // pregunta sobre un píxel. Es el mismo test de rebanadas, en la CPU, sobre
     // las mismas cajas.
-    // Un chasquido seco. Dos milisegundos de ruido y una campana corta: es lo
-    // que suena un interruptor de pared, y es la única recompensa inmediata
-    // que el juego da por hacer lo que hay que hacer.
-    let clack = null;
-    function clickSound() {
-        if (clack) return clack;
-        const ctx = app.audio.context;
-        if (!ctx) return null;
-        const n = Math.floor(ctx.sampleRate * 0.12);
-        clack = ctx.createBuffer(1, n, ctx.sampleRate);
-        const d = clack.getChannelData(0);
-        for (let i = 0; i < n; i++) {
-            const t = i / n;
-            const golpe = (Math.random() * 2 - 1) * Math.exp(-t * 180);
-            const resorte = Math.sin((2 * Math.PI * 1900 * i) / ctx.sampleRate) * Math.exp(-t * 55);
-            d[i] = golpe * 0.9 + resorte * 0.25;
-        }
-        return clack;
-    }
-
     // La llave que tenés a mano, o null. Tiene que estar cerca Y más o menos
     // delante: pulsar una que quedó a tu espalda se lee como que el botón hace
     // magia, y este juego vive de que creas lo que ves.
@@ -768,12 +636,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         const sw = switchInReach();
         if (!sw || won) return false;
         litRooms.add(sw.id);
-        const buf = clickSound();
-        if (buf) {
-            app.audio.play(buf, {
-                volume: 1.3, position: { x: sw.x, y: sw.y, z: sw.z }, refDistance: 2,
-            });
-        }
+        sounds.click({ x: sw.x, y: sw.y, z: sw.z });
         // Y lo oye. Encender una luz es el ruido más grande que podés hacer
         // acá dentro, y tiene que costarte algo: el juego entero es esa
         // moneda, y una llave gratis lo dejaría sin cara ni cruz.
@@ -782,7 +645,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             won = true;
             shades.forget();
             packFigures();
-            stopChirps();
+            sounds.stopChirps();
             showOverlay("La planta está encendida",
                 `Encendiste ${GOAL} salas en ${elapsed.toFixed(0)} s. `
                 + `Viste ${shades.timesSeen} ${shades.timesSeen === 1 ? "presencia" : "presencias"}`
@@ -959,17 +822,26 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     const chirpCtl = slider("Canto de las sombras", {
         min: 0, max: 100, step: 5, value: 50,
         format: (v) => (v ? `${v} %` : "en silencio"),
-        apply: (v) => {
-            chirpVolume = v / 100;
-            chirpOn = v > 0;
-            if (!chirpOn) stopChirps();
-            else for (const [, voz] of voces) voz.gain.gain.value = chirpVolume;
-        },
+        apply: (v) => { sounds.chirpVolume = v / 100; },
     });
     const stepCtl = slider("Tus pasos", {
         min: 0, max: 1, step: 1, value: 1,
         format: (v) => (v ? "se oyen" : "en silencio"),
-        apply: (v) => { stepsOn = v > 0; },
+        apply: (v) => { sounds.stepsOn = v > 0; },
+    });
+
+    // La cola. Se puede apagar para ver lo que repone: con ella en 0 y dos
+    // rebotes, el rincón más oscuro de la sala se queda a un 11 % de la luz
+    // que le toca.
+    const tailCtl = slider("Luz que no se traza", {
+        min: 0, max: 100, step: 5, value: 100,
+        format: (v) => (v ? `${v} % estimada` : "sólo lo trazado"),
+        apply: (v) => {
+            tailScale = v / 100;
+            tailGain = TAIL_GAIN * tailScale;
+            pickLights();
+            resetAccumulation();
+        },
     });
 
     const denoiseCtl = slider("Quitar ruido", {
@@ -995,7 +867,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         presences = v === 1;
         overlay.classList.remove("show");
         if (presences) startShades();
-        else { stopChirps(); shades.forget(); packFigures(); resetAccumulation(); }
+        else { sounds.stopChirps(); shades.forget(); packFigures(); resetAccumulation(); }
         refreshHud();
     });
 
@@ -1011,7 +883,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     const settings = el("div", { className: "settings" }, [
         el("h2", { textContent: "Trazado de rayos" }),
         modeCtl.row, scaleCtl.row, bounceCtl.row, torchCtl.row, holdCtl.row, lampCtl.row, samplesCtl.row,
-        chirpCtl.row, stepCtl.row,
+        tailCtl.row, chirpCtl.row, stepCtl.row,
         denoiseCtl.row, smoothCtl.row, exposureCtl.row, viewCtl.row,
         kRenderer.row, kRes.row, kWindow.row, kBoxes.row, kRooms.row, kLights.row, kGrid.row,
         kPrecision.row,
@@ -1276,7 +1148,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             move: stickMove,
             run: moveStick.boosted,
         });
-        footsteps(Math.hypot(player.position.x - antesDeAndar.x, player.position.z - antesDeAndar.z));
+        sounds.walked(Math.hypot(player.position.x - antesDeAndar.x, player.position.z - antesDeAndar.z));
 
         // El fogonazo. El botón táctil mete la barra espaciadora en el mismo
         // set que el teclado, así que aquí se preguntan las dos a la vez sin
@@ -1306,17 +1178,8 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 // te des la vuelta hacia ellas, con luz o sin ella.
                 look: player.direction,
             });
-            for (const donde of paso.appeared) {
-                const lejos = Math.hypot(donde.x - ojo.x, donde.z - ojo.z);
-                if (lejos > SHUFFLE_CARRY) continue;
-                const buf = shuffleSound();
-                if (buf) {
-                    app.audio.play(buf, {
-                        volume: 0.9, rate: 0.52, position: donde, refDistance: 3, rolloff: 1.2,
-                    });
-                }
-            }
-            updateChirps(ojo);
+            for (const donde of paso.appeared) sounds.shuffle(donde, ojo);
+            sounds.updateChirps(ojo, shades.shades);
             packFigures();
             // Sólo cuando alguna se MOVIÓ, no cuando hay alguna. Una asomada
             // del todo y quieta es geometría estática: tratarla como
@@ -1539,7 +1402,22 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 uHistory: history,
                 uBlend: blend,
                 uFrame: frame,
+                // Lo que avanza la secuencia estratificada de cada píxel en
+                // este fotograma. Se calcula acá y no en el shader porque un
+                // float de 32 bits que ya vale seis mil no tiene decimales que
+                // dar, y la secuencia se degradaría a escalones justo cuando
+                // más muestras llevás. En doble precisión esto es exacto
+                // durante millones de fotogramas.
+                // Lo que avanzan las dos parejas repartidas en este
+                // fotograma. Se calcula acá y no en el shader porque un float
+                // de 32 bits que ya vale seis mil no tiene decimales que dar,
+                // y la secuencia se degradaría a escalones justo cuando más
+                // muestras llevás. En doble precisión es exacto durante
+                // millones de fotogramas.
+                uJitter: SPREAD_ALPHAS.map((a) => (frame * a) % 1),
                 uBounces: liveBounces,
+                uTail: tailGain,
+                uTailAmbient: [tailAmbient, tailAmbient, tailAmbient],
                 // Casi negro. Con el edificio apagado, esto es todo lo que
                 // hay donde no llega el haz, y cualquier cosa más clara se come
                 // la oscuridad que hace que la linterna signifique algo.
@@ -1643,6 +1521,10 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         // El tamaño real del búfer que se traza, que no es la altura pedida:
         // se recorta al lienzo. Sin esto, leer un píxel concreto del búfer es
         // adivinar, y adivinar mal devuelve undefined en vez de fallar.
+        get tail() { return tailGain; },
+        set tail(v) { tailGain = Math.max(0, v); resetAccumulation(); },
+        get tailAmbient() { return tailAmbient; },
+        set tailAmbient(v) { tailAmbient = Math.max(0, v); resetAccumulation(); },
         get autoScale() { return autoScale; },
         get autoCap() { return TRACE_HEIGHTS[auto.cap]; },
         setScale: (i) => {
@@ -1694,7 +1576,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         set presences(v) {
             presences = !!v;
             overlay.classList.remove("show");
-            if (presences) startShades(); else { stopChirps(); shades.forget(); packFigures(); resetAccumulation(); }
+            if (presences) startShades(); else { sounds.stopChirps(); shades.forget(); packFigures(); resetAccumulation(); }
             refreshHud();
         },
         get shades() { return shades; },
