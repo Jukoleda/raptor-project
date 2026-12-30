@@ -4,6 +4,29 @@ Todos los cambios notables de este proyecto se documentan en este archivo.
 
 El formato está basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/).
 
+## [0.20.0] - 2026-12-30
+
+### Añadido
+- **Sonido situado en el `Mixer`**, que es donde faltaba: `listener()` pone los
+  oídos en el mundo y `play()` acepta `position`. Una voz situada se oye del
+  lado del que viene y se apaga con la distancia sola, con un modelo inverso
+  —física— en vez de una curva de volumen escrita a mano. Sin `position` todo
+  suena como antes, en el centro.
+- **Los pasos de la figura se oyen de dónde viene.** Había escrito en el código
+  que decir dónde está «sería quitar el juego». Estaba equivocado: un paso que
+  sólo dice *cuánto falta* y no *de dónde* no deja ninguna jugada. Oírla cerca
+  sin saber para qué lado correr no es tensión, es una moneda al aire.
+- **Cuando se rinde, se va.** Antes se quedaba clavada, y quedarse quieta es
+  silencio — el silencio no se distingue de «sigue ahí». Ahora se la oye
+  alejarse, y eso enseña la regla entera sin una línea de texto. Si volvés a
+  alumbrar, cancela la retirada.
+
+### Arreglado
+- `Mixer.resume()` sobre un `OfflineAudioContext`: un contexto que se renderiza
+  a un búfer no tiene a quién pedirle permiso. Que el mezclador funcione sobre
+  uno es lo que permite **medir** el audio en una prueba en vez de afirmar de
+  oído que suena a la izquierda.
+
 ## [0.19.0] - 2026-12-30
 
 ### Cambiado

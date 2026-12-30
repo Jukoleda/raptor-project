@@ -1,4 +1,4 @@
-// Raptor 0.19.0 — GENERADO por tools/build.mjs, no editar a mano.
+// Raptor 0.20.0 — GENERADO por tools/build.mjs, no editar a mano.
 // Fuente: raptor.js y sus dependencias (64 módulos).
 
 // ===== components/render/projection.js =====
@@ -2058,6 +2058,11 @@ class Mixer {
         this._started = false;
         // Insertion order is age order, which is what the voice cap needs.
         this._voices = new Set();
+        // El último oyente pedido. Se guarda porque una escena lo fija cada
+        // fotograma desde el principio, cuando todavía no hay contexto —no lo
+        // hay hasta el primer sonido—, y sin esto el primer paso situado se
+        // oiría contra un oyente en el origen mirando a otro lado.
+        this._listener = null;
     }
 
     get available() {
@@ -2090,6 +2095,50 @@ class Mixer {
             this._master.connect(context.destination);
         }
         return this._master;
+    }
+
+    // Dónde están los oídos y hacia dónde miran. Una voz con posición no tiene
+    // contra qué situarse hasta que esto se fija, así que una escena que use
+    // `position` llama a esto cada fotograma desde su cámara.
+    //
+    // El vector «derecha» NO se pasa: Web Audio lo deduce como forward × up, y
+    // un juego cuya derecha no coincida con ese producto vectorial oye la
+    // izquierda y la derecha cambiadas. Eso es cosa de medirlo, no de suponerlo.
+    listener({ position = null, forward = null, up = null } = {}) {
+        this._listener = { position, forward, up };
+        const context = this._context;
+        if (!context || !context.listener) return this;
+        const l = context.listener;
+        const t = context.currentTime;
+
+        if (position) {
+            const { x, y = 0, z } = position;
+            if (l.positionX && typeof l.positionX.setValueAtTime === "function") {
+                l.positionX.setValueAtTime(x, t);
+                l.positionY.setValueAtTime(y, t);
+                l.positionZ.setValueAtTime(z, t);
+            } else if (typeof l.setPosition === "function") {
+                // Safari y los navegadores viejos: la forma antigua, que sigue
+                // siendo la única que tienen.
+                l.setPosition(x, y, z);
+            }
+        }
+
+        if (forward) {
+            const u = up || { x: 0, y: 1, z: 0 };
+            const fy = forward.y ?? 0;
+            if (l.forwardX && typeof l.forwardX.setValueAtTime === "function") {
+                l.forwardX.setValueAtTime(forward.x, t);
+                l.forwardY.setValueAtTime(fy, t);
+                l.forwardZ.setValueAtTime(forward.z, t);
+                l.upX.setValueAtTime(u.x, t);
+                l.upY.setValueAtTime(u.y, t);
+                l.upZ.setValueAtTime(u.z, t);
+            } else if (typeof l.setOrientation === "function") {
+                l.setOrientation(forward.x, fy, forward.z, u.x, u.y, u.z);
+            }
+        }
+        return this;
     }
 
     get volume() { return this._volume; }
@@ -2151,6 +2200,16 @@ class Mixer {
         const context = this.context;
         if (!context) return Promise.resolve(false);
         if (this._started) return Promise.resolve(true);
+        // Un contexto offline no tiene a quién pedirle permiso: no suena por
+        // altavoces, se renderiza a un búfer. Pedirle `resume()` antes de
+        // `startRendering()` no despierta nada y según el navegador falla. Que
+        // el mezclador funcione sobre uno es lo que permite MEDIR el audio en
+        // una prueba, en vez de afirmar de oído que suena a la izquierda.
+        if (typeof context.startRendering === "function") {
+            this._started = true;
+            this._applyGain();
+            return Promise.resolve(true);
+        }
         if (context.state !== "suspended") {
             this._started = true;
             this._applyGain();
@@ -2172,7 +2231,14 @@ class Mixer {
     // Fires a buffer and returns a handle, or null when there is nothing to play
     // (no Web Audio, no buffer). The handle is only needed to stop something
     // early; a one-shot can be ignored entirely.
-    play(buffer, { volume = 1, rate = 1, loop = false, delay = 0 } = {}) {
+    // `position` convierte la voz en una fuente situada en el mundo: se oye
+    // desde donde está, y se apaga con la distancia sola. Sin ella todo sigue
+    // como antes, en el centro y a volumen fijo.
+    play(buffer, {
+        volume = 1, rate = 1, loop = false, delay = 0,
+        position = null, refDistance = 2, maxDistance = 60, rolloff = 1,
+        panning = "HRTF",
+    } = {}) {
         if (!buffer) return null;
         const context = this.context;
         if (!context) return null;
@@ -2186,6 +2252,11 @@ class Mixer {
             if (oldest) oldest.stop();
         }
 
+        // El contexto puede acabar de nacer en la línea de arriba, y entonces
+        // el oyente que la escena viene pidiendo cada fotograma no llegó a
+        // aplicarse nunca. Se aplica ahora, antes de que suene nada.
+        if (position && this._listener) this.listener(this._listener);
+
         const source = context.createBufferSource();
         source.buffer = buffer;
         source.loop = loop;
@@ -2193,7 +2264,34 @@ class Mixer {
 
         const gain = context.createGain();
         gain.gain.value = Math.max(0, volume);
-        source.connect(gain).connect(this.input);
+        source.connect(gain);
+
+        let panner = null;
+        if (position) {
+            panner = context.createPanner();
+            // HRTF es el modelo que da pistas de verdad —delante, detrás,
+            // arriba— y no sólo más volumen de un lado. Cuesta una convolución
+            // por voz, que con el tope de voces es poco.
+            panner.panningModel = panning;
+            // Con `inverse` la distancia es física y no una curva escrita a
+            // mano: a `refDistance` suena entero y de ahí cae como 1/d.
+            panner.distanceModel = "inverse";
+            panner.refDistance = refDistance;
+            panner.maxDistance = maxDistance;
+            panner.rolloffFactor = rolloff;
+            const { x, y = 0, z } = position;
+            if (panner.positionX && typeof panner.positionX.setValueAtTime === "function") {
+                const t = context.currentTime;
+                panner.positionX.setValueAtTime(x, t);
+                panner.positionY.setValueAtTime(y, t);
+                panner.positionZ.setValueAtTime(z, t);
+            } else if (typeof panner.setPosition === "function") {
+                panner.setPosition(x, y, z);
+            }
+            gain.connect(panner).connect(this.input);
+        } else {
+            gain.connect(this.input);
+        }
 
         const voice = {
             source,
@@ -2227,6 +2325,7 @@ class Mixer {
             voice._playing = false;
             this._voices.delete(voice);
             try { gain.disconnect(); } catch { /* already gone */ }
+            if (panner) { try { panner.disconnect(); } catch { /* already gone */ } }
         };
 
         this._voices.add(voice);
@@ -7479,7 +7578,7 @@ class Engine {
 // generated single-file pages (engine.html, dyno.html, …) come from
 // `node tools/build.mjs`, which also emits dist/raptor.js for consumers.
 
-const VERSION = "0.19.0";
+const VERSION = "0.20.0";
 
 export {
     AI_STATE,

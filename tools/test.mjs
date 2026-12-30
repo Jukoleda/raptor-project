@@ -355,6 +355,102 @@ suite("mixer", async () => {
     // And the demo's own button now goes through it.
     ok("el botón de la demo suena por el mixer",
         await page.evaluate(() => window.raptorAssets.playCoin() === true));
+
+    // --- Sonido situado ---
+    //
+    // Esto se mide sobre un OfflineAudioContext y no de oído: el mezclador
+    // acepta un contexto en el constructor, así que se renderiza a un búfer y
+    // se cuenta la energía de cada canal. La cifra es exacta y no depende de
+    // la velocidad de nada.
+    //
+    // Lo que hay que comprobar no es «¿panoramiza?» sino si la DERECHA DEL
+    // JUEGO es la misma derecha que Web Audio deduce. Web Audio no acepta un
+    // vector derecha: lo calcula como forward × up. El jugador tiene su propio
+    // `right`, escrito a mano con sus signos. Si los dos no coinciden, el
+    // juego suena con la izquierda y la derecha cambiadas — y eso, razonado
+    // sobre el papel, yo lo había dado por bueno en los dos sentidos.
+    const oido = await page.evaluate(async () => {
+        const Mixer = window.raptorAssets.Mixer;
+        const SR = 44100;
+        const mide = async (donde, yaw) => {
+            const ctx = new OfflineAudioContext(2, SR, SR);
+            const mix = new Mixer({ context: ctx });
+            // Ruido y no un tono: el HRTF filtra por frecuencia, y un tono puro
+            // puede caer justo en una muesca y mentir en los dos sentidos.
+            const n = Math.floor(SR * 0.2);
+            const buf = ctx.createBuffer(1, n, SR);
+            const d = buf.getChannelData(0);
+            let semilla = 12345;
+            for (let i = 0; i < n; i++) {
+                semilla = (semilla * 1664525 + 1013904223) >>> 0;
+                d[i] = ((semilla / 4294967296) * 2 - 1) * (1 - i / n);
+            }
+            const rad = (yaw * Math.PI) / 180;
+            mix.listener({
+                position: { x: 0, y: 1.6, z: 0 },
+                forward: { x: Math.sin(rad), y: 0, z: Math.cos(rad) },
+                up: { x: 0, y: 1, z: 0 },
+            });
+            mix.play(buf, { position: donde, volume: 1, refDistance: 1 });
+            const out = await ctx.startRendering();
+            const rms = (ch) => {
+                const a = out.getChannelData(ch);
+                let acc = 0;
+                for (let i = 0; i < a.length; i++) acc += a[i] * a[i];
+                return Math.sqrt(acc / a.length);
+            };
+            return rms(1) / Math.max(1e-9, rms(0));     // derecho sobre izquierdo
+        };
+
+        // La derecha del jugador a yaw 0, tal como la escribe su propio
+        // getter: cross(forward, up) = (-cos yaw, 0, sin yaw) = (-1, 0, 0).
+        const derecha = { x: -1, y: 1.6, z: 0 };
+        const izquierda = { x: 1, y: 1.6, z: 0 };
+        const delante = { x: 0, y: 1.6, z: 3 };
+        return {
+            aLaDerecha: await mide(derecha, 0),
+            aLaIzquierda: await mide(izquierda, 0),
+            delante: await mide(delante, 0),
+            // Lo mismo de delante, pero girando la cabeza 90°: tiene que
+            // pasarse a un lado. Si el oyente no se orientara, esto daría 1.
+            girando: await mide(delante, 90),
+        };
+    });
+    ok("una voz con posición se oye del lado que le toca, y del del juego",
+        oido.aLaDerecha > 2.5 && oido.aLaIzquierda < 0.4
+        && Math.abs(oido.delante - 1) < 0.05 && oido.girando > 2.5,
+        `a la derecha del jugador el canal derecho lleva ${oido.aLaDerecha.toFixed(2)} veces `
+        + `la energía del izquierdo, a su izquierda ${oido.aLaIzquierda.toFixed(2)}, `
+        + `justo delante ${oido.delante.toFixed(2)} — y lo de delante se pasa a la derecha `
+        + `(${oido.girando.toFixed(2)}) con sólo girar la cabeza 90°`);
+
+    // Y sin posición nada cambia: quince páginas siguen pidiendo sonidos sin
+    // sitio y tienen que seguir sonando en el centro.
+    const centrado = await page.evaluate(async () => {
+        const Mixer = window.raptorAssets.Mixer;
+        const SR = 44100;
+        const ctx = new OfflineAudioContext(2, SR, SR);
+        const mix = new Mixer({ context: ctx });
+        const n = Math.floor(SR * 0.2);
+        const buf = ctx.createBuffer(1, n, SR);
+        const d = buf.getChannelData(0);
+        for (let i = 0; i < n; i++) d[i] = Math.sin(i * 0.05) * (1 - i / n);
+        // Un oyente mirando a cualquier lado: a una voz sin posición le da igual.
+        mix.listener({ position: { x: 9, y: 1, z: -4 }, forward: { x: 1, y: 0, z: 0 } });
+        mix.play(buf, { volume: 0.5 });
+        const out = await ctx.startRendering();
+        const rms = (ch) => {
+            const a = out.getChannelData(ch);
+            let acc = 0;
+            for (let i = 0; i < a.length; i++) acc += a[i] * a[i];
+            return Math.sqrt(acc / a.length);
+        };
+        return { L: rms(0), R: rms(1) };
+    });
+    ok("y una voz sin posición sigue sonando en el centro, como siempre",
+        centrado.L > 1e-4 && Math.abs(centrado.R - centrado.L) < 1e-6,
+        `los dos canales iguales a ${centrado.L.toFixed(4)}`);
+
     await page.close();
 });
 
@@ -1915,12 +2011,21 @@ suite("lo que caza", async () => {
     ok("y te alcanza si te quedás quieto alumbrando",
         alcanzo, "desde 4 m, con la luz encendida, llega");
 
-    // Y se rinde. Quieta es peor que buscando: deja de darte pistas de dónde
-    // quedó, así que la próxima vez que alumbres puede estar en cualquier lado.
+    // Y se rinde — pero yéndose, no quedándose clavada.
+    //
+    // Quieta, el jugador nunca descubre que puede perderla: quedarse a oscuras
+    // da silencio, y el silencio no se distingue de "sigue ahí sin moverse".
+    // Yéndose, con el sonido situado, se la oye alejarse, y eso es la regla
+    // entera explicada sin una línea de texto.
     const paciente = createHunter({ random: dado, seed, patience: 2 });
     paciente.place(lejos(inicio, 2));
     paciente.hear(lejos(inicio, 2.1));     // oye algo donde ya está
+    const dondeSeRindio = { x: paciente.position.x, z: paciente.position.z };
     for (let t = 0; t < 4; t += 1 / 60) paciente.update(1 / 60, mundo.boxes, lejos(inicio, 60));
+    const seRindioEn = { x: paciente.position.x, z: paciente.position.z };
+    // Y seis segundos más para verla irse de verdad.
+    for (let t = 0; t < 6; t += 1 / 60) paciente.update(1 / 60, mundo.boxes, lejos(inicio, 60));
+    const seFueA = plano(paciente.position, seRindioEn);
     // Y lo que de verdad decide si el juego existe: que llegue. Antes de esto
     // caminaba derecho al objetivo y resbalaba contra lo que chocara, que
     // alcanza para rodear una esquina y no para cruzar una puerta — para
@@ -2010,9 +2115,17 @@ suite("lo que caza", async () => {
         `contra un muro en el eje: dice moverse en ${dijoQueSeMovia} fotogramas `
         + `y se mueve en ${seMovioDeVerdad}`);
 
-    ok("y se rinde cuando llega adonde oyó algo y no hay nadie",
-        paciente.target === null,
-        "a los 2 s de paciencia suelta el objetivo y se queda quieta");
+    ok("y cuando se rinde se va, en vez de quedarse clavada",
+        paciente.wandering && seFueA > 2,
+        `a los 2 s de paciencia suelta lo que oyó y se va: ${seFueA.toFixed(1)} m en los `
+        + `seis segundos siguientes, que es lo que se oye alejarse`);
+
+    // Pero si la volvés a llamar, deja de irse y vuelve.
+    paciente.hear(lejos(inicio, 2.1));
+    ok("y si volvés a alumbrar deja de irse y vuelve",
+        !paciente.wandering,
+        `oírte cancela la retirada (estaba a ${plano(paciente.position, dondeSeRindio).toFixed(1)} m `
+        + `de donde se rindió)`);
 });
 
 suite("nombre del renderer", async () => {
@@ -3426,6 +3539,67 @@ suite("salas", async () => {
     ok("la rejilla recorta las cajas probadas por rayo",
         costs.con < costs.sin / 3,
         `${costs.sin.toFixed(0)} sin rejilla contra ${costs.con.toFixed(0)} con ella (${(costs.sin / costs.con).toFixed(1)}×)`);
+
+    // El paso de la figura lleva SU sitio, y los oídos van con la cámara.
+    //
+    // Que la panoramización sea correcta lo mide la suite del mezclador, con
+    // un contexto offline y una cifra exacta. Lo que falta comprobar es la
+    // conexión: que la demo le pase de verdad la posición de la figura y la de
+    // la cámara, y no una constante o la de otro fotograma.
+    const situado = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        const espera = (ms) => new Promise((r) => setTimeout(r, ms));
+        const audio = api.app.audio;
+        const playReal = audio.play.bind(audio);
+        const oyenteReal = audio.listener.bind(audio);
+        const pasos = [];
+        let ultimoOyente = null;
+        audio.play = (buf, opts = {}) => { if (opts.position) pasos.push(opts.position); return null; };
+        audio.listener = (o) => { ultimoOyente = o; return oyenteReal(o); };
+
+        api.hunting = true;
+        const p = api.player;
+        // De pie y alumbrando, para que lo oiga y camine hacia acá.
+        api.torchHold = true; api.flashing = true;
+        const yawAntes = p.yaw;
+        let giroCambio = false;
+        const hasta = Date.now() + 120000;
+        while (pasos.length < 3 && !api.caught && Date.now() < hasta) await espera(200);
+        // Y ahora girando la cabeza: el oyente tiene que seguirla.
+        const miradaAntes = ultimoOyente && { ...ultimoOyente.forward };
+        p.yaw = yawAntes + 90;
+        await espera(400);
+        if (miradaAntes && ultimoOyente) {
+            giroCambio = Math.abs(ultimoOyente.forward.x - miradaAntes.x) > 0.3
+                || Math.abs(ultimoOyente.forward.z - miradaAntes.z) > 0.3;
+        }
+
+        const q = api.hunter.position;
+        const ultimo = pasos[pasos.length - 1];
+        const ojo = ultimoOyente ? ultimoOyente.position : null;
+        audio.play = playReal;
+        audio.listener = oyenteReal;
+        p.yaw = yawAntes;
+        return {
+            pasos: pasos.length,
+            // Todos distintos: una constante daría siempre el mismo punto.
+            distintos: new Set(pasos.map((v) => `${v.x.toFixed(2)},${v.z.toFixed(2)}`)).size,
+            // El último paso, donde está ella ahora (anda, así que algo se movió).
+            lejosDeElla: ultimo && q ? Math.hypot(ultimo.x - q.x, ultimo.z - q.z) : 999,
+            // Y los oídos, en la cabeza del jugador.
+            lejosDeTi: ojo ? Math.hypot(ojo.x - p.position.x, ojo.z - p.position.z) : 999,
+            alturaOido: ojo ? ojo.y - p.position.y : 0,
+            giroCambio,
+        };
+    });
+    ok("el paso de la figura suena desde donde está ella, y los oídos van con la cámara",
+        situado.pasos >= 3 && situado.distintos >= 3
+        && situado.lejosDeElla < 2.4 && situado.lejosDeTi < 0.01
+        && situado.alturaOido > 1 && situado.giroCambio,
+        `${situado.pasos} pasos desde ${situado.distintos} puntos distintos, el último a `
+        + `${situado.lejosDeElla.toFixed(2)} m de donde está ella · los oídos a `
+        + `${situado.lejosDeTi.toFixed(3)} m de vos y ${situado.alturaOido.toFixed(2)} m `
+        + `del suelo, y girando la cabeza giran con ella`);
 
     // La cacería arranca encendida. Estuvo tres rondas apagada detrás del
     // engranaje, en un desplegable, y las tres veces el informe fue «nunca
