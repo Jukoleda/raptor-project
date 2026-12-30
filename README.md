@@ -1541,43 +1541,6 @@ lo de la figura estaba probado con el módulo suelto, y cada pieza pasaba. El
 conjunto no llegaba. Ahora hay una que afirma lo único que le importa a quien
 juega: si te quedás quieto alumbrando, te alcanza — y dice en cuántos segundos.
 
-### Cómo se va de una sala a otra
-
-Lo que hace que el modo «Te caza» exista no es la figura: es que sepa llegar.
-
-La primera versión caminaba derecho hacia donde te oyó y resbalaba contra lo
-que chocara. Eso alcanza para rodear una esquina y falla siempre en una puerta,
-porque **para cruzar una puerta casi siempre hay que alejarse primero del
-objetivo**, y un deslizamiento no se aleja nunca. Lo medí antes de tocar nada:
-de cuarenta persecuciones con la luz encendida noventa segundos seguidos
-llegaban **cero**, y doce no se movían del sitio. Desde adentro el síntoma no
-era «se traba» — era «nunca apareció».
-
-Lo que lo arregla no es geometría. Son las mismas dos preguntas con las que el
-edificio se construye a sí mismo: dos celdas vecinas están abiertas si son la
-misma sala —y entonces ni siquiera hay pared— o si hay puerta, y las dos salen
-del hash. Así que buscar camino **no mira ni una caja**, y funciona igual
-dentro de lo que está cargado que fuera. Eso último no es un lujo: la figura
-pasa media persecución fuera de la ventana del jugador, donde no hay nada
-construido.
-
-Tres cosas que sólo aparecieron midiendo:
-
-- **Apuntar al hueco la clavaba en el hueco.** Parada justo sobre la línea de la
-  pared, la celda en la que está sigue siendo la de antes, así que vuelve a
-  pedir el mismo camino y a apuntar al punto donde ya está. Llegaba a 9,9 m y
-  se quedaba los noventa segundos. Ahora apunta noventa centímetros **más
-  allá**, dentro de la sala que viene.
-- **El borde de la ventana la encerraba afuera.** La pared que cierra lo
-  cargado existe para que no se vea el vacío, y no tiene puerta porque no es
-  nada. Ahora va marcada: quien mira la ve, quien camina la cruza.
-- **Nacía dentro de un prop.** El centro de una celda está siempre dentro de una
-  sala —las paredes viven en las líneas— pero el generador pone bloques de
-  hasta metro y medio, y a veces el centro es el bloque. Nacer y caminar
-  preguntaban cosas distintas; ahora las dos usan `canStandAt`, que es la misma
-  función. Preguntar una cosa al nacer y otra al moverse es exactamente cómo se
-  nace dentro de una pared y no se sale nunca.
-
 ### Gente sombra
 
 Lo que había aquí era un perseguidor: te oía, venía y te alcanzaba. Funcionaba,

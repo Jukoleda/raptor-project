@@ -229,6 +229,54 @@ function topLevelNames(code) {
     return names;
 }
 
+// --- Duplicate keys ------------------------------------------------------
+//
+// Una clave repetida dentro de un mismo literal de objeto no es un error en
+// JavaScript: gana la última, en silencio. Eso costó dos cacerías en este
+// proyecto, las dos en el mismo objeto —el handle de depuración de Las Salas,
+// que tiene cien entradas— y las dos veces el síntoma fue una propiedad que
+// devolvía algo razonable pero de otra cosa. `node --check` no dice nada,
+// porque es JavaScript perfectamente válido.
+//
+// Se lee el código con las cadenas y los comentarios en blanco, se lleva la
+// cuenta de en qué llave estamos, y se apunta cada `nombre:`, `get nombre()` y
+// `set nombre()` cuyo carácter anterior sea `{`, `,` o principio de línea. Esa
+// condición es la que deja fuera un `a ? b : c`, un `case FOO:`, una llamada
+// dentro de un bloque y una desestructuración con valores por defecto.
+function duplicateKeys(code) {
+    const masked = maskLiterals(code);
+    const marcas = [];
+    const re = /(?:^|[{,])(?:\s*)(?:(get|set)\s+)?([A-Za-z_$][\w$]*)\s*(:|\()/gm;
+    let m;
+    while ((m = re.exec(masked)) !== null) {
+        if (m[3] === "(" && !m[1]) continue;              // es una llamada, no una clave
+        // El índice del nombre, no el del carácter que lo precede.
+        marcas.push({ i: m.index + m[0].indexOf(m[2]), tipo: m[1] || "", nombre: m[2] });
+    }
+
+    const pila = [new Map()];
+    const malas = [];
+    let k = 0;
+    let linea = 1;
+    for (let i = 0; i < masked.length; i++) {
+        const c = masked[i];
+        if (c === "\n") linea++;
+        else if (c === "{") pila.push(new Map());
+        else if (c === "}" && pila.length > 1) pila.pop();
+        while (k < marcas.length && marcas[k].i < i) k++;
+        if (k < marcas.length && marcas[k].i === i) {
+            const { tipo, nombre } = marcas[k];
+            // Un getter y un setter del mismo nombre conviven; dos getters no.
+            const clave = tipo === "set" ? `set ${nombre}` : nombre;
+            const scope = pila[pila.length - 1];
+            if (scope.has(clave)) malas.push({ nombre: clave, linea, antes: scope.get(clave) });
+            else scope.set(clave, linea);
+            k++;
+        }
+    }
+    return malas;
+}
+
 // --- Public exports ------------------------------------------------------
 // Walks the re-export chain from an entry to work out which global each public
 // name refers to. Used to build the library's export list, and to prove every
@@ -295,10 +343,14 @@ async function bundle(entry, cache, label) {
 
     const seen = new Map(); // name -> file that declared it
     const problems = [];
+    const repetidas = [];
     const parts = [];
 
     for (const rel of order) {
         const stripped = stripModuleSyntax(await readModule(rel, cache));
+        for (const d of duplicateKeys(stripped)) {
+            repetidas.push(`${d.nombre} — ${rel}:${d.linea}, ya estaba en la línea ${d.antes}`);
+        }
         for (const { kind, name } of topLevelNames(stripped)) {
             if (seen.has(name)) {
                 problems.push(`${name} (${kind}) — ${rel} y ${seen.get(name)}`);
@@ -308,6 +360,16 @@ async function bundle(entry, cache, label) {
         }
         const body = stripped.trim();
         if (body) parts.push(`// ===== ${rel} =====\n${body}`);
+    }
+
+    if (repetidas.length) {
+        throw new Error(
+            `${label}: claves repetidas dentro de un mismo objeto.\n` +
+            `JavaScript no se queja: se queda con la última, en silencio. Dos\n` +
+            `veces en este proyecto eso fue una propiedad que devolvía algo\n` +
+            `razonable pero de otra cosa.\n\n  ` +
+            repetidas.join("\n  "),
+        );
     }
 
     if (problems.length) {
