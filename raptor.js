@@ -33,4 +33,4 @@
 
 export * from "./components/index.js";
 
-export const VERSION = "0.21.1";
+export const VERSION = "0.22.0";

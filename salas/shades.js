@@ -47,11 +47,22 @@ export const SHADE_ALBEDO = [0.045, 0.045, 0.055];
 // distintas, y estas sólo hacen la primera.
 export const EYE_GLOW = [2.6, 4.1, 3.8];
 
-export const LIT_PATIENCE = 0.5;       // segundos bajo la luz antes de irse
+// Lo que tarda en irse desde que la mirás de frente. Casi nada a proposito: el
+// efecto entero es que NO llegues a verla bien. Medio segundo daba tiempo a
+// enfocarla, reconocerla y decidir que estaba ahi, que es justo lo contrario.
+// No es cero porque un solo fotograma la borraria antes de que el ojo registre
+// nada, y entonces no habria visto una sombra: no habria visto nada.
+export const SEEN_PATIENCE = 0.08;
 export const VANISH_NEAR = 4.6;        // metros: más cerca que esto y ya no está
 export const APPEAR_MIN = 6.5;
 export const APPEAR_MAX = 20.0;
-export const PEEK_TIME = 0.42;         // lo que tarda en asomarse o en meterse
+export const PEEK_TIME = 0.42;         // lo que tarda en asomarse, y en irse aburrida
+// Y lo que tarda en meterse cuando es porque la pillaste. Mucho mas rapido: si
+// se mete al mismo ritmo con el que salio, desde que la mirás hasta que no
+// está pasa medio segundo igual, y medio segundo da tiempo a enfocarla y a
+// convencerte de que estaba ahí. No es un parpadeo —eso seria no haber visto
+// nada— sino un movimiento que no llegás a seguir.
+export const FLEE_TIME = 0.13;
 export const REST_MIN = 1.8;
 export const REST_MAX = 6.0;
 // Cuanto aguanta una asomada antes de irse por su cuenta. Sin esto sale una
@@ -61,16 +72,19 @@ export const REST_MAX = 6.0;
 // es justamente que ya no este cuando vuelvas a mirar.
 export const LINGER_MIN = 7.0;
 export const LINGER_MAX = 17.0;
-// El coseno del cono que cuenta como «le diste con la luz». Más estrecho que
-// el haz entero a propósito: rozarla con el borde del cono no basta.
-export const TORCH_COS = 0.82;
+// El cono que cuenta como «la estás mirando»: unos 26 grados a cada lado del
+// centro de la pantalla, no el campo de visión entero. Esa diferencia es el
+// juego. Con el cono entero no se la ve nunca, porque desaparece antes de
+// entrar en cuadro; con un cono central, la tenés de reojo todo el rato y se
+// va en cuanto girás la cabeza hacia ella.
+export const LOOK_COS = 0.9;
 
 const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
 
 export function createShades({
     count = MAX_SHADES,
     random = Math.random,
-    patience = LIT_PATIENCE,
+    patience = SEEN_PATIENCE,
     nearLimit = VANISH_NEAR,
 } = {}) {
     // `peek` va de 0 a 1: 0 es escondida del todo detrás del borde, 1 asomada.
@@ -78,11 +92,11 @@ export function createShades({
     const shades = [];
     for (let i = 0; i < count; i++) {
         shades.push({ x: 0, z: 0, ox: 0, oz: 1, peek: 0, out: false,
-            wait: random() * REST_MAX, litFor: 0, linger: 0, kind: null });
+            wait: random() * REST_MAX, litFor: 0, linger: 0, kind: null, pinned: false });
     }
 
     let seen = 0;        // cuántas llegaste a tener delante
-    let lastLit = 0;     // cuántas ahuyentaste con la luz
+    let lastLit = 0;     // cuántas ahuyentaste mirándolas
 
     // ¿Se ve este punto desde el ojo? Un rayo, y sólo al nacer o al medir si
     // la luz le llega: no es algo que haya que preguntar cada fotograma.
@@ -127,6 +141,7 @@ export function createShades({
             shade.peek = 0;
             shade.litFor = 0;
             shade.linger = LINGER_MIN + random() * (LINGER_MAX - LINGER_MIN);
+            shade.pinned = false;
             shade.out = true;
             seen += 1;
             return true;
@@ -145,8 +160,14 @@ export function createShades({
         // azar— y tambien valdria para colocarlas a mano el dia que haga
         // falta. No se salta ninguna regla: a partir de aqui esta se comporta
         // como las demas.
-        place({ x, z }, eye) {
+        // `pin` la clava: no se va ni porque la mires ni porque te acerques
+        // ni porque se canse. Existe porque lo que define a estas cosas es que
+        // se van cuando las mirás, y para medir si se la VE hay que mirarla.
+        // Sin esto, toda prueba que la fotografíe fotografía una sala vacía y
+        // concluye que no estaba en la escena.
+        place({ x, z }, eye, { pin = false } = {}) {
             const s = shades[0];
+            s.pinned = pin;
             const dx = (eye ? eye.x : x) - x;
             const dz = (eye ? eye.z : z + 1) - z;
             const d = Math.hypot(dx, dz) || 1;
@@ -159,13 +180,16 @@ export function createShades({
         },
 
         forget() {
-            for (const s of shades) { s.out = false; s.peek = 0; s.wait = REST_MIN; s.litFor = 0; }
+            for (const s of shades) {
+                s.out = false; s.peek = 0; s.wait = REST_MIN; s.litFor = 0; s.pinned = false;
+            }
             seen = 0;
             lastLit = 0;
         },
 
-        // `torch` es null con la linterna apagada, o { dir } con el haz.
-        update(dt, { perches, boxes, eye, torch = null } = {}) {
+        // `look` es hacia dónde mira la cámara, o null para que nadie se vaya
+        // por mirar (lo usan las pruebas que miden otra cosa).
+        update(dt, { perches, boxes, eye, look = null } = {}) {
             const player = { x: eye.x, z: eye.z };
             // Las que acaban de salir. Quien dibuja no necesita saberlo, pero
             // quien suena sí: un roce situado donde apareció es lo que te hace
@@ -191,26 +215,40 @@ export function createShades({
                     continue;
                 }
 
+                if (s.pinned) {
+                    // Clavada para medir: se asoma y se queda. Se sale antes
+                    // de calcular nada, que no hay nada que calcular.
+                    const subida = clamp01(s.peek + dt / PEEK_TIME);
+                    if (Math.abs(subida - s.peek) > 1e-4) movio = true;
+                    s.peek = subida;
+                    continue;
+                }
+
                 const dx = s.x - eye.x;
                 const dz = s.z - eye.z;
                 const d = Math.hypot(dx, dz);
 
-                // ¿Le estás dando con la luz? Se mide en el centro del pecho y
-                // no en los pies: los pies de algo que se asoma siguen detrás
-                // del marco, y alumbrarle un pie no es verla.
-                let alumbrada = false;
-                if (torch && d > 1e-3) {
+                // ¿La estás mirando? Se mide contra el centro del pecho y no
+                // contra los pies: los pies de algo que se asoma siguen detrás
+                // del marco, y verle un pie no es verla.
+                //
+                // Y es la MIRADA, no la linterna. Alumbrar y mirar son dos
+                // cosas distintas, y de las dos la que da miedo es la segunda:
+                // la barra de los ojos emite, así que se la ve a oscuras, y lo
+                // que la echa es que te des la vuelta hacia ella.
+                let mirada = false;
+                if (look && d > 1e-3) {
                     const pecho = { x: s.x, y: 1.25, z: s.z };
                     const hx = pecho.x - eye.x;
                     const hy = pecho.y - eye.y;
                     const hz = pecho.z - eye.z;
                     const h = Math.hypot(hx, hy, hz) || 1;
-                    const coseno = (hx * torch.dir.x + hy * torch.dir.y + hz * torch.dir.z) / h;
-                    alumbrada = coseno > TORCH_COS && visible(boxes, eye, pecho);
+                    const coseno = (hx * look.x + hy * look.y + hz * look.z) / h;
+                    mirada = coseno > LOOK_COS && visible(boxes, eye, pecho);
                 }
 
-                // Lo que la echa: la luz sostenida medio segundo, o que te
-                // acerques. Lo segundo sin aviso ninguno — nunca se llega a
+                // Lo que la echa: que la mires, que te acerques, o cansarse.
+                // Las dos primeras sin aviso ninguno — nunca se llega a
                 // comprobar que había algo.
                 let yendose = false;
                 s.linger -= dt;
@@ -218,14 +256,18 @@ export function createShades({
                     yendose = true;          // se cansó de mirarte
                 } else if (d < nearLimit) {
                     yendose = true;
-                } else if (alumbrada) {
+                } else if (mirada) {
                     s.litFor += dt;
                     if (s.litFor >= patience) { yendose = true; if (s.peek > 0.5) lastLit += 1; }
                 } else {
                     s.litFor = Math.max(0, s.litFor - dt * 0.7);
                 }
 
-                const paso = dt / PEEK_TIME;
+                // Meterse porque la pillaste va rapido; aburrirse va al mismo
+                // ritmo con el que salio, que se lee como marcharse y no como
+                // esconderse.
+                const aburrida = s.linger <= 0;
+                const paso = dt / (yendose && !aburrida ? FLEE_TIME : PEEK_TIME);
                 const antes = s.peek;
                 s.peek = clamp01(s.peek + (yendose ? -paso : paso));
                 if (Math.abs(s.peek - antes) > 1e-4) movio = true;

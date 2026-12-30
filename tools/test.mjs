@@ -84,7 +84,19 @@ async function open(file, contextOptions = null, { expect = null } = {}) {
 const EXPECTED_404 = /ERR_FILE_NOT_FOUND|no-existe\/(retrato|cartel)\.png/;
 
 const suites = [];
-const suite = (name, fn) => suites.push({ name, fn });
+// `corriendo` existe por un fallo que costó una ronda entera: dos suites se
+// declararon DESPUÉS del bucle que las ejecuta. Se registraron, nadie las
+// llamó, y el resumen dio «todo en verde» sin haberlas mirado. Un test que no
+// corre es peor que no tenerlo, porque además dice que sí.
+let corriendo = false;
+const suite = (name, fn) => {
+    if (corriendo) {
+        throw new Error(`suite("${name}") se declaró después de que empezara la ejecución: `
+            + "nunca se habría ejecutado, y el resumen habría dicho que todo está en verde. "
+            + "Las suites se declaran antes del bloque Run, al final del archivo.");
+    }
+    suites.push({ name, fn });
+};
 
 // --- Every page boots, through the App shell ----------------------------
 
@@ -1834,7 +1846,7 @@ suite("ráfaga", async () => {
 });
 
 suite("gente sombra", async () => {
-    const { createShades, VANISH_NEAR, LIT_PATIENCE, PEEK_TIME, APPEAR_MIN, APPEAR_MAX } =
+    const { createShades, VANISH_NEAR, SEEN_PATIENCE, FLEE_TIME, LOOK_COS, APPEAR_MIN, APPEAR_MAX } =
         await import("../salas/shades.js");
     const { buildWindow, spawnPoint } = await import("../salas/world.js");
 
@@ -1886,42 +1898,41 @@ suite("gente sombra", async () => {
 
     // --- Lo que la echa ---------------------------------------------------
     //
-    // Alumbrarla no la borra: tarda medio segundo. Ese medio segundo es todo
-    // el efecto — es el tiempo justo para verla y no para convencerte de que
-    // la viste. Así que se mide que a 0.3 s sigue ahí Y que a 0.8 ya no.
-    const g3 = createShades({ random: dado });
+    // MIRARLA, no alumbrarla. Son dos cosas distintas y de las dos la que da
+    // miedo es la primera: la barra de los ojos emite, así que se la ve a
+    // oscuras, y lo que la echa es que te des la vuelta hacia ella.
+    //
+    // Y casi al instante. Medio segundo —lo que había— da tiempo a enfocarla,
+    // reconocerla y decidir que estaba ahí, que es justo lo contrario del
+    // efecto. Pero tampoco un parpadeo: eso no sería haber visto una sombra,
+    // sería no haber visto nada.
     const frente = { x: ojo.x, y: 0, z: ojo.z + 9 };
-    g3.place(frente, ojo);
-    const haz = { dir: { x: 0, y: 0, z: 1 } };    // justo encima de ella
-    const alumbrar = (segundos) => {
-        for (let t = 0; t < segundos; t += 1 / 60) {
-            g3.update(1 / 60, { perches: [], boxes: [], eye: ojo, torch: haz });
+    const mirarDesde = (grados, segundos) => {
+        const g = createShades({ random: dado });
+        const s = g.place(frente, ojo);
+        const r = (grados * Math.PI) / 180;
+        const mirada = { x: Math.sin(r), y: 0, z: Math.cos(r) };
+        for (let t = 0; t < segundos; t += 1 / 120) {
+            g.update(1 / 120, { perches: [], boxes: [], eye: ojo, look: mirada });
+            if (!s.out) return { ido: true, en: t + 1 / 120 };
         }
-        return g3.shades[0];
+        return { ido: false, en: segundos };
     };
-    const aMedias = alumbrar(0.3);
-    // Copiar el valor AHORA. `aMedias` y `despues` son el mismo objeto vivo, y
-    // leerlo al escribir el mensaje da el estado final: el texto decía «sigue
-    // asomada (peek 0.00)» mientras afirmaba lo contrario, y el test pasaba.
-    const peekAMedias = aMedias.peek;
-    const sigue = aMedias.out && peekAMedias > 0.9;
-    const despues = alumbrar(LIT_PATIENCE + PEEK_TIME + 0.2);
-    ok("alumbrarla la echa, pero no antes de medio segundo",
-        sigue && !despues.out,
-        `a 0.3 s sigue asomada (peek ${peekAMedias.toFixed(2)}), `
-        + `y a ${(0.3 + LIT_PATIENCE + PEEK_TIME + 0.2).toFixed(1)} s ya no está`);
 
-    // Y rozarla con el borde del haz no cuenta: tiene que estar dentro.
-    const g4 = createShades({ random: dado });
-    g4.place(frente, ojo);
-    for (let t = 0; t < 4; t += 1 / 60) {
-        // 45 grados fuera: la linterna está encendida, pero no sobre ella.
-        g4.update(1 / 60, { perches: [], boxes: [], eye: ojo,
-            torch: { dir: { x: 0.71, y: 0, z: 0.71 } } });
-    }
-    ok("y alumbrar a otro lado no la echa",
-        g4.shades[0].out,
-        "con el haz 45 grados fuera aguanta los 4 s enteros");
+    const dePlano = mirarDesde(0, 3);
+    ok("mirarla la echa, y casi al instante",
+        dePlano.ido && dePlano.en < 0.35 && dePlano.en > 0.05,
+        `de frente desaparece en ${dePlano.en.toFixed(2)} s `
+        + `(${SEEN_PATIENCE} s de gracia más ${FLEE_TIME} s de meterse)`);
+
+    // De reojo NO. Esa diferencia es el juego entero: con el campo de visión
+    // completo no se la vería nunca, porque se iría antes de entrar en cuadro.
+    const deReojo = mirarDesde(45, 3);
+    const justoFuera = mirarDesde(30, 3);
+    ok("pero de reojo aguanta: tenés que girarte hacia ella",
+        !deReojo.ido && !justoFuera.ido,
+        `a 45° y a 30° del centro aguanta los 3 s enteros `
+        + `(el cono es de ${(Math.acos(LOOK_COS) * 180 / Math.PI).toFixed(0)}° a cada lado)`);
 
     // Acercarse la echa sin aviso. Esto es lo que hace que nunca se pueda
     // comprobar que había algo: la que mirabas no está cuando llegás.
@@ -2903,8 +2914,10 @@ suite("salas", async () => {
         // lo que de verdad separa «está» de «no está», y lo que lo garantiza
         // es la deriva: si fuera el encuadre y no ella, también derivaría.
         const d = Math.min(6.5, Math.max(6, hueco.libre * 0.6));
+        // Clavada: lo que define a estas cosas es que se van cuando las mirás,
+        // y para medir si está en la escena hay que mirarla.
         api.shades.place({ x: p.position.x + hueco.dir.x * d, z: p.position.z + hueco.dir.z * d },
-            { x: p.position.x, z: p.position.z });
+            { x: p.position.x, z: p.position.z }, { pin: true });
         const con = await albedo();
 
         let cambiados = 0;
@@ -2998,7 +3011,7 @@ suite("salas", async () => {
         api.presences = true;
         const lejos = Math.min(14, Math.max(6, mejor.libre * 0.6));
         api.shades.place({ x: p.position.x + mejor.dir.x * lejos, z: p.position.z + mejor.dir.z * lejos },
-            { x: p.position.x, z: p.position.z });
+            { x: p.position.x, z: p.position.z }, { pin: true });
         await espera(300);
         api.resetAccumulation();
         await espera(2200);
@@ -3025,13 +3038,10 @@ suite("salas", async () => {
     // Y la prueba que faltaba desde el principio: el modo ENTERO, en la página
     // de verdad. Todo lo demás de la figura se probaba con el módulo suelto, y
     // por eso "nunca apareció" sobrevivió dos rondas de arreglos: cada pieza
-    // estaba bien y el conjunto no llegaba. Esta afirma lo único que le
-    // importa a quien juega — que si te quedás quieto alumbrando, te alcanza.
-    // Lo que había aquí era «si te quedás quieto alumbrando, te alcanza», y
-    // ya no hay nada que alcance a nadie. Lo que lo sustituye es la regla que
-    // sí tiene esta versión: alumbrar sostenido las echa, y echarlas es la
-    // única forma de hacer algo con ellas.
-    const alumbrado = await page.evaluate(async () => {
+    // estaba bien y el conjunto no llegaba. Lo que afirma ahora es la regla
+    // entera de esta versión: girarte hacia una la echa, y es lo único que se
+    // puede hacer con ellas.
+    const mirado = await page.evaluate(async () => {
         const api = window.raptorSalas;
         const espera = (ms) => new Promise((r) => setTimeout(r, ms));
         const antes = { escala: api.scaleIndex, auto: api.autoScale, reb: api.bounces,
@@ -3041,14 +3051,14 @@ suite("salas", async () => {
         api.clearFlares(); api.clearBurst();
         api.presences = true;
 
-        // Una puesta justo delante, y el haz encima.
+        // Una puesta justo delante, y la cámara girada hacia ella.
         const p = api.player;
         const ojo = { x: p.position.x, z: p.position.z };
         const alto = { x: p.position.x, y: p.position.y + p.eyeHeight, z: p.position.z };
         // Buscar hueco: a menos de 4,6 m se va sola y lo que se mediría es
-        // eso, no la luz. Y si la metés dentro de una pared, el haz no le
-        // llega nunca y el test espera a que se canse — que también se va,
-        // pero por otra razón. Las dos cosas se ven igual desde fuera.
+        // eso. Y si la metés dentro de una pared no hay línea de vista, así
+        // que el test espera a que se canse —que también se va, pero por otra
+        // razón— y las dos cosas se ven igual desde fuera.
         let mejor = null;
         for (let a = 0; a < 360; a += 12) {
             const rad = a * Math.PI / 180;
@@ -3063,30 +3073,28 @@ suite("salas", async () => {
         const s = api.shades.place(
             { x: ojo.x + mejor.dir.x * lejos, z: ojo.z + mejor.dir.z * lejos }, ojo);
 
-        api.flashing = true;          // el botón apretado, el haz sobre ella
         let seFue = false;
         let esperado = 0;
         while (!seFue && esperado < 60000) {
-            await espera(250);
-            esperado += 250;
+            await espera(120);
+            esperado += 120;
             if (!s.out) seFue = true;
         }
         // Leer la cuenta ANTES de apagar el modo: apagarlo llama a forget(),
-        // que la pone a cero. El test decía «0 echadas por la luz» de una que
-        // se acababa de ir por la luz.
+        // que la pone a cero. El test decía «0 echadas» de una que se acababa
+        // de ir justo por eso.
         const echadas = api.shades.timesLit;
-        api.flashing = false;
         api.presences = false;
         api.scaleIndex = antes.escala; api.autoScale = antes.auto; api.bounces = antes.reb;
         api.denoise = antes.den; api.lamps = antes.lamps; api.torchHold = antes.hold;
         api.resetAccumulation();
         return { seFue, lejos, esperado, echadas, hueco: mejor.libre };
     });
-    ok("alumbrar sostenido echa a una presencia, en la página de verdad",
-        alumbrado.seFue && alumbrado.echadas > 0,
-        `a ${alumbrado.lejos.toFixed(1)} m en un hueco de ${alumbrado.hueco.toFixed(1)} m, `
-        + `con el haz encima, se fue en ${(alumbrado.esperado / 1000).toFixed(1)} s de reloj `
-        + `(${alumbrado.echadas} echadas por la luz)`);
+    ok("girarte hacia una presencia la echa, en la página de verdad",
+        mirado.seFue && mirado.echadas > 0,
+        `a ${mirado.lejos.toFixed(1)} m en un hueco de ${mirado.hueco.toFixed(1)} m, `
+        + `mirándola de frente se fue antes de `
+        + `${(mirado.esperado / 1000).toFixed(1)} s de reloj (${mirado.echadas} echadas)`);
 
     ok("la ruleta rusa no cambia la imagen a la que converge",
         ruleta.sin.muestras >= 40 && ruleta.con.muestras >= 40 && desvio < 0.02,
@@ -3555,9 +3563,17 @@ suite("salas", async () => {
         audio.play = playReal;
         audio.listener = oyenteReal;
         p.yaw = yawAntes;
+        // Y que CADA roce caiga sobre un borde real del edificio. Contar
+        // puntos distintos no servía: desde donde esté parado el jugador puede
+        // haber un solo borde a la vista, y entonces diez apariciones legítimas
+        // dan un solo punto. Que todos caigan sobre un marco o una esquina que
+        // existe es lo que una constante no puede fingir.
+        const sobreUnBorde = pasos.every((v) => api.world.perches.some(
+            (b) => Math.abs(b.x - v.x) < 0.01 && Math.abs(b.z - v.z) < 0.01));
+
         return {
             pasos: pasos.length,
-            // Todos distintos: una constante daría siempre el mismo punto.
+            sobreUnBorde,
             distintos: new Set(pasos.map((v) => `${v.x.toFixed(2)},${v.z.toFixed(2)}`)).size,
             // El último paso, donde está ella ahora (anda, así que algo se movió).
             lejosDeElla: ultimo && q ? Math.hypot(ultimo.x - q.x, ultimo.z - q.z) : 999,
@@ -3568,10 +3584,11 @@ suite("salas", async () => {
         };
     });
     ok("el roce de una que aparece suena desde su sitio, y los oídos van con la cámara",
-        situado.pasos >= 3 && situado.distintos >= 3
+        situado.pasos >= 3 && situado.sobreUnBorde
         && situado.lejosDeElla < 2.4 && situado.lejosDeTi < 0.01
         && situado.alturaOido > 1 && situado.giroCambio,
-        `${situado.pasos} roces desde ${situado.distintos} puntos distintos, el último a `
+        `${situado.pasos} roces, todos sobre un marco o una esquina que existe `
+        + `(${situado.distintos} sitios distintos), el último a `
         + `${situado.lejosDeElla.toFixed(2)} m de donde está ella · los oídos a `
         + `${situado.lejosDeTi.toFixed(3)} m de vos y ${situado.alturaOido.toFixed(2)} m `
         + `del suelo, y girando la cabeza giran con ella`);
@@ -3593,23 +3610,66 @@ suite("salas", async () => {
         const encendido = api.presences;
         // Y que SALGAN solas, sin que nadie las coloque: lo que falló tres
         // veces no fue la figura, fue que el modo venía apagado.
+        //
+        // Las cajas se miran como MÁXIMO mientras se espera, no en un instante
+        // suelto al final: desde que se van en cuanto las mirás, para cuando
+        // termina la espera la que salió puede haberse metido ya, y leer cero
+        // en ese momento no dice que no llegara a la escena — dice que se fue,
+        // que es justo lo que tiene que hacer.
         const hasta = Date.now() + 60000;
-        while (api.shades.timesSeen === 0 && Date.now() < hasta) await espera(300);
+        let masCajas = 0;
+        let primeraA = 0;
         const p = api.player.position;
-        const fuera = api.shades.shades.filter((s) => s.out);
+        const mirar = () => {
+            masCajas = Math.max(masCajas, api.figureBoxCount);
+            const fuera = api.shades.shades.filter((s) => s.out);
+            if (!primeraA && fuera.length) {
+                primeraA = Math.hypot(fuera[0].x - p.x, fuera[0].z - p.z);
+            }
+        };
+        while (api.shades.timesSeen === 0 && Date.now() < hasta) { mirar(); await espera(120); }
+        // Y seguir mirando un rato DESPUÉS de la primera aparición: la cuenta
+        // sube en el instante en que empieza a salir, cuando todavía está
+        // detrás del marco y no pone ni una caja. Parar ahí leía cero y lo
+        // llamaba «no llegó a la escena».
+        for (let i = 0; i < 25; i++) { mirar(); await espera(120); }
         return {
             cazando: encendido,
             salieron: api.shades.timesSeen,
-            cajas: api.figureBoxCount,
-            naceA: fuera.length ? Math.hypot(fuera[0].x - p.x, fuera[0].z - p.z) : 0,
+            cajas: masCajas,
+            naceA: primeraA,
         };
     });
+    // Y que la pantalla de entrada hable del juego que hay. La que había
+    // describía al bicho que perseguía al jugador —«algo te busca por el ruido
+    // de tu luz», «vas a oírla irse»— y ese bicho dejó de existir dos
+    // versiones antes. Se quedó porque nadie lee la pantalla de entrada de su
+    // propio juego: se la salta a ciegas desde la segunda vez que la abre.
+    const portada = await recien.page.evaluate(() => {
+        // `.curtain`, no `.over`: `.over` es el cartel del final de partida.
+        const t = document.querySelector(".curtain").textContent;
+        return {
+            texto: t,
+            fantasmas: ["te busca por el ruido", "oírla irse", "acaba por soltarte",
+                "si les das con la luz", "para dónde correr"].filter((f) => t.includes(f)),
+            dice: ["te girás hacia ellas", "canta desde su sitio", "de reojo"]
+                .every((f) => t.includes(f)),
+        };
+    });
+    ok("y la pantalla de entrada describe el juego que hay, no el anterior",
+        portada.fantasmas.length === 0 && portada.dice,
+        portada.fantasmas.length
+            ? `sigue hablando de: ${portada.fantasmas.join(", ")}`
+            : "ni una frase del bicho que se quitó, y están las tres reglas: "
+              + "girarse las echa, de reojo aguantan, y cada una canta desde su sitio");
+
     await recien.page.close();
     ok("las presencias empiezan encendidas, sin tocar ningún ajuste",
         arranque.cazando && arranque.salieron > 0 && arranque.cajas >= 3
         && arranque.naceA > 6 && arranque.naceA < 22,
         `al cargar ya está encendido: salieron ${arranque.salieron} solas, `
-        + `${arranque.cajas} cajas en la escena, la primera a ${arranque.naceA.toFixed(0)} m`);
+        + `hasta ${arranque.cajas} cajas en la escena a la vez, `
+        + `la primera a ${arranque.naceA.toFixed(0)} m`);
 
     // Una bengala es un emisor de área, y su tamaño decide a la vez lo que
     // alumbra y lo ruidosa que es. A diez centímetros la estimación de luz
@@ -4055,16 +4115,185 @@ suite("mobile", async () => {
     }
 });
 
-// --- Run -----------------------------------------------------------------
 
-for (const { name, fn } of suites) {
-    if (only.length && !only.some((f) => name.includes(f))) continue;
-    group = name;
-    console.log(`\n== ${name} ==`);
-    await fn();
-}
+suite("reiniciar y sonar", async () => {
+    const { page } = await open("salas.html");
+    await page.waitForFunction(() => !!window.raptorSalas, { timeout: 60000 });
+    await page.mouse.click(400, 260);
 
-await browser.close();
+    // --- Reiniciar de verdad ------------------------------------------------
+    //
+    // Reportado desde dentro como DOS fallos distintos: «hago clic y no se
+    // reinicia, tengo que apretar Escape primero» y «en la partida nueva
+    // termino poniendo una bengala y no puedo tocar los interruptores». Eran
+    // dos, y ninguno de los dos tenía que ver con lo que parecía.
+    //
+    // El primero: mostrar el cartel dejaba el ratón CAPTURADO por el lienzo,
+    // así que el clic iba al lienzo y no al cartel. El segundo: reiniciar
+    // olvidaba las sombras y nada más, así que la partida nueva arrancaba con
+    // `won` puesto y las seis salas encendidas, pulsar una llave devolvía
+    // false, y la `E` caía al else y tiraba una bengala.
+    const reinicio = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        const espera = (ms) => new Promise((r) => setTimeout(r, ms));
+        api.autoScale = false; api.scaleIndex = 0; api.bounces = 1;
+        api.clearFlares(); api.clearBurst();
+
+        // Ganar a mano.
+        let pulsadas = 0;
+        for (let i = 0; i < 80 && api.litRoomCount < api.goal; i++) {
+            const sw = api.world.switches[i % Math.max(1, api.world.switches.length)];
+            if (!sw) break;
+            const p = api.player;
+            p.position.x = sw.x + sw.nx * 1.0;
+            p.position.z = sw.z + sw.nz * 1.0;
+            p.yaw = Math.atan2(-sw.nx, -sw.nz) * 180 / Math.PI;
+            p.pitch = -8;
+            await espera(80);
+            if (api.flipSwitch()) pulsadas++;
+        }
+        const ganó = api.won;
+        const cartel = document.querySelector(".over");
+        const carteVisible = cartel.classList.contains("show");
+        const bengalasAntes = api.flares.length;
+
+        // Reiniciar como quien juega: un clic en el cartel, sin Escape.
+        cartel.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+        await espera(350);
+        const sigueElCartel = cartel.classList.contains("show");
+
+        // Y ahora, en la partida nueva, pulsar una llave.
+        const sw = api.world.switches[0];
+        const p = api.player;
+        p.position.x = sw.x + sw.nx * 1.0;
+        p.position.z = sw.z + sw.nz * 1.0;
+        p.yaw = Math.atan2(-sw.nx, -sw.nz) * 180 / Math.PI;
+        p.pitch = -8;
+        await espera(200);
+        const pudoPulsar = api.flipSwitch();
+        const bengalasNuevas = api.flares.length - bengalasAntes;
+
+        api.clearFlares();
+        return { ganó, pulsadas, carteVisible, sigueElCartel, pudoPulsar,
+            bengalasNuevas, won: api.won, salas: api.litRoomCount };
+    });
+    ok("ganar muestra el cartel, y UN clic reinicia sin tener que apretar Escape",
+        reinicio.ganó && reinicio.carteVisible && !reinicio.sigueElCartel,
+        `${reinicio.pulsadas} llaves pulsadas, salió el cartel y un solo clic lo cerró`);
+    ok("y en la partida nueva la llave vuelve a funcionar, sin tirar una bengala",
+        !reinicio.won && reinicio.pudoPulsar && reinicio.bengalasNuevas === 0
+        && reinicio.salas === 1,
+        `tras reiniciar: won ${reinicio.won}, la llave respondió, `
+        + `${reinicio.salas} sala encendida y ${reinicio.bengalasNuevas} bengalas nuevas`);
+
+    // --- Los pasos ----------------------------------------------------------
+    //
+    // Van por DISTANCIA RECORRIDA y no por tiempo, así que el ritmo sale solo
+    // de lo rápido que vayas y chocar contra una pared no suena. Se mide eso:
+    // metros por pisada.
+    await page.evaluate(() => {
+        const api = window.raptorSalas;
+        const audio = api.app.audio;
+        window.__real = audio.play.bind(audio);
+        window.__son = [];
+        audio.play = (buf, o = {}) => {
+            window.__son.push({ loop: !!o.loop, situado: !!o.position });
+            return window.__real(buf, o);
+        };
+        api.presences = false;        // que no se cuele el roce de una que sale
+        api.clearFlares(); api.clearBurst();
+        // Apuntar a donde haya sitio para andar.
+        const p = api.player;
+        const alto = { x: p.position.x, y: p.position.y + p.eyeHeight, z: p.position.z };
+        let mejor = null;
+        for (let a = 0; a < 360; a += 10) {
+            const r = a * Math.PI / 180;
+            const d = { x: Math.sin(r), y: 0, z: Math.cos(r) };
+            const g = api.castRay(api.world.boxes, alto, d, 40);
+            const libre = g ? g.t : 40;
+            if (!mejor || libre > mejor.libre) mejor = { libre, a };
+        }
+        p.yaw = mejor.a;
+        p.pitch = 0;
+        window.__antes = { x: p.position.x, z: p.position.z, n: window.__son.length, hueco: mejor.libre };
+    });
+    await page.keyboard.down("w");
+    await new Promise((r) => setTimeout(r, 4000));
+    await page.keyboard.up("w");
+    const andar = await page.evaluate(() => {
+        const api = window.raptorSalas;
+        const p = api.player;
+        const rec = Math.hypot(p.position.x - window.__antes.x, p.position.z - window.__antes.z);
+        const pasos = window.__son.slice(window.__antes.n).filter((x) => !x.loop && !x.situado).length;
+        return { rec, pasos, hueco: window.__antes.hueco };
+    });
+    ok("caminar suena, y el ritmo sale de los metros y no del reloj",
+        andar.rec > 4 && andar.pasos >= 4
+        && andar.rec / andar.pasos > 0.5 && andar.rec / andar.pasos < 1.3,
+        `${andar.rec.toFixed(1)} m por un hueco de ${andar.hueco.toFixed(0)} m dan `
+        + `${andar.pasos} pisadas, una cada ${(andar.rec / andar.pasos).toFixed(2)} m`);
+
+    // Y empujando contra una pared NO suenan. Es la mitad que importa del
+    // diseño: con un reloj habría que acordarse de apagarlos al chocar, y
+    // nadie se acuerda. Por distancia no hay nada que apagar.
+    await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        const espera = (ms) => new Promise((r) => setTimeout(r, ms));
+        const p = api.player;
+        const alto = { x: p.position.x, y: p.position.y + p.eyeHeight, z: p.position.z };
+        let cerca = null;
+        for (let a = 0; a < 360; a += 10) {
+            const r = a * Math.PI / 180;
+            const d = { x: Math.sin(r), y: 0, z: Math.cos(r) };
+            const g = api.castRay(api.world.boxes, alto, d, 40);
+            if (g && (!cerca || g.t < cerca.t)) cerca = { t: g.t, a, d };
+        }
+        // Pegado a ella y mirándola de frente.
+        p.position.x += cerca.d.x * Math.max(0, cerca.t - 0.3);
+        p.position.z += cerca.d.z * Math.max(0, cerca.t - 0.3);
+        p.yaw = cerca.a;
+        p.pitch = 0;
+        await espera(300);
+        window.__pared = { x: p.position.x, z: p.position.z, n: window.__son.length };
+    });
+    await page.keyboard.down("w");
+    await new Promise((r) => setTimeout(r, 2500));
+    await page.keyboard.up("w");
+    const pegado = await page.evaluate(() => {
+        const p = window.raptorSalas.player;
+        return {
+            rec: Math.hypot(p.position.x - window.__pared.x, p.position.z - window.__pared.z),
+            pasos: window.__son.slice(window.__pared.n).filter((x) => !x.loop && !x.situado).length,
+        };
+    });
+    ok("y empujar contra una pared no suena a nada",
+        pegado.rec < 0.6 && pegado.pasos === 0,
+        `dos segundos y medio de W contra la pared: ${pegado.rec.toFixed(2)} m `
+        + `y ${pegado.pasos} pisadas`);
+
+    // --- El canto -----------------------------------------------------------
+    const canto = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        const espera = (ms) => new Promise((r) => setTimeout(r, ms));
+        window.__son.length = 0;
+        api.presences = true;
+        const hasta = Date.now() + 60000;
+        while (api.shades.present === 0 && Date.now() < hasta) await espera(300);
+        await espera(1500);
+        const presentes = api.shades.present;
+        const bucles = window.__son.filter((x) => x.loop && x.situado).length;
+        api.presences = false;
+        await espera(300);
+        const trasApagar = window.__son.filter((x) => x.loop && x.situado).length;
+        api.app.audio.play = window.__real;
+        return { presentes, bucles, trasApagar };
+    });
+    ok("cada sombra canta desde su sitio, una voz por presencia",
+        canto.presentes > 0 && canto.bucles >= canto.presentes
+        && canto.trasApagar === canto.bucles,
+        `${canto.presentes} presentes dan ${canto.bucles} voces en bucle situadas, `
+        + `y apagarlas no abre ninguna más`);
+});
 
 suite("relieve y llaves", async () => {
     const { page } = await open("salas.html");
@@ -4196,6 +4425,18 @@ suite("relieve y llaves", async () => {
         quietas.movidas === 0 && quietas.antes > 5,
         `${quietas.antes} llaves, y al correr la ventana dos celdas ninguna cambió de sitio`);
 });
+
+// --- Run -----------------------------------------------------------------
+
+corriendo = true;
+for (const { name, fn } of suites) {
+    if (only.length && !only.some((f) => name.includes(f))) continue;
+    group = name;
+    console.log(`\n== ${name} ==`);
+    await fn();
+}
+
+await browser.close();
 
 console.log(failures.length
     ? `\n${failures.length} fallo(s), ${passed} correcto(s):\n  ${failures.join("\n  ")}`

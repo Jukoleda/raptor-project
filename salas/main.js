@@ -225,6 +225,13 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // Hasta dónde se oye el roce de una que aparece. Más lejos que esto no es
     // que suene flojo: es que no suena, y el silencio tiene que significar algo.
     const SHUFFLE_CARRY = 26;
+    // Hasta dónde se oye el canto de una sombra, y cuánto suena. Más lejos que
+    // el roce: el roce es un aviso de una vez, el canto es lo que te dice que
+    // sigue ahí.
+    const CHIRP_CARRY = 34;
+    let chirpOn = true;
+    let chirpVolume = 0.5;
+    let stepsOn = true;
     // El edificio está a oscuras y la luz la llevás vos. Las lámparas del techo
     // siguen existiendo en el plano —`room.lit` dice cuáles— pero no se
     // construyen, así que encenderlas es volver a armar la ventana.
@@ -364,10 +371,32 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // Arrancar no es colocar nada: cada sombra elige su borde cuando le
     // toca salir, y para eso necesita saber dónde estás. Lo único que hay que
     // hacer aquí es olvidar la partida anterior.
+    // Volver a empezar las sombras, y nada más. Lo usa el selector de modo:
+    // cambiar de «Solo» a «Con sombras» no tiene por qué borrarte la partida.
     function startShades() {
+        stopChirps();
         shades.forget();
-        elapsed = 0;
         packFigures();
+        resetAccumulation();
+    }
+
+    // Partida nueva. Esto es lo que hace el clic en el cartel del final, y lo
+    // que faltaba: antes reiniciaba las sombras y nada más, así que la partida
+    // siguiente arrancaba con `won` puesto y las seis salas encendidas. Pulsar
+    // una llave devolvía false, la `E` caía al else y tiraba una bengala, y lo
+    // que se veía desde dentro era «no puedo tocar los interruptores» — que no
+    // tenía nada que ver con los interruptores.
+    function restartGame() {
+        startShades();
+        litRooms.clear();
+        won = false;
+        elapsed = 0;
+        lamps = false;
+        flares.length = 0;
+        photons.clear();
+        rebuildWorld(windowCell);
+        pickLights();
+        refreshHud();
         resetAccumulation();
     }
 
@@ -379,6 +408,103 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // grave que hacían los pasos de lo que había antes, pero a la mitad de
     // velocidad y mucho más bajo: no quiere avisarte, quiere que gires la
     // cabeza sin estar seguro de por qué.
+    // --- Tus pasos -----------------------------------------------------------
+    //
+    // Se disparan por DISTANCIA RECORRIDA y no por tiempo: así el ritmo sale
+    // solo de lo rápido que vayas, corriendo o caminando, y no hay que llevar
+    // dos relojes ni enterarse de cuál de los dos modos está activo. Y si
+    // chocás contra una pared y no avanzás, no suenan — que es lo correcto, y
+    // con un reloj habría que acordarse de apagarlos.
+    const STEP_EVERY = 0.78;          // metros entre pisada
+    let desdeElPaso = 0;
+    let pisadaIzq = false;
+    let stepBuf = null;
+
+    function stepSound() {
+        if (stepBuf) return stepBuf;
+        const ctx = app.audio.context;
+        if (!ctx) return null;
+        const n = Math.floor(ctx.sampleRate * 0.22);
+        stepBuf = ctx.createBuffer(1, n, ctx.sampleRate);
+        const d = stepBuf.getChannelData(0);
+        let fase = 0;
+        for (let i = 0; i < n; i++) {
+            const t = i / n;
+            // Un golpe en suelo duro es un impacto corto con algo de cuerpo
+            // grave, no un tono: casi todo ruido filtrado a mano con una media
+            // móvil, más una caída de frecuencia muy breve debajo.
+            fase += (2 * Math.PI * (150 - 90 * t)) / ctx.sampleRate;
+            const cuerpo = Math.sin(fase) * 0.35 * Math.exp(-t * 30);
+            const roce = (Math.random() * 2 - 1) * Math.exp(-t * 16);
+            d[i] = (cuerpo + roce * 0.5) * Math.exp(-t * 5);
+        }
+        return stepBuf;
+    }
+
+    function footsteps(avanzado) {
+        if (!stepsOn || avanzado <= 0) return;
+        desdeElPaso += avanzado;
+        if (desdeElPaso < STEP_EVERY) return;
+        desdeElPaso = 0;
+        const buf = stepSound();
+        if (!buf) return;
+        // Izquierda y derecha alternan, un poco distintas: dos pisadas
+        // idénticas seguidas se oyen como un bucle, no como alguien andando.
+        pisadaIzq = !pisadaIzq;
+        app.audio.play(buf, {
+            volume: 0.5,
+            rate: pisadaIzq ? 1.0 : 0.93,
+        });
+    }
+
+    // --- El canto -----------------------------------------------------------
+    //
+    // Una langosta no hace un tono: hace un TREN DE PULSOS. Frota una pata
+    // contra el ala y cada diente del raspador da un golpe seco; lo que oís
+    // como «zumbido» son unos setenta de esos golpes por segundo. Por eso un
+    // seno con vibrato suena a sintetizador y esto suena a bicho — el timbre
+    // sale del ritmo de los pulsos, no de la forma de onda.
+    //
+    // Cada sombra tiene el suyo, con su propia velocidad de pulso y su propio
+    // tono: tres iguales se oyen como una sola fuente ancha, y tres distintas
+    // se oyen como tres cosas. Y eso importa porque el canto es lo único que
+    // dice cuántas hay.
+    const chirps = new Map();
+    function chirpSound(variante) {
+        if (chirps.has(variante)) return chirps.get(variante);
+        const ctx = app.audio.context;
+        if (!ctx) return null;
+        const dur = 1.1;
+        const n = Math.floor(ctx.sampleRate * dur);
+        const buf = ctx.createBuffer(1, n, ctx.sampleRate);
+        const d = buf.getChannelData(0);
+        // Tres bichos distintos: pulsos por segundo y tono del golpe.
+        const pulsos = [62, 74, 88][variante % 3];
+        const tono = [2350, 2900, 3400][variante % 3];
+        // Las ráfagas: suena un rato, calla otro. Un zumbido continuo se
+        // vuelve ruido de fondo y deja de significar nada en diez segundos.
+        const rafaga = 0.32, silencio = 0.26;
+        let fase = 0;
+        for (let i = 0; i < n; i++) {
+            const t = i / ctx.sampleRate;
+            const ciclo = t % (rafaga + silencio);
+            if (ciclo > rafaga) { d[i] = 0; continue; }
+            // Dentro de la ráfaga, la envolvente de cada pulso: un ataque
+            // instantáneo y una caída corta. Eso es el diente del raspador.
+            const dentro = (t * pulsos) % 1;
+            const golpe = Math.exp(-dentro * 13);
+            fase += (2 * Math.PI * tono) / ctx.sampleRate;
+            // Un poco de ruido mezclado con el tono: una pata rascando no es
+            // una cuerda, y el seno solo suena a flauta.
+            const cuerpo = Math.sin(fase) * 0.55 + (Math.random() * 2 - 1) * 0.45;
+            // Y la ráfaga entera entra y sale, que no empiece de un hachazo.
+            const sobre = Math.min(1, ciclo / 0.05) * Math.min(1, (rafaga - ciclo) / 0.07);
+            d[i] = cuerpo * golpe * sobre * 0.5;
+        }
+        chirps.set(variante, buf);
+        return buf;
+    }
+
     function shuffleSound() {
         if (thump) return thump;
         const ctx = app.audio.context;
@@ -397,6 +523,49 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             d[i] = (cuerpo * 0.8 + aire) * Math.exp(-t * 7);
         }
         return thump;
+    }
+
+    // El canto de las que están. Una voz en bucle por sombra, situada donde
+    // está ella y parada en cuanto se va.
+    //
+    // La voz NO sigue a la sombra: se sitúa al empezar y se queda. Eso es
+    // correcto aquí porque una sombra no se mueve mientras está —se asoma y se
+    // mete, pero no camina— y mover un panner cada fotograma por tres voces es
+    // trabajo por nada.
+    const voces = new Map();           // sombra -> voz
+    function updateChirps(ojo) {
+        for (const [sombra, voz] of voces) {
+            if (!sombra.out) {
+                // Con desvanecido: cortar un bucle en seco chasquea, y un
+                // chasquido justo cuando algo desaparece se lee como un fallo.
+                voz.stop(0.25);
+                voces.delete(sombra);
+            }
+        }
+        if (!chirpOn) return;
+        for (let i = 0; i < shades.shades.length; i++) {
+            const sombra = shades.shades[i];
+            if (!sombra.out || voces.has(sombra)) continue;
+            if (Math.hypot(sombra.x - ojo.x, sombra.z - ojo.z) > CHIRP_CARRY) continue;
+            const buf = chirpSound(i);
+            if (!buf) continue;
+            const voz = app.audio.play(buf, {
+                volume: chirpVolume,
+                loop: true,
+                // Cada una un poco distinta, también en velocidad: tres cantos
+                // exactos se oyen como una sola fuente ancha.
+                rate: 0.92 + i * 0.07,
+                position: { x: sombra.x, y: 1.3, z: sombra.z },
+                refDistance: 3.5,
+                rolloff: 1.3,
+            });
+            if (voz) voces.set(sombra, voz);
+        }
+    }
+
+    function stopChirps() {
+        for (const [, voz] of voces) voz.stop(0.2);
+        voces.clear();
     }
 
     function packFigures() {
@@ -613,11 +782,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             won = true;
             shades.forget();
             packFigures();
-            overTitle.textContent = "La planta está encendida";
-            overLine.textContent = `Encendiste ${GOAL} salas en ${elapsed.toFixed(0)} s. `
+            stopChirps();
+            showOverlay("La planta está encendida",
+                `Encendiste ${GOAL} salas en ${elapsed.toFixed(0)} s. `
                 + `Viste ${shades.timesSeen} ${shades.timesSeen === 1 ? "presencia" : "presencias"}`
-                + `${shades.timesLit > 0 ? `, y ${shades.timesLit} se fueron porque les diste con la luz` : ""}.`;
-            overlay.classList.add("show");
+                + `${shades.timesLit > 0 ? `, y ${shades.timesLit} se fueron en cuanto las miraste` : ""}.`);
         }
         refreshHud();
         return true;
@@ -787,6 +956,22 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         format: (v) => (SAMPLE_CAPS[v] === Infinity ? "sin tope" : String(SAMPLE_CAPS[v])),
         apply: (v) => { maxSamples = SAMPLE_CAPS[v]; resetAccumulation(); },
     });
+    const chirpCtl = slider("Canto de las sombras", {
+        min: 0, max: 100, step: 5, value: 50,
+        format: (v) => (v ? `${v} %` : "en silencio"),
+        apply: (v) => {
+            chirpVolume = v / 100;
+            chirpOn = v > 0;
+            if (!chirpOn) stopChirps();
+            else for (const [, voz] of voces) voz.gain.gain.value = chirpVolume;
+        },
+    });
+    const stepCtl = slider("Tus pasos", {
+        min: 0, max: 1, step: 1, value: 1,
+        format: (v) => (v ? "se oyen" : "en silencio"),
+        apply: (v) => { stepsOn = v > 0; },
+    });
+
     const denoiseCtl = slider("Quitar ruido", {
         min: 0, max: 1, step: 0.05, value: 1,
         format: (v) => (v === 0 ? "no" : `${Math.round(v * 100)}%`),
@@ -810,7 +995,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         presences = v === 1;
         overlay.classList.remove("show");
         if (presences) startShades();
-        else { shades.forget(); packFigures(); resetAccumulation(); }
+        else { stopChirps(); shades.forget(); packFigures(); resetAccumulation(); }
         refreshHud();
     });
 
@@ -826,6 +1011,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     const settings = el("div", { className: "settings" }, [
         el("h2", { textContent: "Trazado de rayos" }),
         modeCtl.row, scaleCtl.row, bounceCtl.row, torchCtl.row, holdCtl.row, lampCtl.row, samplesCtl.row,
+        chirpCtl.row, stepCtl.row,
         denoiseCtl.row, smoothCtl.row, exposureCtl.row, viewCtl.row,
         kRenderer.row, kRes.row, kWindow.row, kBoxes.row, kRooms.row, kLights.row, kGrid.row,
         kPrecision.row,
@@ -851,13 +1037,20 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 + "a rayo: lo que ves fuera del haz es luz que rebotó en lo que sí alumbraste, "
                 + "y por eso una pared roja tiñe de rojo la sala entera.",
         }),
-        // La única pista que el juego da en texto, y hace falta: la dirección
-        // del sonido no sirve de nada si nadie sabe que hay que escuchar.
+        // La única pista que el juego da en texto, y hace falta: el canto
+        // viene del sitio exacto donde está, y eso no sirve de nada si nadie
+        // sabe que hay que escuchar.
+        //
+        // Lo que decía aquí describía al bicho que perseguía al jugador, que
+        // dejó de existir dos versiones atrás. Se quedó porque nadie lee la
+        // pantalla de entrada de su propio juego: se la salta a ciegas desde
+        // la primera vez.
         el("p", {
             className: "sub",
-            textContent: "Algo te busca por el ruido de tu luz. Sus pasos se oyen del lado "
-                + "del que viene, así que con auriculares sabés para dónde correr. Si te "
-                + "quedás a oscuras acaba por soltarte: vas a oírla irse.",
+            textContent: "No estás solo. Se asoman por los marcos y por las esquinas, se "
+                + "quedan mirándote, y se van en cuanto te girás hacia ellas. Cada una "
+                + "canta desde su sitio, así que con auriculares sabés dónde hay una "
+                + "antes de verla.",
         }),
         el("div", { className: "go", textContent: "Hacé clic para entrar" }),
         el("div", { className: "touch", textContent: "Tocá para entrar · izquierda para moverte (dos toques y arrastrás: corrés) · derecha para mirar · LUZ encendida mientras la apretás · BENGALA la deja clavada" }),
@@ -876,8 +1069,8 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 document.createTextNode("clava una bengala donde apuntes"),
             ]),
             el("div", { style: "color:#c9a79c" }, [
-                document.createTextNode("No estás solo. Se quedan en los marcos y en las esquinas, se asoman, "),
-                document.createTextNode("y se van si les das con la luz o si te acercás. "),
+                document.createTextNode("Se van en cuanto las mirás de frente, pero de reojo aguantan. "),
+                document.createTextNode("Y si te acercás desaparecen antes de que llegues. "),
                 document.createTextNode("No te tocan nunca: no vas a poder comprobar lo que viste."),
             ]),
             el("div", {}, [
@@ -916,7 +1109,29 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         overLine,
         el("div", { className: "again", textContent: "Hacé clic para volver a empezar" }),
     ]);
-    overlay.addEventListener("pointerdown", (e) => { e.stopPropagation(); startShades(); overlay.classList.remove("show"); });
+    // Mostrar el cartel SUELTA el ratón. Con el puntero capturado los clics
+    // van al lienzo y no al cartel, así que había que apretar Escape primero y
+    // recién entonces el clic reiniciaba. Desde dentro eso se lee como «hago
+    // clic y no pasa nada», que es lo peor que puede hacer un botón.
+    function showOverlay(title, line) {
+        overTitle.textContent = title;
+        overLine.textContent = line;
+        overlay.classList.add("show");
+        if (typeof document !== "undefined" && document.exitPointerLock && document.pointerLockElement) {
+            document.exitPointerLock();
+        }
+    }
+    overlay.addEventListener("pointerdown", (e) => {
+        e.stopPropagation();
+        restartGame();
+        overlay.classList.remove("show");
+        // Y volver a capturar el ratón, que es lo que haría el clic si no lo
+        // hubiéramos parado aquí: si no, empezás la partida nueva sin poder
+        // mirar alrededor hasta que hagas otro clic.
+        if (canvas && canvas.requestPointerLock) {
+            try { Promise.resolve(canvas.requestPointerLock()).catch(() => {}); } catch { /* da igual */ }
+        }
+    });
     app.addOverlay(overlay);
 
 
@@ -1054,12 +1269,14 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             player.turn(-lookStick.x * LOOK_SPEED * dt, -lookStick.y * LOOK_SPEED * dt);
         }
         const stickMove = moveStick.active ? { x: moveStick.x, z: -moveStick.y } : null;
+        const antesDeAndar = { x: player.position.x, z: player.position.z };
         player.update(dt, {
             keyboard: app.keyboard,
             solids: world.boxes,
             move: stickMove,
             run: moveStick.boosted,
         });
+        footsteps(Math.hypot(player.position.x - antesDeAndar.x, player.position.z - antesDeAndar.z));
 
         // El fogonazo. El botón táctil mete la barra espaciadora en el mismo
         // set que el teclado, así que aquí se preguntan las dos a la vez sin
@@ -1069,12 +1286,6 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         // escena con la luz en otro sitio. Hay que tirarlo — pero sin marcar la
         // guía del denoiser, porque la geometría no se ha movido ni un milímetro
         // y volver a trazarla sería pagar un rayo por píxel para nada.
-        // ¿Hay luz encendida ahora mismo? Se lee de la entrada y no del flag,
-        // que se actualiza más abajo: así no hay un fotograma de retraso entre
-        // apretar el botón y que te oiga.
-        const torchLitNow = torchOn
-            && (!torchHold || mouseFlash || app.keyboard.isDown(" "));
-
         // Las presencias. Son geometría que se mueve, así que hay que tirar lo
         // acumulado Y marcar la guía: la guía son normales y profundidad, y
         // una figura que se asomó deja una guía que describe dónde no está.
@@ -1091,9 +1302,9 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 perches: world.perches,
                 boxes: world.boxes,
                 eye: ojo,
-                // El haz, sólo cuando está encendido de verdad. Lo que las
-                // echa es la luz sostenida, no tener la linterna en la mano.
-                torch: torchLitNow ? { dir: player.direction } : null,
+                // Hacia dónde mirás. No la linterna: lo que las echa es que
+                // te des la vuelta hacia ellas, con luz o sin ella.
+                look: player.direction,
             });
             for (const donde of paso.appeared) {
                 const lejos = Math.hypot(donde.x - ojo.x, donde.z - ojo.z);
@@ -1105,6 +1316,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                     });
                 }
             }
+            updateChirps(ojo);
             packFigures();
             // Sólo cuando alguna se MOVIÓ, no cuando hay alguna. Una asomada
             // del todo y quieta es geometría estática: tratarla como
@@ -1477,11 +1689,12 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         get litCount() { return litCount; },
         castRay,
         startShades,
+        restartGame,
         get presences() { return presences; },
         set presences(v) {
             presences = !!v;
             overlay.classList.remove("show");
-            if (presences) startShades(); else { shades.forget(); packFigures(); resetAccumulation(); }
+            if (presences) startShades(); else { stopChirps(); shades.forget(); packFigures(); resetAccumulation(); }
             refreshHud();
         },
         get shades() { return shades; },
