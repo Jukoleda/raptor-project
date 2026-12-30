@@ -1927,8 +1927,9 @@ suite("caminos", async () => {
         "a cuatrocientas celdas devuelve null en vez de recorrer el edificio entero");
 });
 
-suite("lo que caza", async () => {
-    const { createHunter } = await import("../salas/hunter.js");
+suite("gente sombra", async () => {
+    const { createShades, VANISH_NEAR, LIT_PATIENCE, PEEK_TIME, APPEAR_MIN, APPEAR_MAX } =
+        await import("../salas/shades.js");
     const { buildWindow, spawnPoint } = await import("../salas/world.js");
 
     const seed = 20261229;
@@ -1937,195 +1938,176 @@ suite("lo que caza", async () => {
 
     let semilla = 31;
     const dado = () => { semilla = (semilla * 1103515245 + 12345) % 2147483648; return semilla / 2147483648; };
-    const lejos = (p, d) => ({ x: p.x + d, y: p.y, z: p.z });
+    const ojoDe = (p) => ({ x: p.x, y: p.y + 1.62, z: p.z });
     const plano = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
 
-    // Oye la luz y va para allá. Es toda la regla del juego, así que es la que
-    // tiene que estar comprobada antes que ninguna otra.
-    const h = createHunter({ random: dado, seed });
-    h.place(lejos(inicio, 8));
-    const antes = plano(h.position, inicio);
-    h.hear(inicio);
-    for (let t = 0; t < 3; t += 1 / 60) h.update(1 / 60, mundo.boxes, inicio);
-    const despues = plano(h.position, inicio);
-    ok("oye la luz y camina hacia donde salió",
-        h.timesHeard === 1 && despues < antes - 1,
-        `de ${antes.toFixed(1)} m a ${despues.toFixed(1)} m en 3 s`);
+    // El edificio tiene que ofrecer sitios donde asomarse, y tienen que ser
+    // sitios de verdad. Sin esto todo lo demás da igual: una presencia que
+    // aparece en mitad de una sala no se asoma, está de pie en el salón.
+    ok("el edificio dice dónde se puede uno asomar",
+        mundo.perches.length > 30
+        && mundo.perches.some((p) => p.kind === "puerta")
+        && mundo.perches.some((p) => p.kind === "bloque"),
+        `${mundo.perches.length} sitios: `
+        + `${mundo.perches.filter((p) => p.kind === "puerta").length} marcos de puerta `
+        + `y ${mundo.perches.filter((p) => p.kind === "bloque").length} esquinas de bloque`);
 
-    // Y no oye lo que pasa al otro lado del edificio: sin un alcance, un pulso
-    // en la otra punta la trae desde donde no podías saber que estaba.
-    const sorda = createHunter({ random: dado, seed, hearing: 10 });
-    sorda.place(lejos(inicio, 40));
-    ok("y no oye un pulso del otro lado del edificio",
-        sorda.hear(inicio) === false && sorda.target === null,
-        "a 40 m con un alcance de 10, no se entera");
-
-    // El error crece con la distancia: de cerca sabe dónde estás, de lejos
-    // sabe por dónde. Eso es lo que hace que convenga alumbrar lejos y rápido
-    // en vez de poco y a menudo, y sin ello la mecánica no tiene decisión.
-    const errorA = [];
-    const errorB = [];
-    for (let i = 0; i < 40; i++) {
-        const cerca = createHunter({ random: dado, seed });
-        cerca.place(lejos(inicio, 3));
-        cerca.hear(inicio);
-        errorA.push(plano(cerca.target, inicio));
-
-        const lejano = createHunter({ random: dado, seed });
-        lejano.place(lejos(inicio, 30));
-        lejano.hear(inicio);
-        errorB.push(plano(lejano.target, inicio));
+    // Y SÓLO en esos sitios.
+    const g = createShades({ random: dado });
+    const ojo = ojoDe(inicio);
+    for (let t = 0; t < 40; t += 1 / 30) {
+        g.update(1 / 30, { perches: mundo.perches, boxes: mundo.boxes, eye: ojo });
     }
-    const media = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
-    ok("y lo que oye es más vago cuanto más lejos está",
-        media(errorB) > media(errorA) * 4,
-        `${media(errorA).toFixed(2)} m de error a 3 m contra ${media(errorB).toFixed(2)} m a 30 m`);
+    const fuera = g.shades.filter((s) => s.out)
+        .filter((s) => !mundo.perches.some((p) => Math.hypot(p.x - s.x, p.z - s.z) < 1e-6));
+    ok("y sólo salen por ahí, nunca en mitad de una sala",
+        g.timesSeen > 0 && fuera.length === 0,
+        `${g.timesSeen} salidas en 40 s, ${fuera.length} fuera de un borde`);
 
-    // No atraviesa paredes. Una que camina en línea recta hacia vos a través
-    // de los tabiques no es difícil, es rota — y se nota sólo cuando aparece
-    // dentro de la sala en la que te escondiste.
-    const encerrada = createHunter({ random: dado, seed });
-    encerrada.place(lejos(inicio, 14));
-    encerrada.hear(inicio);
-    let dentroDeUnMuro = 0;
-    for (let t = 0; t < 14; t += 1 / 60) {
-        encerrada.update(1 / 60, mundo.boxes, inicio);
-        const p = encerrada.position;
-        if (mundo.boxes.some((b) => !b.passable
-            && p.x > b.min.x && p.x < b.max.x
-            && p.y + 1 > b.min.y && p.y + 1 < b.max.y
-            && p.z > b.min.z && p.z < b.max.z)) dentroDeUnMuro++;
+    // La distancia a la que nacen. Demasiado cerca y las ves enteras; de­masiado
+    // lejos y no las ves nunca.
+    const distancias = [];
+    const g2 = createShades({ random: dado });
+    for (let t = 0; t < 120; t += 1 / 30) {
+        const r = g2.update(1 / 30, { perches: mundo.perches, boxes: mundo.boxes, eye: ojo });
+        for (const donde of r.appeared) distancias.push(plano(donde, ojo));
     }
-    ok("y no camina a través de las paredes",
-        dentroDeUnMuro === 0,
-        "840 pasos y ninguno dentro de un tabique");
+    ok("y nacen ni encima ni fuera de alcance",
+        distancias.length > 3
+        && distancias.every((d) => d >= APPEAR_MIN - 0.01 && d <= APPEAR_MAX + 0.01),
+        `${distancias.length} apariciones entre ${Math.min(...distancias).toFixed(1)} `
+        + `y ${Math.max(...distancias).toFixed(1)} m (pedido ${APPEAR_MIN}–${APPEAR_MAX})`);
 
-    // Te alcanza. Sin esto es un adorno que camina.
-    const encima = createHunter({ random: dado, seed });
-    encima.place(lejos(inicio, 4));
-    encima.hear(inicio);
-    let alcanzo = false;
-    for (let t = 0; t < 12 && !alcanzo; t += 1 / 60) {
-        alcanzo = encima.update(1 / 60, mundo.boxes, inicio).caught;
-    }
-    ok("y te alcanza si te quedás quieto alumbrando",
-        alcanzo, "desde 4 m, con la luz encendida, llega");
-
-    // Y se rinde — pero yéndose, no quedándose clavada.
+    // --- Lo que la echa ---------------------------------------------------
     //
-    // Quieta, el jugador nunca descubre que puede perderla: quedarse a oscuras
-    // da silencio, y el silencio no se distingue de "sigue ahí sin moverse".
-    // Yéndose, con el sonido situado, se la oye alejarse, y eso es la regla
-    // entera explicada sin una línea de texto.
-    const paciente = createHunter({ random: dado, seed, patience: 2 });
-    paciente.place(lejos(inicio, 2));
-    paciente.hear(lejos(inicio, 2.1));     // oye algo donde ya está
-    const dondeSeRindio = { x: paciente.position.x, z: paciente.position.z };
-    for (let t = 0; t < 4; t += 1 / 60) paciente.update(1 / 60, mundo.boxes, lejos(inicio, 60));
-    const seRindioEn = { x: paciente.position.x, z: paciente.position.z };
-    // Y seis segundos más para verla irse de verdad.
-    for (let t = 0; t < 6; t += 1 / 60) paciente.update(1 / 60, mundo.boxes, lejos(inicio, 60));
-    const seFueA = plano(paciente.position, seRindioEn);
-    // Y lo que de verdad decide si el juego existe: que llegue. Antes de esto
-    // caminaba derecho al objetivo y resbalaba contra lo que chocara, que
-    // alcanza para rodear una esquina y no para cruzar una puerta — para
-    // pasar una puerta hay que alejarse primero del objetivo. De cuarenta
-    // persecuciones con la luz encendida noventa segundos seguidos llegaban
-    // CERO, y el síntoma desde adentro era "nunca apareció".
-    //
-    // Montado como el juego y no como me resulte cómodo: la ventana centrada
-    // en el jugador, y la figura naciendo en el centro de una celda a tres o
-    // cuatro de distancia. Con la ventana en otro sitio, media persecución
-    // transcurre donde no hay cajas y lo que se mide es otra cosa.
-    const { findPath: ruta, centreOf: centro } = await import("../salas/pathfind.js");
-    const { cellAt: celdaDe } = await import("../salas/world.js");
-    const casa = { x: inicio.x, y: 0, z: inicio.z };
-    const casaCelda = celdaDe(casa.x, casa.z, seed);
-    const vecindario = buildWindow({ seed, centre: casaCelda, radius: 3, lamps: false });
+    // Alumbrarla no la borra: tarda medio segundo. Ese medio segundo es todo
+    // el efecto — es el tiempo justo para verla y no para convencerte de que
+    // la viste. Así que se mide que a 0.3 s sigue ahí Y que a 0.8 ya no.
+    const g3 = createShades({ random: dado });
+    const frente = { x: ojo.x, y: 0, z: ojo.z + 9 };
+    g3.place(frente, ojo);
+    const haz = { dir: { x: 0, y: 0, z: 1 } };    // justo encima de ella
+    const alumbrar = (segundos) => {
+        for (let t = 0; t < segundos; t += 1 / 60) {
+            g3.update(1 / 60, { perches: [], boxes: [], eye: ojo, torch: haz });
+        }
+        return g3.shades[0];
+    };
+    const aMedias = alumbrar(0.3);
+    // Copiar el valor AHORA. `aMedias` y `despues` son el mismo objeto vivo, y
+    // leerlo al escribir el mensaje da el estado final: el texto decía «sigue
+    // asomada (peek 0.00)» mientras afirmaba lo contrario, y el test pasaba.
+    const peekAMedias = aMedias.peek;
+    const sigue = aMedias.out && peekAMedias > 0.9;
+    const despues = alumbrar(LIT_PATIENCE + PEEK_TIME + 0.2);
+    ok("alumbrarla la echa, pero no antes de medio segundo",
+        sigue && !despues.out,
+        `a 0.3 s sigue asomada (peek ${peekAMedias.toFixed(2)}), `
+        + `y a ${(0.3 + LIT_PATIENCE + PEEK_TIME + 0.2).toFixed(1)} s ya no está`);
 
-    const cunas = [];
-    for (let dc = -4; dc <= 4; dc++) {
-        for (let dr = -4; dr <= 4; dr++) {
-            const lejos = Math.max(Math.abs(dc), Math.abs(dr));
-            if (lejos < 3 || lejos > 4) continue;
-            const cel = { c: casaCelda.c + dc, r: casaCelda.r + dr };
-            if (!ruta(cel, casaCelda, seed)) continue;
-            // Y que quepa de pie donde nace: el generador pone bloques de
-            // hasta metro y medio, y el centro de una celda a veces es uno.
-            const pt = centro(cel.c, cel.r, seed);
-            const sonda = createHunter({ random: dado, seed });
-            sonda.place({ x: pt.x, y: 0, z: pt.z });
-            if (!sonda.canStandAt(vecindario.boxes, { x: pt.x, y: 0, z: pt.z })) continue;
-            cunas.push(cel);
+    // Y rozarla con el borde del haz no cuenta: tiene que estar dentro.
+    const g4 = createShades({ random: dado });
+    g4.place(frente, ojo);
+    for (let t = 0; t < 4; t += 1 / 60) {
+        // 45 grados fuera: la linterna está encendida, pero no sobre ella.
+        g4.update(1 / 60, { perches: [], boxes: [], eye: ojo,
+            torch: { dir: { x: 0.71, y: 0, z: 0.71 } } });
+    }
+    ok("y alumbrar a otro lado no la echa",
+        g4.shades[0].out,
+        "con el haz 45 grados fuera aguanta los 4 s enteros");
+
+    // Acercarse la echa sin aviso. Esto es lo que hace que nunca se pueda
+    // comprobar que había algo: la que mirabas no está cuando llegás.
+    const g5 = createShades({ random: dado });
+    const cerca = { x: ojo.x, y: 0, z: ojo.z + VANISH_NEAR - 0.6 };
+    g5.place(cerca, ojo);
+    let seFue = false;
+    for (let t = 0; t < 2; t += 1 / 60) {
+        g5.update(1 / 60, { perches: [], boxes: [], eye: ojo });
+        if (!g5.shades[0].out) { seFue = true; break; }
+    }
+    ok("y si te acercás se va antes de que llegues, sin que la alumbres",
+        seFue,
+        `a ${(VANISH_NEAR - 0.6).toFixed(1)} m, con la linterna apagada, se fue sola`);
+
+    // --- Cómo se ve -------------------------------------------------------
+    //
+    // Asomarse es salir de detrás del borde. Si el cuerpo está en el mismo
+    // sitio con peek 0 que con peek 1, no se asoma nadie: aparece y ya, que es
+    // justo lo que no se quería.
+    const g6 = createShades({ random: dado });
+    const s6 = g6.place(frente, ojo);
+    const dentro = () => {
+        const b = g6.boxes();
+        return b.length === 0 ? null : (b[0].min.z + b[0].max.z) / 2;
+    };
+    s6.peek = 1;
+    const asomada = dentro();
+    s6.peek = 0.05;
+    const escondida = dentro();
+    ok("asomarse es salir de detrás del borde, no aparecer",
+        asomada !== null && escondida !== null && (escondida - asomada) > 0.4,
+        `escondida está ${(escondida - asomada).toFixed(2)} m más atrás que asomada`);
+
+    // Tres cajas por figura, y sólo la de arriba brilla: los ojos. Si
+    // brillara el cuerpo sería una lámpara con forma de persona.
+    s6.peek = 1;
+    const cajas = g6.boxes();
+    const brillan = cajas.filter((b) => b.emissive[0] + b.emissive[1] + b.emissive[2] > 0.01);
+    const alto = Math.max(...cajas.map((b) => b.max.y));
+    ok("es un cuerpo oscuro con los ojos encendidos, no una lámpara",
+        cajas.length === 3 && brillan.length === 1
+        && brillan[0].min.y > alto - 0.45 && alto > 1.7,
+        `${cajas.length} cajas de ${alto.toFixed(2)} m, brilla ${brillan.length}: `
+        + `la de ${brillan[0].min.y.toFixed(2)} m`);
+
+    // El torso sale más que las piernas. Una caja alineada a los ejes no gira,
+    // así que la inclinación es ese escalón y nada más — pero tiene que estar.
+    const piernas = cajas.find((b) => b.min.y < 0.01);
+    const torso = cajas.find((b) => b.min.y > 0.5 && b.max.y > 1.5);
+    const paso = Math.abs((torso.min.z + torso.max.z) / 2 - (piernas.min.z + piernas.max.z) / 2);
+    ok("y se inclina: el torso sale más que los pies",
+        paso > 0.1,
+        `el torso va ${(paso * 100).toFixed(0)} cm por delante de las piernas`);
+
+    // Y no caben más de las que el shader puede dibujar.
+    const g7 = createShades({ random: dado, count: 3 });
+    for (const s of g7.shades) { s.out = true; s.peek = 1; s.x = Math.random() * 50; s.z = 0; }
+    ok("y nunca se piden más cajas de las que el shader tiene",
+        g7.boxes().length <= 9,
+        `tres presentes a la vez dan ${g7.boxes().length} cajas, y el shader tiene 9`);
+
+    // --- Lo que no hace ---------------------------------------------------
+    //
+    // No te tocan nunca, y por eso no hay forma de perder. Se comprueba que
+    // ni siquiera existe el concepto: nada que devuelva «te alcanzó».
+    const g8 = createShades({ random: dado });
+    g8.place({ x: ojo.x, y: 0, z: ojo.z + 12 }, ojo);
+    let jamas = true;
+    for (let t = 0; t < 30; t += 1 / 30) {
+        const r = g8.update(1 / 30, { perches: mundo.perches, boxes: mundo.boxes, eye: ojo });
+        if ("caught" in r) { jamas = false; break; }
+    }
+    ok("y nunca te alcanzan: no hay forma de perder",
+        jamas,
+        "treinta segundos de simulación sin que aparezca nada parecido a «te alcanzó»");
+
+    // Dos por el mismo marco se leen como un fallo de dibujo, no como dos.
+    const g9 = createShades({ random: dado });
+    let juntas = 0;
+    for (let t = 0; t < 90; t += 1 / 30) {
+        g9.update(1 / 30, { perches: mundo.perches, boxes: mundo.boxes, eye: ojo });
+        const fuera2 = g9.shades.filter((s) => s.out);
+        for (let i = 0; i < fuera2.length; i++) {
+            for (let j = i + 1; j < fuera2.length; j++) {
+                if (plano(fuera2[i], fuera2[j]) < 2.5) juntas++;
+            }
         }
     }
-
-    let llegaron = 0;
-    let dentroDeMuros = 0;
-    const tiempos = [];
-    for (const cel of cunas) {
-        const punto = centro(cel.c, cel.r, seed);
-        const caza = createHunter({ random: dado, seed });
-        caza.place({ x: punto.x, y: 0, z: punto.z });
-        let alcanzo = false;
-        let t = 0;
-        for (; t < 90 && !alcanzo; t += 1 / 60) {
-            if (Math.floor(t / 0.4) !== Math.floor((t - 1 / 60) / 0.4)) caza.hear(casa);
-            alcanzo = caza.update(1 / 60, vecindario.boxes, casa).caught;
-            const q = caza.position;
-            if (vecindario.boxes.some((b) => !b.passable
-                && q.x > b.min.x && q.x < b.max.x
-                && q.z > b.min.z && q.z < b.max.z
-                && b.min.y < 1 && b.max.y > 1 && !b.edge)) dentroDeMuros++;
-        }
-        if (alcanzo) { llegaron++; tiempos.push(t); }
-    }
-    tiempos.sort((a, b) => a - b);
-    ok("y sabe cruzar una puerta, que es lo único que la hace existir",
-        llegaron > cunas.length * 0.7 && dentroDeMuros === 0,
-        `llega en ${llegaron} de ${cunas.length} cunas posibles (mediana ${
-            tiempos.length ? tiempos[Math.floor(tiempos.length / 2)].toFixed(0) : "—"} s) `
-        + `y ni un paso dentro de un tabique`);
-
-    // Y que "se movió" signifique haberse movido. Apuntando justo a un eje
-    // el paso del otro es cero, y preguntar si cabe en `pos.z + 0` es
-    // preguntar por donde ya está, que está libre: sumaba cero y se daba por
-    // movida. Quedaba congelada contra una pared diciendo que caminaba, así
-    // que no acumulaba paciencia, no replanificaba nunca, y desde adentro eso
-    // se ve exactamente igual que si no existiera.
-    const muro = [{
-        min: { x: 2, y: 0, z: -10 }, max: { x: 3, y: 3, z: 10 },
-        albedo: [1, 1, 1], emissive: [0, 0, 0], material: 0, passable: false, edge: false,
-    }];
-    const contra = createHunter({ random: dado, seed });
-    contra.place({ x: 0, y: 0, z: 0 });
-    contra.hear({ x: 10, y: 0, z: 0 });       // justo al otro lado, en el eje +x
-    let dijoQueSeMovia = 0;
-    let seMovioDeVerdad = 0;
-    let previa = { x: 0, z: 0 };
-    for (let t = 0; t < 3; t += 1 / 60) {
-        const r = contra.update(1 / 60, muro, { x: 10, y: 0, z: 0 });
-        if (r.moving) dijoQueSeMovia++;
-        if (Math.abs(contra.position.x - previa.x) > 1e-6
-            || Math.abs(contra.position.z - previa.z) > 1e-6) seMovioDeVerdad++;
-        previa = { x: contra.position.x, z: contra.position.z };
-    }
-    ok("y decir que se mueve significa haberse movido",
-        dijoQueSeMovia <= seMovioDeVerdad,
-        `contra un muro en el eje: dice moverse en ${dijoQueSeMovia} fotogramas `
-        + `y se mueve en ${seMovioDeVerdad}`);
-
-    ok("y cuando se rinde se va, en vez de quedarse clavada",
-        paciente.wandering && seFueA > 2,
-        `a los 2 s de paciencia suelta lo que oyó y se va: ${seFueA.toFixed(1)} m en los `
-        + `seis segundos siguientes, que es lo que se oye alejarse`);
-
-    // Pero si la volvés a llamar, deja de irse y vuelve.
-    paciente.hear(lejos(inicio, 2.1));
-    ok("y si volvés a alumbrar deja de irse y vuelve",
-        !paciente.wandering,
-        `oírte cancela la retirada (estaba a ${plano(paciente.position, dondeSeRindio).toFixed(1)} m `
-        + `de donde se rindió)`);
+    ok("y no se amontonan dos en el mismo borde",
+        juntas === 0,
+        `noventa segundos y ${juntas} fotogramas con dos a menos de 2.5 m`);
 });
 
 suite("nombre del renderer", async () => {
@@ -2231,6 +2213,22 @@ suite("salas", async () => {
         .map((b) => [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z, b.material, ...b.albedo]
             .map((v) => v.toFixed(4)).join())
         .sort().join("|");
+
+    // Antes que nada: que ninguna caja salga con coordenadas sin definir.
+    // `box()` toma arrays, y pasarle {x,y,z} no da error — devuelve una caja
+    // con las seis coordenadas undefined, que es invisible. Así viajaron todas
+    // las placas de los interruptores durante una versión entera, y sólo
+    // apareció cuando la firma de arriba intentó llamar a toFixed sobre una.
+    const sanas = (win) => win.boxes.every((b) =>
+        Number.isFinite(b.min.x) && Number.isFinite(b.min.y) && Number.isFinite(b.min.z)
+        && Number.isFinite(b.max.x) && Number.isFinite(b.max.y) && Number.isFinite(b.max.z)
+        && Array.isArray(b.albedo) && b.albedo.length === 3);
+    const conLuz = W.buildWindow({ seed, centre: { c: 0, r: 0 }, radius: 3, lamps: true });
+    const sinLuz = W.buildWindow({ seed, centre: { c: 0, r: 0 }, radius: 3, lamps: false });
+    ok("ninguna caja sale con coordenadas sin definir",
+        sanas(conLuz) && sanas(sinLuz),
+        `${conLuz.boxes.length} cajas con las lámparas encendidas y `
+        + `${sinLuz.boxes.length} apagadas, todas con seis números de verdad`);
 
     const home = W.buildWindow({ seed, centre: { c: 0, r: 0 }, radius: 3 });
     ok("la misma ventana sale siempre igual",
@@ -2623,8 +2621,8 @@ suite("salas", async () => {
         // figura son tres cajas más por rayo en los dos lados de la
         // comparación — un costo fijo que achica la proporción y la vuelve
         // sobre otra cosa.
-        const cazandoAntes = api.hunting;
-        api.hunting = false;
+        const cazandoAntes = api.presences;
+        api.presences = false;
         const medir = async (k) => {
             api.setLightSamples(k);
             const hasta = Date.now() + 60000;
@@ -2644,7 +2642,7 @@ suite("salas", async () => {
         const varias = await medir(4);
         api.setLightSamples(null);
         api.lamps = false;
-        api.hunting = cazandoAntes;
+        api.presences = cazandoAntes;
         return { una, varias };
     });
     const sesgo = Math.abs(luces.una.media - luces.varias.media) / luces.varias.media;
@@ -2951,13 +2949,29 @@ suite("salas", async () => {
     const figura = await page.evaluate(async () => {
         const api = window.raptorSalas;
         const espera = (ms) => new Promise((r) => setTimeout(r, ms));
-        const antes = { hunting: api.hunting, lamps: api.lamps, hold: api.torchHold,
+        const antes = { presences: api.presences, lamps: api.lamps, hold: api.torchHold,
             debug: api.debug, yaw: api.player.yaw, pitch: api.player.pitch };
         api.clearFlares();
         api.clearBurst();
         api.lamps = true;
         api.torchHold = true;      // sin linterna: no debe llamarla a ella
         api.debug = 2;             // vista de albedo: el color crudo, sin luz
+
+        // Apuntar ANTES de la primera toma. Girando la cámara entre las dos,
+        // lo que cambia es el encuadre entero y el test lo cuenta como figura:
+        // medía 65 % de píxeles distintos y 65 % de deriva, o sea nada.
+        const pp = api.player;
+        const ojoPrevio = { x: pp.position.x, y: pp.position.y + pp.eyeHeight, z: pp.position.z };
+        let hueco = null;
+        for (let a = 0; a < 360; a += 12) {
+            const rad = a * Math.PI / 180;
+            const dd = { x: Math.sin(rad), y: 0, z: Math.cos(rad) };
+            const g = api.castRay(api.world.boxes, ojoPrevio, dd, 40);
+            const libre = g ? g.t : 40;
+            if (!hueco || libre > hueco.libre) hueco = { libre, a, dir: dd };
+        }
+        pp.yaw = hueco.a;
+        pp.pitch = 0;
 
         const albedo = async () => {
             api.resetAccumulation();
@@ -2971,18 +2985,20 @@ suite("salas", async () => {
         // sí es exacto es la diferencia entre la misma vista con y sin: los
         // píxeles que cambian son los que la figura tapa, y no hay nada más
         // en la escena que se mueva entre las dos tomas.
-        api.hunting = false;
+        api.presences = false;
         const sin = await albedo();
 
-        api.hunting = true;
+        api.presences = true;
         const p = api.player;
-        const ojo = { x: p.position.x, y: p.position.y + p.eyeHeight, z: p.position.z };
-        const dir = { x: p.direction.x, y: 0, z: p.direction.z };
-        const n = Math.hypot(dir.x, dir.z) || 1;
-        dir.x /= n; dir.z /= n;
-        const golpe = api.castRay(api.world.boxes, ojo, dir, 30);
-        const d = golpe ? Math.max(2.2, golpe.t * 0.6) : 4;
-        api.hunter.place({ x: p.position.x + dir.x * d, y: p.position.y, z: p.position.z + dir.z * d });
+        // Ponerla a lo largo de donde ya mira la cámara, lo más cerca que se
+        // pueda sin que se vaya sola: a menos de 4,6 m se va, y a diez metros
+        // una figura de 42 cm de ancho ocupa tres décimas de la pantalla, que
+        // es poco para medir sobre ello. El umbral de abajo está puesto contra
+        // lo que de verdad separa «está» de «no está», y lo que lo garantiza
+        // es la deriva: si fuera el encuadre y no ella, también derivaría.
+        const d = Math.min(6.5, Math.max(6, hueco.libre * 0.6));
+        api.shades.place({ x: p.position.x + hueco.dir.x * d, z: p.position.z + hueco.dir.z * d },
+            { x: p.position.x, z: p.position.z });
         const con = await albedo();
 
         let cambiados = 0;
@@ -2996,14 +3012,14 @@ suite("salas", async () => {
         // Y la vuelta: quitarla tiene que devolver la imagen de antes. Sin
         // esto, un cambio de cualquier otra cosa entre las dos tomas contaría
         // como figura y el test afirmaría algo que no miró.
-        api.hunting = false;
+        api.presences = false;
         const otraVez = await albedo();
         let deriva = 0;
         for (let k = 0; k < sin.length; k += 4) {
             if (Math.abs(sin[k] - otraVez[k]) > 0.02) deriva++;
         }
 
-        api.hunting = antes.hunting;
+        api.presences = antes.presences;
         api.lamps = antes.lamps; api.torchHold = antes.hold; api.debug = antes.debug;
         api.player.yaw = antes.yaw; api.player.pitch = antes.pitch;
         api.resetAccumulation();
@@ -3014,7 +3030,7 @@ suite("salas", async () => {
         };
     });
     ok("la figura está en la escena del trazador, no sólo en la lógica",
-        figura.cambioPct > 2 && figura.derivaPct < 0.5,
+        figura.cambioPct > 0.4 && figura.derivaPct < 0.05,
         `tapa el ${figura.cambioPct.toFixed(1)} % de la pantalla puesta a `
         + `${figura.puestaA.toFixed(1)} m, y al quitarla la imagen vuelve a la de antes `
         + `(${figura.derivaPct.toFixed(2)} % de deriva, que es lo que mide si el test mira algo)`);
@@ -3031,7 +3047,7 @@ suite("salas", async () => {
         const api = window.raptorSalas;
         const espera = (ms) => new Promise((r) => setTimeout(r, ms));
         const antes = { escala: api.scaleIndex, auto: api.autoScale, reb: api.bounces,
-            den: api.denoise, lamps: api.lamps, hold: api.torchHold, caza: api.hunting };
+            den: api.denoise, lamps: api.lamps, hold: api.torchHold, caza: api.presences };
         api.autoScale = false; api.scaleIndex = 0; api.bounces = 2; api.denoise = 0;
         api.lamps = false; api.torchHold = true; api.flashing = false;   // linterna APAGADA
         api.clearFlares(); api.clearBurst();
@@ -3041,95 +3057,130 @@ suite("salas", async () => {
             const [w, h] = api.traceSize;
             let pico = 0;
             let sobre = 0;
+            let fuertes = 0;
             const n = w * h;
             for (let i = 0; i < n * 4; i += 4) {
                 const l = (px[i] + px[i + 1] + px[i + 2]) / 3;
                 if (l > pico) pico = l;
                 if (l > 0.004) sobre++;
+                if (l > 0.5) fuertes++;
             }
-            return { pico, pct: (100 * sobre) / n };
+            return { pico, pct: (100 * sobre) / n, fuertes };
         };
 
-        api.hunting = false;
+        // Apuntar ANTES de la toma de control, no entre las dos: lo que cambia
+        // al girar es el encuadre entero, y entonces las dos tomas no se
+        // pueden comparar con nada.
+        const p = api.player;
+        const ojo = { x: p.position.x, y: p.position.y + p.eyeHeight, z: p.position.z };
+        let mejor = null;
+        for (let a = 0; a < 360; a += 12) {
+            const rad = a * Math.PI / 180;
+            const dd = { x: Math.sin(rad), y: 0, z: Math.cos(rad) };
+            const g = api.castRay(api.world.boxes, ojo, dd, 40);
+            const libre = g ? g.t : 40;
+            if (!mejor || libre > mejor.libre) mejor = { libre, a, dir: dd };
+        }
+        p.yaw = mejor.a;
+        p.pitch = 0;
+
+        api.presences = false;
         api.resetAccumulation();
         await espera(2200);
         const vacia = stats();
 
-        api.hunting = true;
-        const p = api.player;
-        const d = p.direction;
-        const nn = Math.hypot(d.x, d.z) || 1;
-        const dir = { x: d.x / nn, y: 0, z: d.z / nn };
-        const ojo = { x: p.position.x, y: p.position.y + p.eyeHeight, z: p.position.z };
-        const golpe = api.castRay(api.world.boxes, ojo, dir, 40);
-        const lejos = (golpe ? golpe.t : 10) * 0.6;
-        api.hunter.place({ x: p.position.x + dir.x * lejos, y: p.position.y, z: p.position.z + dir.z * lejos });
+        api.presences = true;
+        const lejos = Math.min(14, Math.max(6, mejor.libre * 0.6));
+        api.shades.place({ x: p.position.x + mejor.dir.x * lejos, z: p.position.z + mejor.dir.z * lejos },
+            { x: p.position.x, z: p.position.z });
         await espera(300);
         api.resetAccumulation();
         await espera(2200);
         const conElla = stats();
 
-        api.hunting = antes.caza;
+        api.presences = antes.caza;
         api.scaleIndex = antes.escala; api.autoScale = antes.auto; api.bounces = antes.reb;
         api.denoise = antes.den; api.lamps = antes.lamps; api.torchHold = antes.hold;
         api.resetAccumulation();
         return { vacia, conElla, lejos };
     });
-    ok("y se la ve a oscuras, sin apuntarle con nada",
-        brillo.conElla.pct > 2 && brillo.vacia.pct < 0.5
-        && brillo.conElla.pico > brillo.vacia.pico * 20,
-        `en una sala apagada ocupa el ${brillo.conElla.pct.toFixed(1)} % de la pantalla a `
-        + `${brillo.lejos.toFixed(1)} m (${brillo.vacia.pct.toFixed(2)} % sin ella), con un pico de `
-        + `${brillo.conElla.pico.toFixed(3)} contra ${brillo.vacia.pico.toFixed(4)} del cuarto vacío`);
+    // Lo que se ve de ella a oscuras son LOS OJOS, no el cuerpo. El cuerpo es
+    // casi negro a propósito, así que contar «cuánta pantalla ocupa» mide lo
+    // que justamente no tiene que verse. Lo que la delata es un pico brillante
+    // donde el cuarto vacío no tiene ninguno.
+    ok("se le ven los ojos a oscuras, sin apuntarle con nada",
+        brillo.conElla.pico > brillo.vacia.pico * 8
+        && brillo.conElla.fuertes > 0 && brillo.vacia.fuertes === 0,
+        `en una sala apagada, a ${brillo.lejos.toFixed(1)} m: pico de `
+        + `${brillo.conElla.pico.toFixed(3)} contra ${brillo.vacia.pico.toFixed(4)} del cuarto `
+        + `vacío (${(brillo.conElla.pico / Math.max(brillo.vacia.pico, 1e-6)).toFixed(0)}×), `
+        + `y ${brillo.conElla.fuertes} píxeles encendidos donde antes no había ninguno`);
 
     // Y la prueba que faltaba desde el principio: el modo ENTERO, en la página
     // de verdad. Todo lo demás de la figura se probaba con el módulo suelto, y
     // por eso "nunca apareció" sobrevivió dos rondas de arreglos: cada pieza
     // estaba bien y el conjunto no llegaba. Esta afirma lo único que le
     // importa a quien juega — que si te quedás quieto alumbrando, te alcanza.
-    const caceria = await page.evaluate(async () => {
+    // Lo que había aquí era «si te quedás quieto alumbrando, te alcanza», y
+    // ya no hay nada que alcance a nadie. Lo que lo sustituye es la regla que
+    // sí tiene esta versión: alumbrar sostenido las echa, y echarlas es la
+    // única forma de hacer algo con ellas.
+    const alumbrado = await page.evaluate(async () => {
         const api = window.raptorSalas;
         const espera = (ms) => new Promise((r) => setTimeout(r, ms));
         const antes = { escala: api.scaleIndex, auto: api.autoScale, reb: api.bounces,
             den: api.denoise, lamps: api.lamps, hold: api.torchHold };
-        // Fotogramas baratos: lo que se mide es el reloj del juego, no la imagen.
         api.autoScale = false; api.scaleIndex = 0; api.bounces = 1; api.denoise = 0;
         api.lamps = false; api.torchHold = true;
         api.clearFlares(); api.clearBurst();
+        api.presences = true;
 
-        api.hunting = true;
-        const p = api.player.position;
-        const q0 = api.hunter.position;
-        const nace = q0 ? Math.hypot(q0.x - p.x, q0.z - p.z) : 0;
-
-        api.flashing = true;          // el botón apretado: le estás diciendo dónde estás
-        // Esperar en SEGUNDOS DE JUEGO y no de reloj. Con el rasterizador por
-        // software un segundo de pared son dos fotogramas, y dt va con tope de
-        // 0,05: setenta y cinco segundos de reloj pueden ser siete de juego, y
-        // entonces lo que se mide es la velocidad del emulador.
-        let espera_ms = 0;
-        while (!api.caught && api.survived < 60 && espera_ms < 240000) {
-            await espera(500);
-            espera_ms += 500;
+        // Una puesta justo delante, y el haz encima.
+        const p = api.player;
+        const ojo = { x: p.position.x, z: p.position.z };
+        const alto = { x: p.position.x, y: p.position.y + p.eyeHeight, z: p.position.z };
+        // Buscar hueco: a menos de 4,6 m se va sola y lo que se mediría es
+        // eso, no la luz. Y si la metés dentro de una pared, el haz no le
+        // llega nunca y el test espera a que se canse — que también se va,
+        // pero por otra razón. Las dos cosas se ven igual desde fuera.
+        let mejor = null;
+        for (let a = 0; a < 360; a += 12) {
+            const rad = a * Math.PI / 180;
+            const dd = { x: Math.sin(rad), y: 0, z: Math.cos(rad) };
+            const g = api.castRay(api.world.boxes, alto, dd, 40);
+            const libre = g ? g.t : 40;
+            if (!mejor || libre > mejor.libre) mejor = { libre, a, dir: dd };
         }
-        const alcanzo = api.caught;
-        const aguanto = api.survived;
-        const oyo = api.hunter.timesHeard;
+        const lejos = Math.min(12, Math.max(6, mejor.libre * 0.6));
+        p.yaw = mejor.a;
+        p.pitch = 0;
+        const s = api.shades.place(
+            { x: ojo.x + mejor.dir.x * lejos, z: ojo.z + mejor.dir.z * lejos }, ojo);
 
+        api.flashing = true;          // el botón apretado, el haz sobre ella
+        let seFue = false;
+        let esperado = 0;
+        while (!seFue && esperado < 60000) {
+            await espera(250);
+            esperado += 250;
+            if (!s.out) seFue = true;
+        }
+        // Leer la cuenta ANTES de apagar el modo: apagarlo llama a forget(),
+        // que la pone a cero. El test decía «0 echadas por la luz» de una que
+        // se acababa de ir por la luz.
+        const echadas = api.shades.timesLit;
         api.flashing = false;
-        api.hunting = false;
+        api.presences = false;
         api.scaleIndex = antes.escala; api.autoScale = antes.auto; api.bounces = antes.reb;
         api.denoise = antes.den; api.lamps = antes.lamps; api.torchHold = antes.hold;
         api.resetAccumulation();
-        return { nace, alcanzo, aguanto, oyo, espera_ms };
+        return { seFue, lejos, esperado, echadas, hueco: mejor.libre };
     });
-    ok("si te quedás quieto alumbrando, te alcanza",
-        caceria.alcanzo && caceria.oyo > 3,
-        caceria.alcanzo
-            ? `nace a ${caceria.nace.toFixed(0)} m, te oye ${caceria.oyo} veces y llega en `
-                + `${caceria.aguanto.toFixed(0)} s de reloj del juego`
-            : `nace a ${caceria.nace.toFixed(0)} m, te oyó ${caceria.oyo} veces y NO llegó en `
-                + `${(caceria.espera_ms / 1000).toFixed(0)} s`);
+    ok("alumbrar sostenido echa a una presencia, en la página de verdad",
+        alumbrado.seFue && alumbrado.echadas > 0,
+        `a ${alumbrado.lejos.toFixed(1)} m en un hueco de ${alumbrado.hueco.toFixed(1)} m, `
+        + `con el haz encima, se fue en ${(alumbrado.esperado / 1000).toFixed(1)} s de reloj `
+        + `(${alumbrado.echadas} echadas por la luz)`);
 
     ok("la ruleta rusa no cambia la imagen a la que converge",
         ruleta.sin.muestras >= 40 && ruleta.con.muestras >= 40 && desvio < 0.02,
@@ -3239,15 +3290,24 @@ suite("salas", async () => {
         const casa = { ...api.windowCell };
         api.fireFlare();
         const puesta = JSON.parse(JSON.stringify(api.flares[0].min));
-        const brillaAlPrincipio = api.world.boxes.some((b) => b.emissive[0] > 0);
+        // Se busca LA bengala por su sitio, no «algo que brilla». Desde que
+        // cada sala tiene su llave, el piloto de la llave brilla en todas las
+        // ventanas, así que «algo brilla» es cierto siempre y este test pasó a
+        // afirmar algo que ya no miraba.
+        const estaAhi = () => api.world.boxes.some((b) =>
+            Math.abs(b.min.x - puesta.x) < 1e-9
+            && Math.abs(b.min.y - puesta.y) < 1e-9
+            && Math.abs(b.min.z - puesta.z) < 1e-9
+            && b.emissive[0] > 1);
+        const brillaAlPrincipio = estaAhi();
 
         api.rebuildWorld({ c: casa.c + 9, r: casa.r + 7 });
-        const lejosEnLaEscena = api.world.boxes.some((b) => b.emissive[0] > 0);
+        const lejosEnLaEscena = estaAhi();
         const lejosEnLaLista = api.flares.length;
 
         api.rebuildWorld(casa);
         const vuelta = api.flares[0] ? JSON.parse(JSON.stringify(api.flares[0].min)) : null;
-        const brillaAlVolver = api.world.boxes.some((b) => b.emissive[0] > 0);
+        const brillaAlVolver = estaAhi();
 
         // Y que diez no revienten el presupuesto de cajas del shader.
         let peor = api.world.boxes.length;
@@ -3540,12 +3600,12 @@ suite("salas", async () => {
         costs.con < costs.sin / 3,
         `${costs.sin.toFixed(0)} sin rejilla contra ${costs.con.toFixed(0)} con ella (${(costs.sin / costs.con).toFixed(1)}×)`);
 
-    // El paso de la figura lleva SU sitio, y los oídos van con la cámara.
+    // El roce de una que aparece lleva SU sitio, y los oídos van con la cámara.
     //
     // Que la panoramización sea correcta lo mide la suite del mezclador, con
     // un contexto offline y una cifra exacta. Lo que falta comprobar es la
-    // conexión: que la demo le pase de verdad la posición de la figura y la de
-    // la cámara, y no una constante o la de otro fotograma.
+    // conexión: que la demo le pase de verdad la posición de la presencia y la
+    // de la cámara, y no una constante o la de otro fotograma.
     const situado = await page.evaluate(async () => {
         const api = window.raptorSalas;
         const espera = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -3557,14 +3617,14 @@ suite("salas", async () => {
         audio.play = (buf, opts = {}) => { if (opts.position) pasos.push(opts.position); return null; };
         audio.listener = (o) => { ultimoOyente = o; return oyenteReal(o); };
 
-        api.hunting = true;
+        api.presences = true;
+        api.shades.forget();          // que tengan que salir de nuevo, y sonar al salir
         const p = api.player;
-        // De pie y alumbrando, para que lo oiga y camine hacia acá.
-        api.torchHold = true; api.flashing = true;
+        api.torchHold = true; api.flashing = false;    // sin luz: que nadie se vaya
         const yawAntes = p.yaw;
         let giroCambio = false;
-        const hasta = Date.now() + 120000;
-        while (pasos.length < 3 && !api.caught && Date.now() < hasta) await espera(200);
+        const hasta = Date.now() + 180000;
+        while (pasos.length < 3 && Date.now() < hasta) await espera(200);
         // Y ahora girando la cabeza: el oyente tiene que seguirla.
         const miradaAntes = ultimoOyente && { ...ultimoOyente.forward };
         p.yaw = yawAntes + 90;
@@ -3574,8 +3634,17 @@ suite("salas", async () => {
                 || Math.abs(ultimoOyente.forward.z - miradaAntes.z) > 0.3;
         }
 
-        const q = api.hunter.position;
+        // La presencia más cercana al último roce: con tres saliendo por su
+        // cuenta, el último sonido es de una de ellas y no se sabe de cuál.
         const ultimo = pasos[pasos.length - 1];
+        let q = null;
+        if (ultimo) {
+            for (const sh of api.shades.shades) {
+                if (!sh.out) continue;
+                const d = Math.hypot(sh.x - ultimo.x, sh.z - ultimo.z);
+                if (!q || d < q.d) q = { x: sh.x, z: sh.z, d };
+            }
+        }
         const ojo = ultimoOyente ? ultimoOyente.position : null;
         audio.play = playReal;
         audio.listener = oyenteReal;
@@ -3592,11 +3661,11 @@ suite("salas", async () => {
             giroCambio,
         };
     });
-    ok("el paso de la figura suena desde donde está ella, y los oídos van con la cámara",
+    ok("el roce de una que aparece suena desde su sitio, y los oídos van con la cámara",
         situado.pasos >= 3 && situado.distintos >= 3
         && situado.lejosDeElla < 2.4 && situado.lejosDeTi < 0.01
         && situado.alturaOido > 1 && situado.giroCambio,
-        `${situado.pasos} pasos desde ${situado.distintos} puntos distintos, el último a `
+        `${situado.pasos} roces desde ${situado.distintos} puntos distintos, el último a `
         + `${situado.lejosDeElla.toFixed(2)} m de donde está ella · los oídos a `
         + `${situado.lejosDeTi.toFixed(3)} m de vos y ${situado.alturaOido.toFixed(2)} m `
         + `del suelo, y girando la cabeza giran con ella`);
@@ -3612,21 +3681,29 @@ suite("salas", async () => {
     // en que la dejó la última.
     const recien = await open("salas.html");
     await recien.page.waitForFunction(() => !!window.raptorSalas, { timeout: 60000 });
-    const arranque = await recien.page.evaluate(() => {
+    const arranque = await recien.page.evaluate(async () => {
         const api = window.raptorSalas;
+        const espera = (ms) => new Promise((r) => setTimeout(r, ms));
+        const encendido = api.presences;
+        // Y que SALGAN solas, sin que nadie las coloque: lo que falló tres
+        // veces no fue la figura, fue que el modo venía apagado.
+        const hasta = Date.now() + 60000;
+        while (api.shades.timesSeen === 0 && Date.now() < hasta) await espera(300);
         const p = api.player.position;
-        const q = api.hunter.position;
+        const fuera = api.shades.shades.filter((s) => s.out);
         return {
-            cazando: api.hunting,
-            cajas: api.hunterBoxCount,
-            naceA: q ? Math.hypot(q.x - p.x, q.z - p.z) : 0,
+            cazando: encendido,
+            salieron: api.shades.timesSeen,
+            cajas: api.figureBoxCount,
+            naceA: fuera.length ? Math.hypot(fuera[0].x - p.x, fuera[0].z - p.z) : 0,
         };
     });
     await recien.page.close();
-    ok("la cacería empieza encendida, sin tocar ningún ajuste",
-        arranque.cazando && arranque.cajas === 3 && arranque.naceA > 8 && arranque.naceA < 30,
-        `al cargar ya está cazando, con sus tres cajas en la escena, naciendo a `
-        + `${arranque.naceA.toFixed(0)} m`);
+    ok("las presencias empiezan encendidas, sin tocar ningún ajuste",
+        arranque.cazando && arranque.salieron > 0 && arranque.cajas >= 3
+        && arranque.naceA > 6 && arranque.naceA < 22,
+        `al cargar ya está encendido: salieron ${arranque.salieron} solas, `
+        + `${arranque.cajas} cajas en la escena, la primera a ${arranque.naceA.toFixed(0)} m`);
 
     // Una bengala es un emisor de área, y su tamaño decide a la vez lo que
     // alumbra y lo ruidosa que es. A diez centímetros la estimación de luz
@@ -3642,11 +3719,11 @@ suite("salas", async () => {
         const api = window.raptorSalas;
         const espera = (ms) => new Promise((r) => setTimeout(r, ms));
         const antes = { escala: api.scaleIndex, auto: api.autoScale, reb: api.bounces,
-            den: api.denoise, lamps: api.lamps, caza: api.hunting,
+            den: api.denoise, lamps: api.lamps, caza: api.presences,
             tope: api.maxSamples, yaw: api.player.yaw, pitch: api.player.pitch };
         api.autoScale = false; api.scaleIndex = 0; api.bounces = 2; api.denoise = 0;
         api.lamps = false; api.torchHold = true; api.flashing = false;
-        api.hunting = false; api.clearBurst(); api.clearFlares();
+        api.presences = false; api.clearBurst(); api.clearFlares();
         api.debug = 0;
         // Otra prueba de esta misma página deja el tope de muestras en uno, y
         // con un tope de uno no se acumula nada: medir el ruido sobre una sola
@@ -3707,7 +3784,7 @@ suite("salas", async () => {
 
         api.clearFlares();
         api.maxSamples = antes.tope;
-        api.hunting = antes.caza;
+        api.presences = antes.caza;
         api.scaleIndex = antes.escala; api.autoScale = antes.auto; api.bounces = antes.reb;
         api.denoise = antes.den; api.lamps = antes.lamps;
         api.player.yaw = antes.yaw; api.player.pitch = antes.pitch;
@@ -3909,7 +3986,7 @@ suite("sticks de media pantalla", async () => {
     await page.waitForFunction(() => window.raptorSalas, null, { timeout: 60000 });
     await page.evaluate(() => {
         const a = window.raptorSalas;
-        a.autoScale = false; a.scaleIndex = 0; a.bounces = 1; a.denoise = 0; a.hunting = false;
+        a.autoScale = false; a.scaleIndex = 0; a.bounces = 1; a.denoise = 0; a.presences = false;
     });
     const vp = page.viewportSize();
 
@@ -4082,6 +4159,137 @@ for (const { name, fn } of suites) {
 }
 
 await browser.close();
+
+suite("relieve y llaves", async () => {
+    const { page } = await open("salas.html");
+    await page.waitForFunction(() => !!window.raptorSalas, { timeout: 60000 });
+    await page.mouse.click(400, 260);
+
+    // El relieve de las paredes. Se mide en la vista de ALBEDO —el color
+    // crudo, sin luz— porque ahí una pared lisa es un rectángulo de un solo
+    // valor y cualquier variación que aparezca es relieve y nada más. Medirlo
+    // con luz mezclaría el relieve con el sombreado, y entonces el número
+    // sube igual aunque la pared siga lisa.
+    const relieve = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        const espera = (ms) => new Promise((r) => setTimeout(r, ms));
+        const antes = { debug: api.debug, lamps: api.lamps, hold: api.torchHold,
+            pres: api.presences, auto: api.autoScale, esc: api.scaleIndex };
+        api.presences = false;          // que no se cuele una sombra en el encuadre
+        api.clearFlares(); api.clearBurst();
+        api.autoScale = false; api.scaleIndex = 1;
+        api.torchHold = true;
+        api.debug = 2;                  // albedo
+
+        // Mirando a una pared que esté a una distancia razonable.
+        const p = api.player;
+        const ojo = { x: p.position.x, y: p.position.y + p.eyeHeight, z: p.position.z };
+        let mejor = null;
+        for (let a = 0; a < 360; a += 10) {
+            const rad = a * Math.PI / 180;
+            const dir = { x: Math.sin(rad), y: 0, z: Math.cos(rad) };
+            const golpe = api.castRay(api.world.boxes, ojo, dir, 30);
+            if (golpe && golpe.t > 2.5 && (!mejor || golpe.t < mejor.t)) mejor = { t: golpe.t, a };
+        }
+        p.yaw = mejor ? mejor.a : p.yaw;
+        p.pitch = 0;
+        api.resetAccumulation();
+        await espera(1600);
+
+        // Variación entre vecinos dentro de la pared. Se descartan los píxeles
+        // muy oscuros y los saltos grandes: un salto grande es el borde de la
+        // pared contra otra cosa, no relieve.
+        const [w, h] = api.traceSize;
+        const img = api.readShown();
+        let suma = 0, n = 0;
+        for (let y = Math.floor(h * 0.35); y < Math.floor(h * 0.65); y++) {
+            for (let x = Math.floor(w * 0.35); x < Math.floor(w * 0.65) - 1; x++) {
+                const i = (y * w + x) * 4;
+                const j = (y * w + x + 1) * 4;
+                if (img[i] < 0.03 || img[j] < 0.03) continue;
+                const d = Math.abs(img[i] - img[j]);
+                if (d > 0.4) continue;
+                suma += d; n++;
+            }
+        }
+        api.debug = antes.debug; api.lamps = antes.lamps; api.torchHold = antes.hold;
+        api.presences = antes.pres; api.autoScale = antes.auto; api.scaleIndex = antes.esc;
+        api.resetAccumulation();
+        return { variacion: n ? suma / n : 0, pixeles: n, aQue: mejor ? mejor.t : 0 };
+    });
+    ok("las paredes tienen relieve, no son un color plano",
+        relieve.pixeles > 500 && relieve.variacion > 0.002,
+        `en la vista de albedo, ${relieve.pixeles} píxeles de pared a `
+        + `${relieve.aQue.toFixed(1)} m varían ${relieve.variacion.toFixed(4)} entre vecinos `
+        + `(una pared de un solo color daría 0)`);
+
+    // Una llave enciende SU sala, y sólo esa. Es el objetivo entero del juego,
+    // así que tiene que estar comprobado que hace algo visible.
+    const llave = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        const espera = (ms) => new Promise((r) => setTimeout(r, ms));
+        const antes = { lamps: api.lamps, hold: api.torchHold, pres: api.presences,
+            auto: api.autoScale, esc: api.scaleIndex, reb: api.bounces };
+        api.presences = false;
+        api.clearFlares(); api.clearBurst();
+        api.lamps = false; api.torchHold = true;
+        api.autoScale = false; api.scaleIndex = 1; api.bounces = 2;
+
+        const brillo = async () => {
+            api.resetAccumulation();
+            await espera(2000);
+            const img = api.readShown();
+            let s = 0;
+            for (let i = 0; i < img.length; i += 4) s += img[i] + img[i + 1] + img[i + 2];
+            return s / (img.length / 4) / 3;
+        };
+
+        // Caminar hasta la llave más cercana de la ventana y pulsarla.
+        const sw = api.world.switches[0];
+        if (!sw) return { sinLlave: true };
+        const p = api.player;
+        p.position.x = sw.x + sw.nx * 1.0;
+        p.position.z = sw.z + sw.nz * 1.0;
+        p.yaw = Math.atan2(-sw.nx, -sw.nz) * 180 / Math.PI;
+        p.pitch = -8;
+        await espera(200);
+
+        const apagada = await brillo();
+        const alcance = api.switchInReach() !== null;
+        const pulso = api.flipSwitch();
+        const encendida = await brillo();
+
+        api.lamps = antes.lamps; api.torchHold = antes.hold; api.presences = antes.pres;
+        api.autoScale = antes.auto; api.scaleIndex = antes.esc; api.bounces = antes.reb;
+        api.resetAccumulation();
+        return { apagada, encendida, alcance, pulso, salas: api.litRoomCount, meta: api.goal };
+    });
+    ok("una llave enciende su sala, y se nota",
+        !llave.sinLlave && llave.alcance && llave.pulso
+        && llave.encendida > llave.apagada * 3,
+        `de pie delante de la placa: a oscuras ${llave.apagada.toFixed(4)}, `
+        + `pulsada ${llave.encendida.toFixed(4)} `
+        + `(${(llave.encendida / llave.apagada).toFixed(1)}×), ${llave.salas} de ${llave.meta} salas`);
+
+    // Y las llaves no se mueven cuando se mueve la ventana: la que pulsaste
+    // tiene que seguir donde estaba al volver, o encender la planta sería
+    // encender una lista que cambia sola.
+    const quietas = await page.evaluate(() => {
+        const api = window.raptorSalas;
+        const centro = api.windowCell;
+        const antes = api.world.switches.map((s) => `${s.id}@${s.x.toFixed(3)},${s.z.toFixed(3)}`);
+        api.rebuildWorld({ c: centro.c + 2, r: centro.r + 1 });
+        const despues = new Set(api.world.switches.map((s) => `${s.id}@${s.x.toFixed(3)},${s.z.toFixed(3)}`));
+        api.rebuildWorld(centro);
+        const comunes = api.world.switches.length;
+        const movidas = antes.filter((k) => !despues.has(k)
+            && [...despues].some((d) => d.split("@")[0] === k.split("@")[0]));
+        return { antes: antes.length, movidas: movidas.length, comunes };
+    });
+    ok("y una llave no se mueve cuando se mueve la ventana",
+        quietas.movidas === 0 && quietas.antes > 5,
+        `${quietas.antes} llaves, y al correr la ventana dos celdas ninguna cambió de sitio`);
+});
 
 console.log(failures.length
     ? `\n${failures.length} fallo(s), ${passed} correcto(s):\n  ${failures.join("\n  ")}`

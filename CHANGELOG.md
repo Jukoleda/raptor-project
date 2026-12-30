@@ -4,6 +4,64 @@ Todos los cambios notables de este proyecto se documentan en este archivo.
 
 El formato está basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/).
 
+## [0.21.0] - 2026-12-30
+
+### Añadido
+- **Gente sombra, en lugar del perseguidor.** No persiguen y no alcanzan: se
+  quedan en los marcos de las puertas y en las esquinas de los bloques, se
+  asoman, y se van si les das con la luz o si te acercás. El cuerpo es casi
+  negro y lo único que brilla es una barra fina a la altura de los ojos, que se
+  ve a oscuras sin que nadie la alumbre.
+  - **Tardan medio segundo en irse cuando las alumbrás.** Ese medio segundo es
+    todo el efecto: es el tiempo justo para que te dé tiempo a verla y no a
+    convencerte de que la viste.
+  - **Si te acercás, se van antes de que llegues**, sin aviso. Nunca se puede
+    comprobar que había algo.
+  - **Y se van solas al rato.** Sin esto salían una vez y se quedaban para
+    siempre —medido: tres apariciones en dos minutos enteros— y una sombra que
+    no se va deja de ser una sombra, pasa a ser un mueble. Con un plazo de 7 a
+    17 s salen 23 veces en los mismos dos minutos, de 7,5 a 16 m, y girando
+    despacio tenés una en el campo de visión la mitad del tiempo.
+  - **Se asoman de verdad**: con el cuerpo escondido detrás del borde salen 58
+    cm hacia adelante. Asomarse e irse son el mismo gesto al derecho y al
+    revés, así que no hace falta ninguna transparencia, que un trazador de
+    caminos no tiene.
+  - **Se inclinan**, 24 cm de torso por delante de los pies. Una caja alineada
+    a los ejes no puede girar, así que la inclinación es un escalón entre las
+    tres cajas y nada más.
+- **Sólo nacen donde el edificio tiene un borde del que asomarse.** Los apunta
+  `buildWindow` al construir la geometría —46 marcos de puerta y 56 esquinas de
+  bloque en una ventana— así que no hay forma de que aparezca una de pie en
+  mitad del salón.
+- **Un roce situado cuando aparece una**, con el audio situado de la versión
+  anterior. Es lo que te hace girar la cabeza sin estar seguro de por qué.
+- **Algo que hacer: encender la planta.** Cada sala con lámpara tiene una llave
+  en la pared, con su placa y su piloto. Pulsás con `E` cuando estás delante;
+  seis salas encendidas y se acabó. Las llaves salen del hash igual que todo lo
+  demás, así que la que pulsaste sigue donde estaba al volver.
+- **Relieve en las paredes y el suelo**: juntas, zócalo y una veta de ruido de
+  valor. Se dibuja en el albedo y no en la geometría, así que no cuesta ni una
+  caja más. Las juntas llevan el tamaño del píxel en la cuenta: una junta de
+  dos centímetros vista desde diez metros es más fina que un píxel, y dibujarla
+  igual la deja punteada.
+
+### Cambiado
+- **Ya no hay forma de perder.** Lo que tensa el edificio no es el riesgo, es
+  no poder comprobar lo que viste. El objetivo (encender seis salas) es ahora
+  todo el bucle.
+- El modo pasa de «Explorar / Te caza» a «Solo / Con sombras», y arranca con
+  sombras.
+
+### Arreglado
+- **La imagen no acumulaba con una presencia delante.** Se tiraba lo acumulado
+  en cada fotograma por el hecho de que *hubiera* una, no de que se *moviera*.
+  Una asomada del todo y quieta es geometría estática. Medido quieto ocho
+  segundos: **7 muestras antes, 190 después**. Todo el juego se veía a través
+  del ruido.
+
+### Quitado
+- `salas/hunter.js`. Lo sustituye `salas/shades.js` entero.
+
 ## [0.20.0] - 2026-12-30
 
 ### Añadido

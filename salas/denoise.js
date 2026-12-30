@@ -62,7 +62,7 @@ void main() {
     // Nothing was hit here: this is the void past the window's edge, and it has
     // no normal to compare against. Leave it exactly as it is.
     if (guide.a < 0.0 || uStrength <= 0.0) {
-        gl_FragColor = vec4(centre, 1.0);
+        gl_FragColor = vec4(centre, texture2D(uImage, vUv).a);
         return;
     }
 
@@ -115,6 +115,9 @@ void main() {
     }
 
     vec3 filtered = weightSum > 1.0e-5 ? sum / weightSum : centre;
-    gl_FragColor = vec4(mix(centre, filtered, uStrength), 1.0);
+    // El alfa pasa SIN filtrar: lleva el detalle de la superficie, que es una
+    // formula y no una muestra. Filtrarlo seria repartir las juntas por la
+    // pared entera, que es justo lo que este canal existe para evitar.
+    gl_FragColor = vec4(mix(centre, filtered, uStrength), texture2D(uImage, vUv).a);
 }
 `;

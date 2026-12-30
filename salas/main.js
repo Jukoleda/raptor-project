@@ -30,16 +30,16 @@ import { clamp } from "../components/math/angles.js";
 import {
     buildWindow, spawnPoint, cellAt, nearestLights, packScene, MATERIAL, CELL, LIT_ROOMS,
     makeFlare, castRay, MAX_FLARES,
+    SWITCH_REACH,
 } from "./world.js";
 import { buildGrid, GRID_CELLS } from "./grid.js";
 import {
-    traceFragment, PRESENT_FRAGMENT, MAX_LIGHTS, MOVING_LIGHT_SAMPLES, STILL_LIGHT_SAMPLES, HUNTER_BOXES,
+    traceFragment, PRESENT_FRAGMENT, MAX_LIGHTS, MOVING_LIGHT_SAMPLES, STILL_LIGHT_SAMPLES, FIGURE_BOXES,
 } from "./tracer.js";
 import { ATROUS_FRAGMENT, ATROUS_PASSES } from "./denoise.js";
 import { createAutoScale } from "./autoScale.js";
 import { createPhotons, MAX_PHOTONS } from "./photons.js";
-import { createHunter, HUNTER_ALBEDO, HUNTER_GLOW } from "./hunter.js";
-import { findPath, centreOf } from "./pathfind.js";
+import { createShades, VANISH_NEAR } from "./shades.js";
 
 const STYLES = `
     html, body { height: 100%; overflow: hidden; }
@@ -116,6 +116,23 @@ const STYLES = `
         .curtain .touch { display: block; }
         .curtain .go { display: none; }
     }
+    /* El aviso de interacción. Bajo el centro y no encima: ahí es donde se
+       mira cuando te acercás a una pared, y no tapa lo que estás alumbrando. */
+    .hint { position: absolute; left: 50%; bottom: 17%; transform: translateX(-50%);
+        display: none; align-items: center; gap: 8px; padding: 8px 14px;
+        border-radius: 999px; background: rgba(12,16,24,.72);
+        border: 1px solid rgba(255,255,255,.16); color: #e8eefc;
+        font: 500 15px/1 system-ui, sans-serif; letter-spacing: .01em;
+        pointer-events: none; z-index: 4; }
+    .hint.show { display: flex; }
+    .hint b { display: inline-block; min-width: 20px; padding: 3px 6px; border-radius: 5px;
+        background: rgba(255,255,255,.16); font-weight: 700; text-align: center; }
+    /* Con el dedo no hay tecla que apretar: el aviso es el botón. */
+    @media (pointer: coarse) {
+        .hint b { display: none; }
+        .hint.show { pointer-events: auto; padding: 12px 20px; }
+    }
+
     .over { position: absolute; inset: 0; display: none; flex-direction: column; gap: 10px;
         align-items: center; justify-content: center; text-align: center; z-index: 7;
         background: rgba(6, 5, 7, .88); backdrop-filter: blur(3px); }
@@ -205,11 +222,20 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     const WORLD_SEED = 20261229;
     // Hasta dónde llega el ruido de sus pasos. Más lejos que eso no es que se
     // oiga flojo: es que no se oye, y el silencio tiene que significar algo.
-    const STEPS_CARRY = 34;
+    // Hasta dónde se oye el roce de una que aparece. Más lejos que esto no es
+    // que suene flojo: es que no suena, y el silencio tiene que significar algo.
+    const SHUFFLE_CARRY = 26;
     // El edificio está a oscuras y la luz la llevás vos. Las lámparas del techo
     // siguen existiendo en el plano —`room.lit` dice cuáles— pero no se
     // construyen, así que encenderlas es volver a armar la ventana.
     let lamps = false;
+    // Las salas cuya llave ya pulsaste. Es lo único de este edificio que no
+    // sale del hash: todo lo demás se deduce de dónde estás, y esto de lo que
+    // hiciste. Por eso vive aquí y no en el generador, y por eso sobrevive a
+    // que la ventana se reconstruya debajo tuyo.
+    const litRooms = new Set();
+    const GOAL = 6;
+    let won = false;
     let torchOn = true;
     let torchPower = 14;
     // La linterna es un fogonazo: dura lo que la tengas apretada. Soltás y
@@ -231,25 +257,22 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // cajitas.
     const photons = createPhotons();
     let sparkCount = 0;
-    // El modo de juego. Explorar es lo que había hasta ahora: alumbrás lo que
-    // querés y no pasa nada. Cazar añade la única regla que hace falta — algo
-    // que no te ve pero oye la luz — y con eso alumbrar deja de ser gratis.
-    // Cada cuánto la luz encendida le repite dónde estás. Un pulso corto le da
-    // una posición y se acabó; tenerla encendida se lo va diciendo. Esa
-    // diferencia es todo el juego.
-    const TORCH_TELLS_EVERY = 0.4;
-    const FLARE_TELLS_EVERY = 1.6;
-    let sinceHeard = 0;
-    let sinceFlare = 0;
+    // El modo de juego. «Solo» es el edificio y nada más. «Con sombras» añade
+    // las presencias: se asoman por los bordes, se van si las alumbrás o si te
+    // acercás, y nunca te tocan. No hay forma de perder a propósito — lo que
+    // tensa el edificio no es el riesgo, es no poder comprobar lo que viste.
 
-    let hunting = false;
-    const hunter = createHunter({ seed: WORLD_SEED });
-    let caught = false;
-    let survived = 0;         // segundos vivo en esta partida
-    let nearest = Infinity;   // lo más cerca que la tuviste
-    const hunterMin = new Float32Array(HUNTER_BOXES * 3);
-    const hunterMax = new Float32Array(HUNTER_BOXES * 3);
-    let hunterCount = 0;
+    // Las presencias. No persiguen y no alcanzan: se asoman por los bordes y
+    // se van si las alumbrás o si te acercás. Por eso ya no hay forma de
+    // perder — la tensión no es el riesgo, es no saber si lo que viste estaba.
+    let presences = true;
+    const shades = createShades({ random: Math.random });
+    let elapsed = 0;
+    const figMin = new Float32Array(FIGURE_BOXES * 3);
+    const figMax = new Float32Array(FIGURE_BOXES * 3);
+    const figAlbedo = new Float32Array(FIGURE_BOXES * 3);
+    const figEmissive = new Float32Array(FIGURE_BOXES * 3);
+    let figCount = 0;
 
     let roulette = true;
     let glowOn = true;
@@ -288,7 +311,13 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     function rebuildWorld(cell) {
         const started = performance.now();
         world = buildWindow({
-            seed: WORLD_SEED, centre: cell, radius: WINDOW_RADIUS, lamps, extra: flares,
+            seed: WORLD_SEED,
+            centre: cell,
+            radius: WINDOW_RADIUS,
+            // El ajuste «lámparas del techo» sigue mandando sobre todo: es el
+            // modo de mirar el edificio. Con él apagado, manda lo que pulsaste.
+            lamps: lamps ? true : (id) => litRooms.has(id),
+            extra: flares,
         });
         packed = packScene(world.boxes);
         grid = buildGrid(world.boxes, { cells: gridCells });
@@ -328,45 +357,13 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // Empezar. La figura entra lejos y por detrás: lo bastante para que la
     // primera vez que la oigas ya esté caminando, y no tanto como para que la
     // partida empiece con una persecución.
-    function startHunt() {
-        const casa = cellAt(player.position.x, player.position.z, WORLD_SEED);
-
-        // Nace en el CENTRO de una celda, no en un punto al azar a tantos
-        // metros. El centro de una celda está siempre dentro de una sala
-        // porque las paredes viven en las líneas; un punto al azar cae dentro
-        // de un tabique una de cada veinte veces, y una figura que nace
-        // dentro de una pared no sale nunca. Medido: 2 de 40 partidas
-        // empezaban con la cacería ya rota, y desde adentro no se nota.
-        const candidatas = [];
-        for (let dc = -4; dc <= 4; dc++) {
-            for (let dr = -4; dr <= 4; dr++) {
-                const lejos = Math.max(Math.abs(dc), Math.abs(dr));
-                // Anillo 2-3 y no 3-4. A cuatro celdas nace a casi treinta
-                // metros, que en un edificio a oscuras es fuera del alcance
-                // del haz, fuera del alcance del sonido de los pasos y a medio
-                // minuto de camino. Lo que se veía desde adentro era nada.
-                if (lejos < 2 || lejos > 3) continue;
-                candidatas.push({ c: casa.c + dc, r: casa.r + dr });
-            }
-        }
-        // Y que pueda llegar caminando: una celda encerrada es una partida sin
-        // cacería, y tampoco se nota desde adentro.
-        const buenas = candidatas.filter((cel) => {
-            if (!findPath(cel, casa, WORLD_SEED)) return false;
-            const punto = centreOf(cel.c, cel.r, WORLD_SEED);
-            return hunter.canStandAt(world.boxes, { x: punto.x, y: player.position.y, z: punto.z });
-        });
-        const lista = buenas.length > 0 ? buenas : candidatas;
-        const elegida = lista[Math.floor(Math.random() * lista.length)];
-        const punto = centreOf(elegida.c, elegida.r, WORLD_SEED);
-
-        hunter.place({ x: punto.x, y: player.position.y, z: punto.z });
-        caught = false;
-        survived = 0;
-        nearest = Infinity;
-        sinceHeard = TORCH_TELLS_EVERY;
-        sinceFlare = 0;
-        packHunter();
+    // Arrancar ya no es colocar nada: cada sombra elige su borde cuando le
+    // toca salir, y para eso necesita saber dónde estás. Lo único que hay que
+    // hacer aquí es olvidar la partida anterior.
+    function startShades() {
+        shades.forget();
+        elapsed = 0;
+        packFigures();
         resetAccumulation();
     }
 
@@ -374,7 +371,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // cargar: es medio segundo de ruido filtrado con una envolvente, y lo que
     // lo hace sonar a paso y no a pitido es que el tono cae mientras suena.
     let thump = null;
-    function stepSound() {
+    // El roce de algo que se mueve en una sala de al lado. Es el mismo golpe
+    // grave que hacían los pasos de lo que había antes, pero a la mitad de
+    // velocidad y mucho más bajo: no quiere avisarte, quiere que gires la
+    // cabeza sin estar seguro de por qué.
+    function shuffleSound() {
         if (thump) return thump;
         const ctx = app.audio.context;
         if (!ctx) return null;
@@ -394,54 +395,19 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         return thump;
     }
 
-    // Lo que oís de ella.
-    //
-    // Escribí aquí que decir dónde está «sería quitar el juego». Estaba
-    // equivocado, y jugarlo lo demostró: un paso que sólo dice CUÁNTO falta y
-    // no DE DÓNDE no te deja ninguna jugada. Oírla cerca y no saber para qué
-    // lado correr no es tensión, es una moneda al aire. La dirección no quita
-    // el juego: es lo único que lo hace existir.
-    //
-    // Y el volumen ya no se calcula a mano. La distancia la hace el panoreador
-    // con un modelo inverso, que es física; lo que sigue siendo una decisión
-    // de diseño, y por eso sigue escrito acá, es el RITMO: de lejos un paso
-    // cada 1,25 s, encima tuyo uno cada 0,45.
-    let sinceStep = 0;
-    function hunterSound(dt, point, distance, moving) {
-        if (!moving || !point || !app.audio.available) return;
-        if (distance > STEPS_CARRY) return;
-        const cerca = Math.max(0, Math.min(1, 1 - distance / 26));
-        sinceStep += dt;
-        if (sinceStep < 1.25 - cerca * 0.8) return;
-        sinceStep = 0;
-        const buf = stepSound();
-        if (buf) {
-            app.audio.play(buf, {
-                volume: 1.7,
-                rate: 0.82 + cerca * 0.3,
-                position: { x: point.x, y: point.y + 0.1, z: point.z },
-                refDistance: 2.5,
-                rolloff: 1.1,
-            });
-        }
-    }
-
-    function endHunt() {
-        caught = true;
-        hunterCount = 0;
-        resetAccumulation();
-        showResult();
-    }
-
-    function packHunter() {
-        const cajas = hunting && !caught ? hunter.boxes() : [];
-        hunterCount = Math.min(cajas.length, HUNTER_BOXES);
-        hunterMin.fill(0);
-        hunterMax.fill(0);
-        for (let i = 0; i < hunterCount; i++) {
+    function packFigures() {
+        const cajas = presences ? shades.boxes() : [];
+        figCount = Math.min(cajas.length, FIGURE_BOXES);
+        figMin.fill(0);
+        figMax.fill(0);
+        figAlbedo.fill(0);
+        figEmissive.fill(0);
+        for (let i = 0; i < figCount; i++) {
             const b = cajas[i];
-            hunterMin[i * 3] = b.min.x; hunterMin[i * 3 + 1] = b.min.y; hunterMin[i * 3 + 2] = b.min.z;
-            hunterMax[i * 3] = b.max.x; hunterMax[i * 3 + 1] = b.max.y; hunterMax[i * 3 + 2] = b.max.z;
+            figMin[i * 3] = b.min.x; figMin[i * 3 + 1] = b.min.y; figMin[i * 3 + 2] = b.min.z;
+            figMax[i * 3] = b.max.x; figMax[i * 3 + 1] = b.max.y; figMax[i * 3 + 2] = b.max.z;
+            figAlbedo.set(b.albedo, i * 3);
+            figEmissive.set(b.emissive, i * 3);
         }
     }
 
@@ -457,9 +423,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
     // Avisarle. Todo lo que ilumina pasa por acá, que es lo que hace que la
     // regla sea una sola: la luz es lo que te delata, venga de donde venga.
-    function makeNoise(point) {
-        if (hunting && !caught) hunter.hear(point || eyePoint());
-    }
+    // Ya no hay nadie a quien avisar: estas no oyen, miran. Se queda la
+    // función porque los sitios que hacían ruido —una bengala al caer, una
+    // chispa al chocar— siguen existiendo, y el día que algo vuelva a oír
+    // tiene que engancharse en un sitio y no en seis.
+    function makeNoise() {}
 
     function pickLights() {
         // Las chispas primero y sin pasar por el sorteo de cercanía. Son pocas,
@@ -597,6 +565,79 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // sabe es de qué color sale un píxel, y dónde cayó un disparo no es una
     // pregunta sobre un píxel. Es el mismo test de rebanadas, en la CPU, sobre
     // las mismas cajas.
+    // Un chasquido seco. Dos milisegundos de ruido y una campana corta: es lo
+    // que suena un interruptor de pared, y es la única recompensa inmediata
+    // que el juego da por hacer lo que hay que hacer.
+    let clack = null;
+    function clickSound() {
+        if (clack) return clack;
+        const ctx = app.audio.context;
+        if (!ctx) return null;
+        const n = Math.floor(ctx.sampleRate * 0.12);
+        clack = ctx.createBuffer(1, n, ctx.sampleRate);
+        const d = clack.getChannelData(0);
+        for (let i = 0; i < n; i++) {
+            const t = i / n;
+            const golpe = (Math.random() * 2 - 1) * Math.exp(-t * 180);
+            const resorte = Math.sin((2 * Math.PI * 1900 * i) / ctx.sampleRate) * Math.exp(-t * 55);
+            d[i] = golpe * 0.9 + resorte * 0.25;
+        }
+        return clack;
+    }
+
+    // La llave que tenés a mano, o null. Tiene que estar cerca Y más o menos
+    // delante: pulsar una que quedó a tu espalda se lee como que el botón hace
+    // magia, y este juego vive de que creas lo que ves.
+    function switchInReach() {
+        if (!world.switches) return null;
+        const f = player.forward;
+        let best = null;
+        let bestD = SWITCH_REACH;
+        for (const sw of world.switches) {
+            if (litRooms.has(sw.id)) continue;
+            const dx = sw.x - player.position.x;
+            const dz = sw.z - player.position.z;
+            const d = Math.hypot(dx, dz);
+            if (d >= bestD) continue;
+            if ((dx * f.x + dz * f.z) / Math.max(d, 1e-4) < 0.25) continue;
+            // Y del lado bueno de la pared: una placa se toca por su cara, no
+            // desde la sala de al lado con el tabique en medio.
+            if (dx * sw.nx + dz * sw.nz > 0) continue;
+            best = sw;
+            bestD = d;
+        }
+        return best;
+    }
+
+    function flipSwitch() {
+        const sw = switchInReach();
+        if (!sw || won) return false;
+        litRooms.add(sw.id);
+        const buf = clickSound();
+        if (buf) {
+            app.audio.play(buf, {
+                volume: 1.3, position: { x: sw.x, y: sw.y, z: sw.z }, refDistance: 2,
+            });
+        }
+        // Y lo oye. Encender una luz es el ruido más grande que podés hacer
+        // acá dentro, y tiene que costarte algo: el juego entero es esa
+        // moneda, y una llave gratis lo dejaría sin cara ni cruz.
+        makeNoise({ x: sw.x, y: sw.y, z: sw.z });
+        rebuildWorld(windowCell);
+        if (litRooms.size >= GOAL) {
+            won = true;
+            shades.forget();
+            packFigures();
+            overTitle.textContent = "La planta está encendida";
+            overLine.textContent = `Encendiste ${GOAL} salas en ${elapsed.toFixed(0)} s. `
+                + `Viste ${shades.timesSeen} ${shades.timesSeen === 1 ? "presencia" : "presencias"}`
+                + `${shades.timesLit > 0 ? `, y ${shades.timesLit} se fueron porque les diste con la luz` : ""}.`;
+            overlay.classList.add("show");
+        }
+        refreshHud();
+        return true;
+    }
+
     function fireFlare() {
         if (!player) return false;
         const eye = {
@@ -681,26 +722,31 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // --- Overlay ----------------------------------------------------------
     const fpsLabel = el("span", { textContent: "—" });
     const sampleLabel = el("span", { textContent: "0" });
+    const lightsLabel = el("span", { textContent: "0 / 6" });
     const roomLabel = el("span", { textContent: "—" });
-    const huntLabel = el("span", { textContent: "—" });
+    const shadeLabel = el("span", { textContent: "—" });
     // La chapa de la cacería no dice dónde está: decir dónde está sería quitar
     // el juego. Dice cuánto aguantás y si te oyó, que es lo que vos sabés.
-    const huntChip = el("div", { className: "chip" }, [
-        el("small", { textContent: "AGUANTE" }), huntLabel,
+    const shadeChip = el("div", { className: "chip" }, [
+        el("small", { textContent: "SOMBRAS" }), shadeLabel,
     ]);
-    huntChip.style.display = "none";
+    shadeChip.style.display = "none";
     app.addOverlay(el("div", { className: "hud" }, [
+        el("div", { className: "chip" }, [el("small", { textContent: "LUCES" }), lightsLabel]),
         el("div", { className: "chip" }, [el("small", { textContent: "MUESTRAS" }), sampleLabel]),
         el("div", { className: "chip" }, [el("small", { textContent: "FPS" }), fpsLabel]),
         el("div", { className: "chip" }, [el("small", { textContent: "SALA" }), roomLabel]),
-        huntChip,
+        shadeChip,
     ]));
 
     function refreshHud() {
-        huntChip.style.display = hunting ? "" : "none";
-        if (hunting) {
-            huntLabel.textContent = caught ? "—"
-                : `${survived.toFixed(0)} s${hunter.timesHeard > 0 ? " · te oyó" : ""}`;
+        lightsLabel.textContent = `${litRooms.size} / ${GOAL}`;
+        reachHint.classList.toggle("show", !won && switchInReach() !== null);
+        shadeChip.style.display = presences ? "" : "none";
+        if (presences) {
+            shadeLabel.textContent = shades.present > 0
+                ? `${shades.present} cerca`
+                : `${shades.timesSeen} vistas`;
         }
     }
 
@@ -786,14 +832,13 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // from a shading one — and it is the clearest way to show what the bounces
     // are actually contributing.
     const modeCtl = select("Modo", [
-        [0, "Explorar"],
-        [1, "Te caza"],
-    ], 0, (v) => {
-        hunting = v === 1;
+        [0, "Solo"],
+        [1, "Con sombras"],
+    ], 1, (v) => {
+        presences = v === 1;
         overlay.classList.remove("show");
-        caught = false;
-        if (hunting) startHunt();
-        else { hunter.forget(); packHunter(); resetAccumulation(); }
+        if (presences) startShades();
+        else { shades.forget(); packFigures(); resetAccumulation(); }
         refreshHud();
     });
 
@@ -859,9 +904,9 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 document.createTextNode("clava una bengala donde apuntes"),
             ]),
             el("div", { style: "color:#c9a79c" }, [
-                document.createTextNode("En "), el("kbd", { textContent: "Tab" }),
-                document.createTextNode(" podés poner el modo «Te caza»: algo que no te ve, pero oye la luz. "),
-                document.createTextNode("Cada vez que alumbrás sabe desde dónde."),
+                document.createTextNode("No estás solo. Se quedan en los marcos y en las esquinas, se asoman, "),
+                document.createTextNode("y se van si les das con la luz o si te acercás. "),
+                document.createTextNode("No te tocan nunca: no vas a poder comprobar lo que viste."),
             ]),
             el("div", {}, [
                 el("kbd", { textContent: "Tab" }), document.createTextNode(" ajustes (y encender las lámparas del techo) · "),
@@ -874,6 +919,24 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
     // El cartel de fin. Reusa la cortina en todo salvo que no explica nada:
     // lo único que querés saber cuando te alcanzan es cuánto aguantaste.
+    // El aviso de que tenés una llave a mano. Sin él, un interruptor pegado a
+    // la pared en una sala a oscuras es un rectángulo más: el jugador tiene
+    // que saber que eso se toca antes de que sirva de nada que esté ahí.
+    const reachHint = el("div", { className: "hint" }, [
+        el("b", { textContent: "E" }),
+        el("span", { textContent: "encender la sala" }),
+    ]);
+    // En el teléfono el propio aviso es el botón. Un cuarto botón en la
+    // esquina estaría ahí siempre para algo que casi nunca se puede hacer, y
+    // además taparía más de la mitad que mira.
+    reachHint.addEventListener("pointerdown", (e) => {
+        if (e.pointerType === "mouse") return;
+        e.preventDefault();
+        e.stopPropagation();
+        flipSwitch();
+    });
+    app.addOverlay(reachHint);
+
     const overTitle = el("h2", { textContent: "Te alcanzó" });
     const overLine = el("div", { className: "line" });
     const overlay = el("div", { className: "over" }, [
@@ -881,16 +944,9 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         overLine,
         el("div", { className: "again", textContent: "Hacé clic para volver a empezar" }),
     ]);
-    overlay.addEventListener("pointerdown", (e) => { e.stopPropagation(); startHunt(); overlay.classList.remove("show"); });
+    overlay.addEventListener("pointerdown", (e) => { e.stopPropagation(); startShades(); overlay.classList.remove("show"); });
     app.addOverlay(overlay);
 
-    function showResult() {
-        const seg = Math.round(survived);
-        overLine.textContent = `Aguantaste ${seg} ${seg === 1 ? "segundo" : "segundos"} y la oíste `
-            + `${hunter.timesHeard} ${hunter.timesHeard === 1 ? "vez" : "veces"}. `
-            + `Lo más cerca que estuvo antes de esto: ${nearest.toFixed(1)} m.`;
-        overlay.classList.add("show");
-    }
 
     function toggleSettings(on = !settings.classList.contains("show")) {
         settings.classList.toggle("show", on);
@@ -935,7 +991,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         .on("Tab", () => toggleSettings())
         .on("f", () => app.toggleFullscreen())
         .on("r", () => resetAccumulation())
-        .on("e", () => fireFlare())
+        // E es contextual: con una llave a mano la pulsa, y si no, tira una
+        // bengala. No es ambiguo en la práctica porque el aviso en pantalla
+        // dice cuál de las dos cosas va a pasar — y si de verdad querés una
+        // bengala pegado a un interruptor, el botón derecho sigue tirándola.
+        .on("e", () => { if (!flipSwitch()) fireFlare(); })
         .on("q", () => fireBurst());
 
     // El ratón: izquierdo sostenido es el fogonazo, derecho dispara una
@@ -1043,62 +1103,50 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         const torchLitNow = torchOn
             && (!torchHold || mouseFlash || app.keyboard.isDown(" "));
 
-        // La figura. Camina, y como es geometría que se mueve hay que tirar lo
-        // acumulado Y marcar la guía: la guía son normales y profundidad, así
-        // que una figura que avanzó deja una guía que describe dónde estaba.
-        if (hunting && !caught && hunter.active) {
-            survived += dt;
-            // La linterna encendida la sigue llamando. Un pulso corto le da
-            // una posición vieja; tenerla encendida le da la tuya, siempre.
-            if (torchLitNow) {
-                sinceHeard += dt;
-                if (sinceHeard > TORCH_TELLS_EVERY) { makeNoise(); sinceHeard = 0; }
-            } else {
-                sinceHeard = TORCH_TELLS_EVERY;   // el primer pulso avisa ya
-            }
-            // Y una bengala encendida sigue sonando donde está, no donde estás.
-            if (flares.length > 0) {
-                sinceFlare += dt;
-                if (sinceFlare > FLARE_TELLS_EVERY) {
-                    const f = flares[flares.length - 1];
-                    makeNoise({
-                        x: (f.min.x + f.max.x) / 2,
-                        y: (f.min.y + f.max.y) / 2,
-                        z: (f.min.z + f.max.z) / 2,
+        // Las presencias. Son geometría que se mueve, así que hay que tirar lo
+        // acumulado Y marcar la guía: la guía son normales y profundidad, y
+        // una figura que se asomó deja una guía que describe dónde no está.
+        if (presences) {
+            elapsed += dt;
+            // Los oídos van donde la cámara, cada fotograma: de otro modo un
+            // sonido se sitúa contra dónde estabas, no dónde estás, y girar la
+            // cabeza no cambiaría de qué lado se oye.
+            const ojo = {
+                x: player.position.x,
+                y: player.position.y + player.eyeHeight,
+                z: player.position.z,
+            };
+            app.audio.listener({ position: ojo, forward: player.direction, up: { x: 0, y: 1, z: 0 } });
+
+            const antes = figCount;
+            const paso = shades.update(dt, {
+                perches: world.perches,
+                boxes: world.boxes,
+                eye: ojo,
+                // El haz, sólo cuando está encendido de verdad. Lo que las
+                // echa es la luz sostenida, no tener la linterna en la mano.
+                torch: torchLitNow ? { dir: player.direction } : null,
+            });
+            for (const donde of paso.appeared) {
+                const lejos = Math.hypot(donde.x - ojo.x, donde.z - ojo.z);
+                if (lejos > SHUFFLE_CARRY) continue;
+                const buf = shuffleSound();
+                if (buf) {
+                    app.audio.play(buf, {
+                        volume: 0.9, rate: 0.52, position: donde, refDistance: 3, rolloff: 1.2,
                     });
-                    sinceFlare = 0;
                 }
             }
-
-            const paso = hunter.update(dt, world.boxes, player.position);
-            nearest = Math.min(nearest, paso.distance);
-            // Los oídos van donde la cámara, cada fotograma: de otro modo el
-            // paso se sitúa contra dónde estabas, no dónde estás, y girar la
-            // cabeza no cambiaría de qué lado se oye.
-            app.audio.listener({
-                position: {
-                    x: player.position.x,
-                    y: player.position.y + player.eyeHeight,
-                    z: player.position.z,
-                },
-                forward: player.direction,
-                up: { x: 0, y: 1, z: 0 },
-            });
-            hunterSound(dt, hunter.position, paso.distance, paso.moving);
-            // Empaquetar siempre, no sólo al moverse: son dieciocho números y
-            // no cuesta nada, y hacerlo condicional deja una trampa donde
-            // cualquier otra cosa que mueva la figura la deja invisible hasta
-            // que dé un paso. Lo que sí es condicional es tirar lo acumulado,
-            // que eso sí cuesta.
-            packHunter();
-            if (paso.moving) {
+            packFigures();
+            // Sólo cuando alguna se MOVIÓ, no cuando hay alguna. Una asomada
+            // del todo y quieta es geometría estática: tratarla como
+            // movimiento dejaba la imagen en siete muestras después de ocho
+            // segundos sin mover un dedo, y todo el juego se veía a través
+            // del ruido.
+            if (paso.moved || figCount !== antes) {
                 samples = Math.min(samples, SPARK_TRAIL);
-                // La guía son normales y profundidad: una figura que avanzó
-                // deja una guía que describe dónde estaba, y el filtro
-                // arrastraría sus bordes por la pared de atrás.
                 guideStale = true;
             }
-            if (paso.caught) endHunt();
         }
 
         if (photons.update(dt, world.boxes)) {
@@ -1283,11 +1331,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 uLightCount: litCount,
                 uSparkCount: sparkCount,
                 uRoulette: roulette ? 1 : 0,
-                uHunterMin: hunterMin,
-                uHunterMax: hunterMax,
-                uHunterAlbedo: HUNTER_ALBEDO,
-                uHunterGlow: hunting && !caught ? HUNTER_GLOW : [0, 0, 0],
-                uHunterCount: hunterCount,
+                uFigMin: figMin,
+                uFigMax: figMax,
+                uFigAlbedo: figAlbedo,
+                uFigEmissive: figEmissive,
+                uFigCount: figCount,
                 uTorchPos: torchAt(right, up),
                 uTorchDir: [forward.x, forward.y, forward.z],
                 uTorchColor: torchOn && (!torchHold || flashing)
@@ -1395,8 +1443,8 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // Todo eso estaba mal y lo arreglé, y seguía sin aparecer, porque en un
     // teléfono nadie abre un panel de ajustes a buscar un modo que no sabe que
     // existe. Un juego que hay que encender no es un juego: es una opción.
-    hunting = true;
-    startHunt();
+    presences = true;
+    startShades();
     refreshHud();
 
     // Debug handle for the console and the test suite.
@@ -1432,12 +1480,6 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         get world() { return world; },
         get seed() { return WORLD_SEED; },
         cellAt(x, z) { return cellAt(x, z, WORLD_SEED); },
-        route() {
-            const t = hunter.target;
-            if (!t || !hunter.position) return null;
-            return findPath(cellAt(hunter.position.x, hunter.position.z, WORLD_SEED),
-                cellAt(t.x, t.z, WORLD_SEED), WORLD_SEED);
-        },
         get windowCell() { return windowCell; },
         rebuildWorld, WORLD_SEED, WINDOW_RADIUS,
         get torchPower() { return torchPower; },
@@ -1445,6 +1487,15 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         get lamps() { return lamps; },
         set lamps(v) { lamps = !!v; rebuildWorld(windowCell); },
         fireFlare,
+        flipSwitch,
+        switchInReach,
+        // `litCount` ya existe más abajo y significa otra cosa —cuántas luces
+        // muestrea el shader—, y una clave repetida en un objeto no es un
+        // error en JavaScript: gana la última, en silencio. Es la segunda vez
+        // que ese choque me manda a buscar un fallo que no existía.
+        get litRoomCount() { return litRooms.size; },
+        get goal() { return GOAL; },
+        get won() { return won; },
         fireBurst,
         photons,
         clearBurst() { photons.clear(); pickLights(); resetAccumulation(); },
@@ -1452,19 +1503,17 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         // cuesta que alumbren. Son dos pases distintos y conviene saber cuál.
         get litCount() { return litCount; },
         castRay,
-        hunter,
-        startHunt, endHunt,
-        get hunting() { return hunting; },
-        set hunting(v) {
-            hunting = !!v;
+        startShades,
+        get presences() { return presences; },
+        set presences(v) {
+            presences = !!v;
             overlay.classList.remove("show");
-            caught = false;
-            if (hunting) startHunt(); else { hunter.forget(); packHunter(); resetAccumulation(); }
+            if (presences) startShades(); else { shades.forget(); packFigures(); resetAccumulation(); }
             refreshHud();
         },
-        get caught() { return caught; },
-        get survived() { return survived; },
-        get hunterBoxCount() { return hunterCount; },
+        get shades() { return shades; },
+        get elapsed() { return elapsed; },
+        get figureBoxCount() { return figCount; },
         get roulette() { return roulette; },
         set roulette(v) { roulette = !!v; resetAccumulation(); },
         get autoSteps() { return autoSteps; },

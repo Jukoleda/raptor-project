@@ -51,6 +51,40 @@ export const MATERIAL = { DIFFUSE: 0, MIRROR: 1 };
 // Ceilings for the window the renderer holds. Bigger windows mean more of the
 // building is real at once and a longer rebuild when it moves.
 export const MAX_BOXES = 384;
+
+// --- Interruptores --------------------------------------------------------
+//
+// Desde el primer dia este archivo dice que con las luces apagadas el edificio
+// conserva todas sus lamparas: «el plano es el mismo plano, solo que nadie las
+// encendio». Eso era un comentario sobre como esta escrito el codigo. Ahora es
+// el juego: cada sala con lampara tiene su llave, y encenderla es lo unico que
+// hay que hacer aqui dentro.
+export const SWITCH_HEIGHT = 1.15;     // a la altura de la mano
+export const SWITCH_W = 0.075;         // medio ancho de la placa
+export const SWITCH_TALL = 0.11;       // media altura
+export const SWITCH_OUT = 0.035;       // cuanto sobresale de la pared
+// Un punto luminoso, como el de un interruptor de pasillo. Lo justo para
+// encontrarlo a oscuras sin que alumbre nada: lo que hace falta en un juego
+// cuya unica pregunta es a donde ir.
+export const SWITCH_GLOW = [0.10, 0.17, 0.12];
+export const SWITCH_GLOW_ON = [0.16, 0.42, 0.20];
+export const SWITCH_PLATE = [0.72, 0.74, 0.70];
+// Hasta donde llega el brazo. Generoso a proposito: pelearse con un radio de
+// interaccion no es la clase de dificultad que este juego quiere tener.
+export const SWITCH_REACH = 1.9;
+// Cuanto se mete el cuerpo desde la jamba hacia el hueco.
+const JAMB_IN = 0.3;
+
+// Lo que da una lampara de techo.
+//
+// Estuvo en 7 desde el principio y nunca se noto, porque el modo con todas las
+// lamparas encendidas sube ADEMAS la luz ambiente cinco veces (ver uSky en la
+// demo), y esa era la que iluminaba las fotos que yo daba por buenas. Con el
+// edificio a oscuras y una sola lampara, 7 deja la sala en 0,0009 — el valor
+// del ambiente, o sea nada. Medido desde la misma camara: 7 da 0,0009 y 60 da
+// 0,0060. Encender una sala es el unico premio que este juego reparte, asi que
+// tiene que verse.
+export const LAMP_POWER = 34.0;
 export const LIT_ROOMS = 7;
 
 const ROOM_COLORS = [
@@ -203,7 +237,7 @@ const box = (min, max, { albedo = FLOOR_COLOR, emissive = [0, 0, 0], material = 
     albedo, emissive, material, passable, edge,
 });
 
-function wallRun(out, { axis, centre, from, to, height, albedo, material, doorway, edge = false }) {
+function wallRun(out, { axis, centre, from, to, height, albedo, material, doorway, edge = false }, perches = null) {
     const half = WALL / 2;
     const push = (a0, a1, y0, y1) => {
         if (a1 - a0 < 1e-4 || y1 - y0 < 1e-4) return;
@@ -216,6 +250,16 @@ function wallRun(out, { axis, centre, from, to, height, albedo, material, doorwa
     push(from, mid - DOOR_WIDTH / 2, 0, height);
     push(mid + DOOR_WIDTH / 2, to, 0, height);
     push(mid - DOOR_WIDTH / 2, mid + DOOR_WIDTH / 2, DOOR_HEIGHT, height);
+
+    // Los dos lados del marco. Es donde se queda algo que te mira: pegado a la
+    // jamba, medio cuerpo dentro de la otra sala. Lo apunta quien abre el
+    // hueco porque es el unico sitio del codigo que sabe donde quedo.
+    if (perches) {
+        for (const lado of [-1, 1]) {
+            const a = mid + lado * (DOOR_WIDTH / 2 - JAMB_IN);
+            perches.push(axis === "x" ? { x: centre, z: a, kind: "puerta" } : { x: a, z: centre, kind: "puerta" });
+        }
+    }
 }
 
 // --- The window -----------------------------------------------------------
@@ -225,9 +269,18 @@ function wallRun(out, { axis, centre, from, to, height, albedo, material, doorwa
 // seed only, so the same window built twice is identical and two overlapping
 // windows agree about everything they share.
 export function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lamps = true, extra = [] } = {}) {
+    // `lamps` acepta true, false o una funcion (roomId) => bool. Lo tercero es
+    // lo que deja que la planta se encienda sala por sala sin que este archivo
+    // tenga que recordar nada: quien sabe que llaves se pulsaron es quien
+    // juega, y aqui solo se pregunta.
+    const lampOn = typeof lamps === "function" ? lamps : () => !!lamps;
     const boxes = [];
     const lights = [];
     const rooms = new Map();
+    // Donde puede quedarse algo que se asoma: marcos de puerta y esquinas de
+    // los bloques. Las apunta quien las construye, que es el unico que sabe
+    // donde quedaron.
+    const perches = [];
 
     const c0 = centre.c - radius;
     const c1 = centre.c + radius;
@@ -309,7 +362,7 @@ export function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lam
                 material: MATERIAL.DIFFUSE,
                 doorway: other !== null && hasDoor(c, r, 1, seed),
                 edge: other === null,
-            });
+            }, perches);
         }
     }
 
@@ -321,13 +374,14 @@ export function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lam
     // `room.lit` still says which rooms have one — but none of them is built.
     // The plan is the same plan; it is just that nobody turned the lights on.
     const roomList = [...rooms.values()];
+    const switches = [];
     for (const info of roomList) {
         const widest = info.anchor.cell;
 
-        if (info.lit && lamps) {
+        if (info.lit && lampOn(info.id)) {
             const w = Math.min(2.2, Math.max(0.9, info.anchor.width * 0.18));
             const d = Math.min(2.2, Math.max(0.9, info.anchor.depth * 0.18));
-            const power = 7.0;
+            const power = LAMP_POWER;
             const panel = {
                 min: { x: info.anchor.x - w, y: info.height - 0.12, z: info.anchor.z - d },
                 max: { x: info.anchor.x + w, y: info.height - 0.02, z: info.anchor.z + d },
@@ -338,6 +392,65 @@ export function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lam
             };
             lights.push(panel);
             info.light = panel;
+        }
+
+        // La llave de la luz. Va pegada a una pared DE VERDAD: en una sala
+        // fusionada tres de los cuatro lados de una celda pueden no tener
+        // pared ninguna, y una placa flotando en mitad del aire no se lee
+        // como un interruptor. Se prueban los cuatro lados desde uno elegido
+        // por el hash, y se queda el primero que dé a otra sala.
+        if (info.lit) {
+            const sx0 = colEdge(widest.c, seed);
+            const sx1 = colEdge(widest.c + 1, seed);
+            const sz0 = rowEdge(widest.r, seed);
+            const sz1 = rowEdge(widest.r + 1, seed);
+            // A un cuarto de la pared y no en medio: en medio está la puerta.
+            const lados = [
+                { nx: 1, nz: 0, e: sx0, a: sz0 + (sz1 - sz0) * 0.27, c: widest.c - 1, r: widest.r },
+                { nx: -1, nz: 0, e: sx1, a: sz0 + (sz1 - sz0) * 0.73, c: widest.c + 1, r: widest.r },
+                { nx: 0, nz: 1, e: sz0, a: sx0 + (sx1 - sx0) * 0.73, c: widest.c, r: widest.r - 1 },
+                { nx: 0, nz: -1, e: sz1, a: sx0 + (sx1 - sx0) * 0.27, c: widest.c, r: widest.r + 1 },
+            ];
+            const desde = Math.floor(hash(widest.c, widest.r, 71, seed) * 4) % 4;
+            for (let k = 0; k < 4; k++) {
+                const lado = lados[(desde + k) % 4];
+                if (roomIdOf(lado.c, lado.r, seed) === info.id) continue;   // ahí no hay pared
+                const encendida = lampOn(info.id);
+                // La cara interior de la pared, y la placa saliendo de ella.
+                const cara = lado.e + (lado.nx + lado.nz) * (WALL / 2);
+                const fuera = cara + (lado.nx + lado.nz) * SWITCH_OUT;
+                const ejeMin = Math.min(cara, fuera);
+                const ejeMax = Math.max(cara, fuera);
+                // `box` toma ARRAYS, no {x,y,z}. Pasarle objetos no da ningún
+                // error: min[0] es undefined y la caja entera sale con las seis
+                // coordenadas sin definir, invisible. Estuvo así una versión
+                // entera porque la ronda que lo escribió no corrió la suite.
+                const min = lado.nx !== 0
+                    ? [ejeMin, SWITCH_HEIGHT - SWITCH_TALL, lado.a - SWITCH_W]
+                    : [lado.a - SWITCH_W, SWITCH_HEIGHT - SWITCH_TALL, ejeMin];
+                const max = lado.nx !== 0
+                    ? [ejeMax, SWITCH_HEIGHT + SWITCH_TALL, lado.a + SWITCH_W]
+                    : [lado.a + SWITCH_W, SWITCH_HEIGHT + SWITCH_TALL, ejeMax];
+                boxes.push(box(min, max, {
+                    albedo: SWITCH_PLATE,
+                    emissive: encendida ? SWITCH_GLOW_ON : SWITCH_GLOW,
+                    passable: true,
+                }));
+                switches.push({
+                    id: info.id,
+                    on: encendida,
+                    // Hacia dónde mira la placa, que es el lado por el que se
+                    // la puede tocar. Sin esto, «acercarse a la llave» incluye
+                    // acercarse por detrás de la pared.
+                    nx: lado.nx,
+                    nz: lado.nz,
+                    // El punto al que hay que acercarse: la cara de fuera.
+                    x: lado.nx !== 0 ? fuera : lado.a,
+                    y: SWITCH_HEIGHT,
+                    z: lado.nz !== 0 ? fuera : lado.a,
+                });
+                break;
+            }
         }
 
         if (info.prop > 0.55) {
@@ -354,6 +467,15 @@ export function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lam
                     material: shiny ? MATERIAL.MIRROR : MATERIAL.DIFFUSE,
                 },
             ));
+            // Y sus cuatro esquinas, que son el otro sitio donde algo se queda
+            // medio escondido: un borde del que asomar medio cuerpo.
+            for (const [sx, sz] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) {
+                perches.push({
+                    x: info.anchor.x + ox + sx * (w + 0.26),
+                    z: info.anchor.z + oz + sz * (w + 0.26),
+                    kind: "bloque",
+                });
+            }
         }
     }
 
@@ -401,6 +523,14 @@ export function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lam
         // Every lamp in the window. The renderer picks the nearest few to the
         // player each frame; see `nearestLights`.
         lights,
+        // Las llaves que hay en esta ventana, con la sala de cada una. Quien
+        // juega lleva la cuenta de cuáles pulsó; aquí sólo están las que se
+        // ven desde donde está parado.
+        switches,
+        // Marcos de puerta y esquinas de bloque: los sitios donde algo que se
+        // asoma puede quedarse. Salen de la geometría al construirla, así que
+        // no hay forma de que apunten a un sitio que no existe.
+        perches,
         rooms: roomList,
         centre,
         radius,
