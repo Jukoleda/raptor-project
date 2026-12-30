@@ -1440,6 +1440,42 @@ variación de velocidad las ocho van en formación y lo que se ve es una fila
 india subiendo por una pared; los siete fotogramas son a la vez menos ruido y
 la estela.
 
+### De qué lado viene
+
+El modo de terror no se podía jugar, y no era por la figura. Los pasos decían
+**cuánto** faltaba y no **de dónde**: oírla cerca sin saber para qué lado correr
+no es tensión, es una moneda al aire. Yo había escrito en ese mismo archivo que
+decir dónde está «sería quitar el juego». Al revés — la dirección es lo único
+que lo hace existir.
+
+El agujero no estaba en la demo sino en la capa: el `Mixer` aceptaba `volume`,
+`rate`, `loop` y `delay`, y nada de sitio. Ahora `listener()` pone los oídos en
+el mundo y `play()` acepta `position`. La distancia la hace un modelo inverso
+—física— en lugar de la curva de volumen que yo había escrito a mano; lo que
+sigue siendo diseño, y por eso sigue escrito en la demo, es el **ritmo**: de
+lejos un paso cada 1,25 s, encima tuyo uno cada 0,45.
+
+#### Lo que había que comprobar no era «¿panoramiza?»
+
+Web Audio no acepta un vector «derecha»: lo deduce como `forward × up`. El
+jugador tiene el suyo escrito a mano, con sus signos elegidos. Si los dos no
+coinciden, el juego entero suena con la izquierda y la derecha cambiadas — y
+sobre el papel yo había dado por bueno el razonamiento en los dos sentidos.
+
+Se mide con un `OfflineAudioContext`: el `Mixer` acepta un contexto en el
+constructor, así que se renderiza a un búfer y se cuenta la energía de cada
+canal. **A la derecha del jugador el canal derecho lleva 3,66 veces la energía
+del izquierdo; a su izquierda, 0,27; justo delante, 1,00 exacto; y lo de
+delante se pasa a la derecha con sólo girar la cabeza noventa grados.** Cifras,
+no oído.
+
+#### Y por eso ahora se puede perder
+
+Antes, al rendirse, se quedaba clavada. Quedarse quieta es silencio, y el
+silencio no se distingue de «sigue ahí sin moverse»: nadie descubría nunca que
+quedándose a oscuras la suelta. Ahora se va, y con el sonido situado **se la oye
+alejarse**. Es la regla entera explicada sin una línea de texto.
+
 ### El borrón no era desenfoque
 
 «No me gusta que se vea borroso cuando hay sólo bengalas.» Medido: con una

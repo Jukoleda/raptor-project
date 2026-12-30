@@ -2099,6 +2099,11 @@ class Mixer {
         this._started = false;
         // Insertion order is age order, which is what the voice cap needs.
         this._voices = new Set();
+        // El último oyente pedido. Se guarda porque una escena lo fija cada
+        // fotograma desde el principio, cuando todavía no hay contexto —no lo
+        // hay hasta el primer sonido—, y sin esto el primer paso situado se
+        // oiría contra un oyente en el origen mirando a otro lado.
+        this._listener = null;
     }
 
     get available() {
@@ -2131,6 +2136,50 @@ class Mixer {
             this._master.connect(context.destination);
         }
         return this._master;
+    }
+
+    // Dónde están los oídos y hacia dónde miran. Una voz con posición no tiene
+    // contra qué situarse hasta que esto se fija, así que una escena que use
+    // `position` llama a esto cada fotograma desde su cámara.
+    //
+    // El vector «derecha» NO se pasa: Web Audio lo deduce como forward × up, y
+    // un juego cuya derecha no coincida con ese producto vectorial oye la
+    // izquierda y la derecha cambiadas. Eso es cosa de medirlo, no de suponerlo.
+    listener({ position = null, forward = null, up = null } = {}) {
+        this._listener = { position, forward, up };
+        const context = this._context;
+        if (!context || !context.listener) return this;
+        const l = context.listener;
+        const t = context.currentTime;
+
+        if (position) {
+            const { x, y = 0, z } = position;
+            if (l.positionX && typeof l.positionX.setValueAtTime === "function") {
+                l.positionX.setValueAtTime(x, t);
+                l.positionY.setValueAtTime(y, t);
+                l.positionZ.setValueAtTime(z, t);
+            } else if (typeof l.setPosition === "function") {
+                // Safari y los navegadores viejos: la forma antigua, que sigue
+                // siendo la única que tienen.
+                l.setPosition(x, y, z);
+            }
+        }
+
+        if (forward) {
+            const u = up || { x: 0, y: 1, z: 0 };
+            const fy = forward.y ?? 0;
+            if (l.forwardX && typeof l.forwardX.setValueAtTime === "function") {
+                l.forwardX.setValueAtTime(forward.x, t);
+                l.forwardY.setValueAtTime(fy, t);
+                l.forwardZ.setValueAtTime(forward.z, t);
+                l.upX.setValueAtTime(u.x, t);
+                l.upY.setValueAtTime(u.y, t);
+                l.upZ.setValueAtTime(u.z, t);
+            } else if (typeof l.setOrientation === "function") {
+                l.setOrientation(forward.x, fy, forward.z, u.x, u.y, u.z);
+            }
+        }
+        return this;
     }
 
     get volume() { return this._volume; }
@@ -2192,6 +2241,16 @@ class Mixer {
         const context = this.context;
         if (!context) return Promise.resolve(false);
         if (this._started) return Promise.resolve(true);
+        // Un contexto offline no tiene a quién pedirle permiso: no suena por
+        // altavoces, se renderiza a un búfer. Pedirle `resume()` antes de
+        // `startRendering()` no despierta nada y según el navegador falla. Que
+        // el mezclador funcione sobre uno es lo que permite MEDIR el audio en
+        // una prueba, en vez de afirmar de oído que suena a la izquierda.
+        if (typeof context.startRendering === "function") {
+            this._started = true;
+            this._applyGain();
+            return Promise.resolve(true);
+        }
         if (context.state !== "suspended") {
             this._started = true;
             this._applyGain();
@@ -2213,7 +2272,14 @@ class Mixer {
     // Fires a buffer and returns a handle, or null when there is nothing to play
     // (no Web Audio, no buffer). The handle is only needed to stop something
     // early; a one-shot can be ignored entirely.
-    play(buffer, { volume = 1, rate = 1, loop = false, delay = 0 } = {}) {
+    // `position` convierte la voz en una fuente situada en el mundo: se oye
+    // desde donde está, y se apaga con la distancia sola. Sin ella todo sigue
+    // como antes, en el centro y a volumen fijo.
+    play(buffer, {
+        volume = 1, rate = 1, loop = false, delay = 0,
+        position = null, refDistance = 2, maxDistance = 60, rolloff = 1,
+        panning = "HRTF",
+    } = {}) {
         if (!buffer) return null;
         const context = this.context;
         if (!context) return null;
@@ -2227,6 +2293,11 @@ class Mixer {
             if (oldest) oldest.stop();
         }
 
+        // El contexto puede acabar de nacer en la línea de arriba, y entonces
+        // el oyente que la escena viene pidiendo cada fotograma no llegó a
+        // aplicarse nunca. Se aplica ahora, antes de que suene nada.
+        if (position && this._listener) this.listener(this._listener);
+
         const source = context.createBufferSource();
         source.buffer = buffer;
         source.loop = loop;
@@ -2234,7 +2305,34 @@ class Mixer {
 
         const gain = context.createGain();
         gain.gain.value = Math.max(0, volume);
-        source.connect(gain).connect(this.input);
+        source.connect(gain);
+
+        let panner = null;
+        if (position) {
+            panner = context.createPanner();
+            // HRTF es el modelo que da pistas de verdad —delante, detrás,
+            // arriba— y no sólo más volumen de un lado. Cuesta una convolución
+            // por voz, que con el tope de voces es poco.
+            panner.panningModel = panning;
+            // Con `inverse` la distancia es física y no una curva escrita a
+            // mano: a `refDistance` suena entero y de ahí cae como 1/d.
+            panner.distanceModel = "inverse";
+            panner.refDistance = refDistance;
+            panner.maxDistance = maxDistance;
+            panner.rolloffFactor = rolloff;
+            const { x, y = 0, z } = position;
+            if (panner.positionX && typeof panner.positionX.setValueAtTime === "function") {
+                const t = context.currentTime;
+                panner.positionX.setValueAtTime(x, t);
+                panner.positionY.setValueAtTime(y, t);
+                panner.positionZ.setValueAtTime(z, t);
+            } else if (typeof panner.setPosition === "function") {
+                panner.setPosition(x, y, z);
+            }
+            gain.connect(panner).connect(this.input);
+        } else {
+            gain.connect(this.input);
+        }
 
         const voice = {
             source,
@@ -2268,6 +2366,7 @@ class Mixer {
             voice._playing = false;
             this._voices.delete(voice);
             try { gain.disconnect(); } catch { /* already gone */ }
+            if (panner) { try { panner.disconnect(); } catch { /* already gone */ } }
         };
 
         this._voices.add(voice);
@@ -5633,6 +5732,7 @@ function createHunter({
     let target = null;         // lo último que oyó
     let idle = 0;              // segundos desde que llegó al objetivo
     let heardCount = 0;
+    let wandering = false;     // se rindió y se está yendo a otra parte
     // El camino de salas hasta el objetivo, y por qué tramo va. Sin esto
     // camina en línea recta y resbala contra lo que choque, que alcanza para
     // rodear una esquina y no para cruzar una puerta — para pasar una puerta
@@ -5660,6 +5760,31 @@ function createHunter({
         return false;
     };
 
+    // Cuando se rinde no se queda clavada donde estaba: se va a otra sala.
+    //
+    // Quedarse quieta es silencio, y el silencio no enseña nada: el jugador
+    // nunca descubre que puede perderla. Irse se OYE alejarse, y con el sonido
+    // situado eso es la regla entera explicada sin una sola línea de texto.
+    const wanderOff = () => {
+        const aqui = cellAt(pos.x, pos.z, seed);
+        for (let intento = 0; intento < 12; intento++) {
+            const c = aqui.c + Math.round((random() * 2 - 1) * 4);
+            const r = aqui.r + Math.round((random() * 2 - 1) * 4);
+            if (c === aqui.c && r === aqui.r) continue;
+            if (!findPath(aqui, { c, r }, seed)) continue;
+            const p = centreOf(c, r, seed);
+            target = { x: p.x, z: p.z };
+            route = null;
+            idle = 0;
+            wandering = true;
+            return;
+        }
+        // Si no hay a dónde, quieta: es mejor que caminar contra una pared.
+        target = null;
+        route = null;
+        wandering = false;
+    };
+
     return {
         get position() { return pos; },
         get target() { return target; },
@@ -5667,6 +5792,8 @@ function createHunter({
         get idleFor() { return idle; },
         get routeLength() { return route ? route.length : 0; },
         get timesHeard() { return heardCount; },
+        // True mientras se está yendo por su cuenta: no te está buscando.
+        get wandering() { return wandering; },
 
         // ¿Cabe acá de pie? Es la MISMA pregunta que usa para caminar, a
         // propósito: preguntar una cosa al nacer y otra al moverse es cómo se
@@ -5680,11 +5807,15 @@ function createHunter({
         place(point) {
             pos = { x: point.x, y: point.y, z: point.z };
             target = null;
+            wandering = false;
             route = null;
             idle = 0;
         },
 
-        forget() { pos = null; target = null; route = null; idle = 0; heardCount = 0; },
+        forget() {
+            pos = null; target = null; route = null; idle = 0; heardCount = 0;
+            wandering = false;
+        },
 
         // Un destello en `point`. Devuelve true si llegó a oírlo.
         hear(point) {
@@ -5704,6 +5835,7 @@ function createHunter({
             };
             idle = 0;
             heardCount += 1;
+            wandering = false;     // te oyó: deja de irse y vuelve a venir
             route = null;      // lo que oyó es nuevo: el camino viejo ya no va
             return true;
         },
@@ -5754,7 +5886,7 @@ function createHunter({
                     // quieta es peor que buscando, porque deja de darte
                     // pistas de dónde quedó.
                     idle += dt;
-                    if (idle > patience) { target = null; route = null; }
+                    if (idle > patience) wanderOff();
                 } else {
                     const paso = Math.min(speed * dt, d);
                     const ux = (dx / d) * paso;
@@ -5797,7 +5929,7 @@ function createHunter({
                         // volver a pedirlo es mejor que esperar.
                         route = null;
                         idle += dt;
-                        if (idle > patience) target = null;
+                        if (idle > patience) wanderOff();
                     }
                 }
             }
@@ -6034,6 +6166,9 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // because nothing about it was ever stored — it was derived, and deriving it
     // again gives the same answer.
     const WORLD_SEED = 20261229;
+    // Hasta dónde llega el ruido de sus pasos. Más lejos que eso no es que se
+    // oiga flojo: es que no se oye, y el silencio tiene que significar algo.
+    const STEPS_CARRY = 34;
     // El edificio está a oscuras y la luz la llevás vos. Las lámparas del techo
     // siguen existiendo en el plano —`room.lit` dice cuáles— pero no se
     // construyen, así que encenderlas es volver a armar la ventana.
@@ -6222,24 +6357,34 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         return thump;
     }
 
-    // Lo que oís de ella. No dice dónde está —decirlo sería quitar el juego—
-    // pero sí cuánto se acercó: el paso se oye más fuerte y más a menudo. Es
-    // la única información que el juego te da gratis, y es la que hace que
-    // valga la pena quedarse quieto escuchando en vez de alumbrar otra vez.
+    // Lo que oís de ella.
+    //
+    // Escribí aquí que decir dónde está «sería quitar el juego». Estaba
+    // equivocado, y jugarlo lo demostró: un paso que sólo dice CUÁNTO falta y
+    // no DE DÓNDE no te deja ninguna jugada. Oírla cerca y no saber para qué
+    // lado correr no es tensión, es una moneda al aire. La dirección no quita
+    // el juego: es lo único que lo hace existir.
+    //
+    // Y el volumen ya no se calcula a mano. La distancia la hace el panoreador
+    // con un modelo inverso, que es física; lo que sigue siendo una decisión
+    // de diseño, y por eso sigue escrito acá, es el RITMO: de lejos un paso
+    // cada 1,25 s, encima tuyo uno cada 0,45.
     let sinceStep = 0;
-    function hunterSound(dt, distance, moving) {
-        if (!moving || !app.audio.available) return;
+    function hunterSound(dt, point, distance, moving) {
+        if (!moving || !point || !app.audio.available) return;
+        if (distance > STEPS_CARRY) return;
         const cerca = Math.max(0, Math.min(1, 1 - distance / 26));
-        if (cerca <= 0) return;
         sinceStep += dt;
-        // De un paso cada 1,25 s de lejos a uno cada 0,45 s encima tuyo.
         if (sinceStep < 1.25 - cerca * 0.8) return;
         sinceStep = 0;
         const buf = stepSound();
         if (buf) {
             app.audio.play(buf, {
-                volume: 0.06 + cerca * cerca * 0.5,
+                volume: 1.7,
                 rate: 0.82 + cerca * 0.3,
+                position: { x: point.x, y: point.y + 0.1, z: point.z },
+                refDistance: 2.5,
+                rolloff: 1.1,
             });
         }
     }
@@ -6652,6 +6797,14 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 + "a rayo: lo que ves fuera del haz es luz que rebotó en lo que sí alumbraste, "
                 + "y por eso una pared roja tiñe de rojo la sala entera.",
         }),
+        // La única pista que el juego da en texto, y hace falta: la dirección
+        // del sonido no sirve de nada si nadie sabe que hay que escuchar.
+        el("p", {
+            className: "sub",
+            textContent: "Algo te busca por el ruido de tu luz. Sus pasos se oyen del lado "
+                + "del que viene, así que con auriculares sabés para dónde correr. Si te "
+                + "quedás a oscuras acaba por soltarte: vas a oírla irse.",
+        }),
         el("div", { className: "go", textContent: "Hacé clic para entrar" }),
         el("div", { className: "touch", textContent: "Tocá para entrar · izquierda para moverte (dos toques y arrastrás: corrés) · derecha para mirar · LUZ encendida mientras la apretás · BENGALA la deja clavada" }),
         el("div", { className: "keys" }, [
@@ -6882,7 +7035,19 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
             const paso = hunter.update(dt, world.boxes, player.position);
             nearest = Math.min(nearest, paso.distance);
-            hunterSound(dt, paso.distance, paso.moving);
+            // Los oídos van donde la cámara, cada fotograma: de otro modo el
+            // paso se sitúa contra dónde estabas, no dónde estás, y girar la
+            // cabeza no cambiaría de qué lado se oye.
+            app.audio.listener({
+                position: {
+                    x: player.position.x,
+                    y: player.position.y + player.eyeHeight,
+                    z: player.position.z,
+                },
+                forward: player.direction,
+                up: { x: 0, y: 1, z: 0 },
+            });
+            hunterSound(dt, hunter.position, paso.distance, paso.moving);
             // Empaquetar siempre, no sólo al moverse: son dieciocho números y
             // no cuesta nada, y hacerlo condicional deja una trampa donde
             // cualquier otra cosa que mueva la figura la deja invisible hasta

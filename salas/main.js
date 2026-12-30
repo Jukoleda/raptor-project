@@ -203,6 +203,9 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // because nothing about it was ever stored — it was derived, and deriving it
     // again gives the same answer.
     const WORLD_SEED = 20261229;
+    // Hasta dónde llega el ruido de sus pasos. Más lejos que eso no es que se
+    // oiga flojo: es que no se oye, y el silencio tiene que significar algo.
+    const STEPS_CARRY = 34;
     // El edificio está a oscuras y la luz la llevás vos. Las lámparas del techo
     // siguen existiendo en el plano —`room.lit` dice cuáles— pero no se
     // construyen, así que encenderlas es volver a armar la ventana.
@@ -391,24 +394,34 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         return thump;
     }
 
-    // Lo que oís de ella. No dice dónde está —decirlo sería quitar el juego—
-    // pero sí cuánto se acercó: el paso se oye más fuerte y más a menudo. Es
-    // la única información que el juego te da gratis, y es la que hace que
-    // valga la pena quedarse quieto escuchando en vez de alumbrar otra vez.
+    // Lo que oís de ella.
+    //
+    // Escribí aquí que decir dónde está «sería quitar el juego». Estaba
+    // equivocado, y jugarlo lo demostró: un paso que sólo dice CUÁNTO falta y
+    // no DE DÓNDE no te deja ninguna jugada. Oírla cerca y no saber para qué
+    // lado correr no es tensión, es una moneda al aire. La dirección no quita
+    // el juego: es lo único que lo hace existir.
+    //
+    // Y el volumen ya no se calcula a mano. La distancia la hace el panoreador
+    // con un modelo inverso, que es física; lo que sigue siendo una decisión
+    // de diseño, y por eso sigue escrito acá, es el RITMO: de lejos un paso
+    // cada 1,25 s, encima tuyo uno cada 0,45.
     let sinceStep = 0;
-    function hunterSound(dt, distance, moving) {
-        if (!moving || !app.audio.available) return;
+    function hunterSound(dt, point, distance, moving) {
+        if (!moving || !point || !app.audio.available) return;
+        if (distance > STEPS_CARRY) return;
         const cerca = Math.max(0, Math.min(1, 1 - distance / 26));
-        if (cerca <= 0) return;
         sinceStep += dt;
-        // De un paso cada 1,25 s de lejos a uno cada 0,45 s encima tuyo.
         if (sinceStep < 1.25 - cerca * 0.8) return;
         sinceStep = 0;
         const buf = stepSound();
         if (buf) {
             app.audio.play(buf, {
-                volume: 0.06 + cerca * cerca * 0.5,
+                volume: 1.7,
                 rate: 0.82 + cerca * 0.3,
+                position: { x: point.x, y: point.y + 0.1, z: point.z },
+                refDistance: 2.5,
+                rolloff: 1.1,
             });
         }
     }
@@ -821,6 +834,14 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 + "a rayo: lo que ves fuera del haz es luz que rebotó en lo que sí alumbraste, "
                 + "y por eso una pared roja tiñe de rojo la sala entera.",
         }),
+        // La única pista que el juego da en texto, y hace falta: la dirección
+        // del sonido no sirve de nada si nadie sabe que hay que escuchar.
+        el("p", {
+            className: "sub",
+            textContent: "Algo te busca por el ruido de tu luz. Sus pasos se oyen del lado "
+                + "del que viene, así que con auriculares sabés para dónde correr. Si te "
+                + "quedás a oscuras acaba por soltarte: vas a oírla irse.",
+        }),
         el("div", { className: "go", textContent: "Hacé clic para entrar" }),
         el("div", { className: "touch", textContent: "Tocá para entrar · izquierda para moverte (dos toques y arrastrás: corrés) · derecha para mirar · LUZ encendida mientras la apretás · BENGALA la deja clavada" }),
         el("div", { className: "keys" }, [
@@ -1051,7 +1072,19 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
             const paso = hunter.update(dt, world.boxes, player.position);
             nearest = Math.min(nearest, paso.distance);
-            hunterSound(dt, paso.distance, paso.moving);
+            // Los oídos van donde la cámara, cada fotograma: de otro modo el
+            // paso se sitúa contra dónde estabas, no dónde estás, y girar la
+            // cabeza no cambiaría de qué lado se oye.
+            app.audio.listener({
+                position: {
+                    x: player.position.x,
+                    y: player.position.y + player.eyeHeight,
+                    z: player.position.z,
+                },
+                forward: player.direction,
+                up: { x: 0, y: 1, z: 0 },
+            });
+            hunterSound(dt, hunter.position, paso.distance, paso.moving);
             // Empaquetar siempre, no sólo al moverse: son dieciocho números y
             // no cuesta nada, y hacerlo condicional deja una trampa donde
             // cualquier otra cosa que mueva la figura la deja invisible hasta

@@ -1,5 +1,5 @@
 import { cellAt } from "./world.js";
-import { routeBetween, crossing, centreOf } from "./pathfind.js";
+import { routeBetween, crossing, centreOf, findPath } from "./pathfind.js";
 // Lo que hay en la oscuridad.
 //
 // No te ve. Oye la luz. Cada vez que encendés algo —el pulso de la linterna,
@@ -57,6 +57,7 @@ export function createHunter({
     let target = null;         // lo último que oyó
     let idle = 0;              // segundos desde que llegó al objetivo
     let heardCount = 0;
+    let wandering = false;     // se rindió y se está yendo a otra parte
     // El camino de salas hasta el objetivo, y por qué tramo va. Sin esto
     // camina en línea recta y resbala contra lo que choque, que alcanza para
     // rodear una esquina y no para cruzar una puerta — para pasar una puerta
@@ -84,6 +85,31 @@ export function createHunter({
         return false;
     };
 
+    // Cuando se rinde no se queda clavada donde estaba: se va a otra sala.
+    //
+    // Quedarse quieta es silencio, y el silencio no enseña nada: el jugador
+    // nunca descubre que puede perderla. Irse se OYE alejarse, y con el sonido
+    // situado eso es la regla entera explicada sin una sola línea de texto.
+    const wanderOff = () => {
+        const aqui = cellAt(pos.x, pos.z, seed);
+        for (let intento = 0; intento < 12; intento++) {
+            const c = aqui.c + Math.round((random() * 2 - 1) * 4);
+            const r = aqui.r + Math.round((random() * 2 - 1) * 4);
+            if (c === aqui.c && r === aqui.r) continue;
+            if (!findPath(aqui, { c, r }, seed)) continue;
+            const p = centreOf(c, r, seed);
+            target = { x: p.x, z: p.z };
+            route = null;
+            idle = 0;
+            wandering = true;
+            return;
+        }
+        // Si no hay a dónde, quieta: es mejor que caminar contra una pared.
+        target = null;
+        route = null;
+        wandering = false;
+    };
+
     return {
         get position() { return pos; },
         get target() { return target; },
@@ -91,6 +117,8 @@ export function createHunter({
         get idleFor() { return idle; },
         get routeLength() { return route ? route.length : 0; },
         get timesHeard() { return heardCount; },
+        // True mientras se está yendo por su cuenta: no te está buscando.
+        get wandering() { return wandering; },
 
         // ¿Cabe acá de pie? Es la MISMA pregunta que usa para caminar, a
         // propósito: preguntar una cosa al nacer y otra al moverse es cómo se
@@ -104,11 +132,15 @@ export function createHunter({
         place(point) {
             pos = { x: point.x, y: point.y, z: point.z };
             target = null;
+            wandering = false;
             route = null;
             idle = 0;
         },
 
-        forget() { pos = null; target = null; route = null; idle = 0; heardCount = 0; },
+        forget() {
+            pos = null; target = null; route = null; idle = 0; heardCount = 0;
+            wandering = false;
+        },
 
         // Un destello en `point`. Devuelve true si llegó a oírlo.
         hear(point) {
@@ -128,6 +160,7 @@ export function createHunter({
             };
             idle = 0;
             heardCount += 1;
+            wandering = false;     // te oyó: deja de irse y vuelve a venir
             route = null;      // lo que oyó es nuevo: el camino viejo ya no va
             return true;
         },
@@ -178,7 +211,7 @@ export function createHunter({
                     // quieta es peor que buscando, porque deja de darte
                     // pistas de dónde quedó.
                     idle += dt;
-                    if (idle > patience) { target = null; route = null; }
+                    if (idle > patience) wanderOff();
                 } else {
                     const paso = Math.min(speed * dt, d);
                     const ux = (dx / d) * paso;
@@ -221,7 +254,7 @@ export function createHunter({
                         // volver a pedirlo es mejor que esperar.
                         route = null;
                         idle += dt;
-                        if (idle > patience) target = null;
+                        if (idle > patience) wanderOff();
                     }
                 }
             }
