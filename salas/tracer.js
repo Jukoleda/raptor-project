@@ -613,7 +613,91 @@ vec3 sampleLights(vec3 p, vec3 n, vec3 torchPos, vec3 torchDir, bool clearLine) 
 
 // --- The path -------------------------------------------------------------
 
-vec3 trace(vec3 ro, vec3 rd) {
+// --- Detalle de superficie ---
+//
+// Una pared pintada de un color plano se lee como una caja de ese color, no
+// como una pared. Lo que la vuelve pared es lo pequeno: la junta entre dos
+// paneles, el zocalo, la mancha de humedad.
+//
+// Nada de esto es una textura cargada. Son cajas alineadas a los ejes, asi que
+// las dos coordenadas de la cara SON dos de las coordenadas del mundo, y el
+// patron sale de ellas con unas pocas cuentas. Un edificio infinito no puede
+// permitirse un atlas; esto no ocupa un solo byte y vale para cualquier sala
+// que el hash invente manana.
+//
+// Y se aplica DESPUES de quitar el ruido, no dentro del trazador. El filtro se
+// guia por normales y profundidad: delante de una pared lisa todos los pixeles
+// son el mismo pixel para el, asi que repartiria las juntas por la pared entera
+// hasta dejarlas en un gris. El detalle no tiene ruido que quitar — es una
+// formula, no una muestra — asi que no pasa por el filtro. Es la misma razon
+// por la que el halo de una chispa se dibuja al final.
+float hash21(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+}
+
+float valueNoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+// 0 justo en la junta, 1 lejos de ella. En metros, para que una junta mida lo
+// mismo en una sala de cuatro metros que en una de dieciseis.
+//
+// px es cuanto mide un pixel sobre esta superficie, en metros. Sin el, una
+// junta de dos centimetros vista desde diez metros es mas fina que un pixel y
+// sale PUNTEADA: cada pixel cae a un lado o al otro de la linea segun el azar
+// del encuadre. Es el aliasing de siempre, y la cura es la de siempre: la
+// junta nunca se dibuja mas fina que un pixel, y cuando el patron entero ya no
+// cabe en varios pixeles se desvanece en vez de centellear. Un mipmap hace
+// esto mismo; aqui no hay textura que mipmapear, asi que se hace a mano.
+float joint(float x, float period, float width, float px) {
+    float w = max(width, px * 1.2);
+    float f = fract(x / period);
+    float d = min(f, 1.0 - f) * period;
+    float line = smoothstep(0.0, w, d);
+    float fade = smoothstep(1.5 * px, 5.0 * px, period);
+    return mix(1.0, line, fade);
+}
+
+float surfaceDetail(vec3 p, vec3 n, float px) {
+    // El techo no lleva nada, y eso no es pereza: ahi viven los paneles de luz,
+    // y una junta cruzando una lampara se lee como una grieta en la lampara.
+    if (n.y < -0.5) return 1.0;
+
+    if (n.y > 0.5) {
+        // Suelo: baldosa grande y algo de roce.
+        float g = min(joint(p.x, 1.6, 0.03, px), joint(p.z, 1.6, 0.03, px));
+        float d = mix(0.55, 1.0, g);
+        return d * mix(0.94, 1.06, valueNoise(p.xz * 1.1));
+    }
+
+    // Pared. Las dos coordenadas de la cara, segun a que eje mira.
+    vec2 t = abs(n.x) > 0.5 ? p.zy : p.xy;
+
+    // El zocalo. Treinta centimetros de algo mas oscuro al pie de la pared es
+    // la pista mas barata que hay de que esto es una habitacion y no una caja:
+    // dice donde esta el suelo aunque no lo veas.
+    float d = mix(0.52, 1.0, smoothstep(0.28, 0.32, p.y));
+
+    // Paneles de 1,2 m.
+    float g = min(joint(t.x, 1.2, 0.022, px), joint(t.y, 1.2, 0.022, px));
+    d *= mix(0.72, 1.0, g);
+
+    // Y manchas grandes: la pintura de un edificio que nadie cuida no es plana.
+    // Centradas en 1: un detalle que de media oscurece es un cambio de
+    // exposicion disfrazado de textura.
+    d *= mix(0.88, 1.12, valueNoise(t * 0.5));
+    return d;
+}
+
+vec3 trace(vec3 ro, vec3 rd, out float detail) {
+    detail = 1.0;
     vec3 radiance = vec3(0.0);
     vec3 throughput = vec3(1.0);
     bool specular = true;   // the camera ray counts as one: it "saw" directly
@@ -646,6 +730,22 @@ vec3 trace(vec3 ro, vec3 rd) {
         }
 
         vec3 p = ro + rd * t;
+
+        // Solo en el primer choque, y solo en lo que no emite ni refleja: una
+        // junta sobre una lampara es una grieta en la lampara, y sobre la
+        // figura que te caza son azulejos sobre el monstruo.
+        if (bounce == 0 && material < 0.5 && dot(emissive, emissive) <= 0.0) {
+            // Cuanto mide un pixel SOBRE ESTA SUPERFICIE: el angulo que
+            // abarca un pixel por lo lejos que esta, dividido por lo de canto
+            // que se vea. Lo segundo no es un adorno — es donde estaban todas
+            // las juntas punteadas que quedaban: un suelo visto casi de perfil
+            // reparte un pixel por medio metro de baldosa, y con el pixel
+            // medido de frente la junta se dibuja mucho mas fina de lo que le
+            // toca. El tope de 0,12 evita que al rozar el plano salga infinito.
+            float grazing = max(abs(dot(n, rd)), 0.12);
+            float px = t * 2.0 * uTanHalfFov / (uResolution.y * grazing);
+            detail = surfaceDetail(p, n, px);
+        }
 
         // Emission counts only when the surface was reached by a straight line
         // of sight or a mirror. After a diffuse bounce the lamps were already
@@ -784,7 +884,8 @@ void main() {
         + uCamRight * (ndc.x * uTanHalfFov * uAspect)
         + uCamUp * (ndc.y * uTanHalfFov));
 
-    vec3 colour = trace(uCamPos, rd);
+    float detail;
+    vec3 colour = trace(uCamPos, rd, detail);
 
 
     // Mode 6: what the pixel cost, as box tests over the whole path — primary
@@ -802,7 +903,7 @@ void main() {
     // the one thing that separates "the tracer is wrong" from "the accumulation
     // is wrong", and those two look identical on screen.
     if (uDebug > 4.5) {
-        gl_FragColor = vec4(colour, 1.0);
+        gl_FragColor = vec4(colour, detail);
         return;
     }
 
@@ -810,7 +911,10 @@ void main() {
     // yet: squashing the range before averaging would bias the result towards
     // whatever the bright samples happened to be.
     vec3 previous = texture2D(uHistory, vUv).rgb;
-    gl_FragColor = vec4(mix(previous, colour, uBlend), 1.0);
+    // El detalle no se promedia: es el mismo en cada muestra del mismo pixel
+    // —la camara no se movio, si se hubiera movido esto se habria reiniciado—
+    // y promediarlo solo le sumaria aritmetica a un numero que no cambia.
+    gl_FragColor = vec4(mix(previous, colour, uBlend), detail);
 }
 `;
 
@@ -885,7 +989,15 @@ vec3 aces(vec3 x) {
 }
 
 void main() {
-    vec3 colour = texture2D(uImage, vUv).rgb * uExposure;
+    vec4 img = texture2D(uImage, vUv);
+    // El alfa trae el detalle de la superficie del primer choque: juntas,
+    // zocalo, manchas. Llega hasta aqui sin pasar por el filtro, asi que esta
+    // nitido aunque el resto de la imagen venga suavizada.
+    //
+    // Se multiplica aqui y no dentro del trazador: ahi dentro oscureceria
+    // tambien la luz que rebota de esta pared a la de al lado, que es una
+    // diferencia que no se ve, a cambio de un detalle que el filtro si borra.
+    vec3 colour = img.rgb * img.a * uExposure;
 
     if (uSparkCount > 0) {
         vec2 ndc = vUv * 2.0 - 1.0;

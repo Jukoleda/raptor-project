@@ -30,6 +30,7 @@ import { clamp } from "../components/math/angles.js";
 import {
     buildWindow, spawnPoint, cellAt, nearestLights, packScene, MATERIAL, CELL, LIT_ROOMS,
     makeFlare, castRay, MAX_FLARES,
+    SWITCH_REACH,
 } from "./world.js";
 import { buildGrid, GRID_CELLS } from "./grid.js";
 import {
@@ -116,6 +117,23 @@ const STYLES = `
         .curtain .touch { display: block; }
         .curtain .go { display: none; }
     }
+    /* El aviso de interacción. Bajo el centro y no encima: ahí es donde se
+       mira cuando te acercás a una pared, y no tapa lo que estás alumbrando. */
+    .hint { position: absolute; left: 50%; bottom: 17%; transform: translateX(-50%);
+        display: none; align-items: center; gap: 8px; padding: 8px 14px;
+        border-radius: 999px; background: rgba(12,16,24,.72);
+        border: 1px solid rgba(255,255,255,.16); color: #e8eefc;
+        font: 500 15px/1 system-ui, sans-serif; letter-spacing: .01em;
+        pointer-events: none; z-index: 4; }
+    .hint.show { display: flex; }
+    .hint b { display: inline-block; min-width: 20px; padding: 3px 6px; border-radius: 5px;
+        background: rgba(255,255,255,.16); font-weight: 700; text-align: center; }
+    /* Con el dedo no hay tecla que apretar: el aviso es el botón. */
+    @media (pointer: coarse) {
+        .hint b { display: none; }
+        .hint.show { pointer-events: auto; padding: 12px 20px; }
+    }
+
     .over { position: absolute; inset: 0; display: none; flex-direction: column; gap: 10px;
         align-items: center; justify-content: center; text-align: center; z-index: 7;
         background: rgba(6, 5, 7, .88); backdrop-filter: blur(3px); }
@@ -210,6 +228,13 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // siguen existiendo en el plano —`room.lit` dice cuáles— pero no se
     // construyen, así que encenderlas es volver a armar la ventana.
     let lamps = false;
+    // Las salas cuya llave ya pulsaste. Es lo único de este edificio que no
+    // sale del hash: todo lo demás se deduce de dónde estás, y esto de lo que
+    // hiciste. Por eso vive aquí y no en el generador, y por eso sobrevive a
+    // que la ventana se reconstruya debajo tuyo.
+    const litRooms = new Set();
+    const GOAL = 6;
+    let won = false;
     let torchOn = true;
     let torchPower = 14;
     // La linterna es un fogonazo: dura lo que la tengas apretada. Soltás y
@@ -288,7 +313,13 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     function rebuildWorld(cell) {
         const started = performance.now();
         world = buildWindow({
-            seed: WORLD_SEED, centre: cell, radius: WINDOW_RADIUS, lamps, extra: flares,
+            seed: WORLD_SEED,
+            centre: cell,
+            radius: WINDOW_RADIUS,
+            // El ajuste «lámparas del techo» sigue mandando sobre todo: es el
+            // modo de mirar el edificio. Con él apagado, manda lo que pulsaste.
+            lamps: lamps ? true : (id) => litRooms.has(id),
+            extra: flares,
         });
         packed = packScene(world.boxes);
         grid = buildGrid(world.boxes, { cells: gridCells });
@@ -597,6 +628,78 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // sabe es de qué color sale un píxel, y dónde cayó un disparo no es una
     // pregunta sobre un píxel. Es el mismo test de rebanadas, en la CPU, sobre
     // las mismas cajas.
+    // Un chasquido seco. Dos milisegundos de ruido y una campana corta: es lo
+    // que suena un interruptor de pared, y es la única recompensa inmediata
+    // que el juego da por hacer lo que hay que hacer.
+    let clack = null;
+    function clickSound() {
+        if (clack) return clack;
+        const ctx = app.audio.context;
+        if (!ctx) return null;
+        const n = Math.floor(ctx.sampleRate * 0.12);
+        clack = ctx.createBuffer(1, n, ctx.sampleRate);
+        const d = clack.getChannelData(0);
+        for (let i = 0; i < n; i++) {
+            const t = i / n;
+            const golpe = (Math.random() * 2 - 1) * Math.exp(-t * 180);
+            const resorte = Math.sin((2 * Math.PI * 1900 * i) / ctx.sampleRate) * Math.exp(-t * 55);
+            d[i] = golpe * 0.9 + resorte * 0.25;
+        }
+        return clack;
+    }
+
+    // La llave que tenés a mano, o null. Tiene que estar cerca Y más o menos
+    // delante: pulsar una que quedó a tu espalda se lee como que el botón hace
+    // magia, y este juego vive de que creas lo que ves.
+    function switchInReach() {
+        if (!world.switches) return null;
+        const f = player.forward;
+        let best = null;
+        let bestD = SWITCH_REACH;
+        for (const sw of world.switches) {
+            if (litRooms.has(sw.id)) continue;
+            const dx = sw.x - player.position.x;
+            const dz = sw.z - player.position.z;
+            const d = Math.hypot(dx, dz);
+            if (d >= bestD) continue;
+            if ((dx * f.x + dz * f.z) / Math.max(d, 1e-4) < 0.25) continue;
+            // Y del lado bueno de la pared: una placa se toca por su cara, no
+            // desde la sala de al lado con el tabique en medio.
+            if (dx * sw.nx + dz * sw.nz > 0) continue;
+            best = sw;
+            bestD = d;
+        }
+        return best;
+    }
+
+    function flipSwitch() {
+        const sw = switchInReach();
+        if (!sw || won || caught) return false;
+        litRooms.add(sw.id);
+        const buf = clickSound();
+        if (buf) {
+            app.audio.play(buf, {
+                volume: 1.3, position: { x: sw.x, y: sw.y, z: sw.z }, refDistance: 2,
+            });
+        }
+        // Y lo oye. Encender una luz es el ruido más grande que podés hacer
+        // acá dentro, y tiene que costarte algo: el juego entero es esa
+        // moneda, y una llave gratis lo dejaría sin cara ni cruz.
+        makeNoise({ x: sw.x, y: sw.y, z: sw.z });
+        rebuildWorld(windowCell);
+        if (litRooms.size >= GOAL) {
+            won = true;
+            hunter.forget();
+            overTitle.textContent = "La planta está encendida";
+            overLine.textContent = `Encendiste ${GOAL} salas en ${survived.toFixed(0)} s. `
+                + `La oíste ${hunter.timesHeard} ${hunter.timesHeard === 1 ? "vez" : "veces"} `
+                + `y lo más cerca que estuvo fue ${nearest.toFixed(1)} m.`;
+            overlay.classList.add("show");
+        }
+        refreshHud();
+        return true;
+    }
+
     function fireFlare() {
         if (!player) return false;
         const eye = {
@@ -681,6 +784,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // --- Overlay ----------------------------------------------------------
     const fpsLabel = el("span", { textContent: "—" });
     const sampleLabel = el("span", { textContent: "0" });
+    const lightsLabel = el("span", { textContent: "0 / 6" });
     const roomLabel = el("span", { textContent: "—" });
     const huntLabel = el("span", { textContent: "—" });
     // La chapa de la cacería no dice dónde está: decir dónde está sería quitar
@@ -690,6 +794,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     ]);
     huntChip.style.display = "none";
     app.addOverlay(el("div", { className: "hud" }, [
+        el("div", { className: "chip" }, [el("small", { textContent: "LUCES" }), lightsLabel]),
         el("div", { className: "chip" }, [el("small", { textContent: "MUESTRAS" }), sampleLabel]),
         el("div", { className: "chip" }, [el("small", { textContent: "FPS" }), fpsLabel]),
         el("div", { className: "chip" }, [el("small", { textContent: "SALA" }), roomLabel]),
@@ -697,6 +802,8 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     ]));
 
     function refreshHud() {
+        lightsLabel.textContent = `${litRooms.size} / ${GOAL}`;
+        reachHint.classList.toggle("show", !won && !caught && switchInReach() !== null);
         huntChip.style.display = hunting ? "" : "none";
         if (hunting) {
             huntLabel.textContent = caught ? "—"
@@ -874,6 +981,24 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
     // El cartel de fin. Reusa la cortina en todo salvo que no explica nada:
     // lo único que querés saber cuando te alcanzan es cuánto aguantaste.
+    // El aviso de que tenés una llave a mano. Sin él, un interruptor pegado a
+    // la pared en una sala a oscuras es un rectángulo más: el jugador tiene
+    // que saber que eso se toca antes de que sirva de nada que esté ahí.
+    const reachHint = el("div", { className: "hint" }, [
+        el("b", { textContent: "E" }),
+        el("span", { textContent: "encender la sala" }),
+    ]);
+    // En el teléfono el propio aviso es el botón. Un cuarto botón en la
+    // esquina estaría ahí siempre para algo que casi nunca se puede hacer, y
+    // además taparía más de la mitad que mira.
+    reachHint.addEventListener("pointerdown", (e) => {
+        if (e.pointerType === "mouse") return;
+        e.preventDefault();
+        e.stopPropagation();
+        flipSwitch();
+    });
+    app.addOverlay(reachHint);
+
     const overTitle = el("h2", { textContent: "Te alcanzó" });
     const overLine = el("div", { className: "line" });
     const overlay = el("div", { className: "over" }, [
@@ -935,7 +1060,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         .on("Tab", () => toggleSettings())
         .on("f", () => app.toggleFullscreen())
         .on("r", () => resetAccumulation())
-        .on("e", () => fireFlare())
+        // E es contextual: con una llave a mano la pulsa, y si no, tira una
+        // bengala. No es ambiguo en la práctica porque el aviso en pantalla
+        // dice cuál de las dos cosas va a pasar — y si de verdad querés una
+        // bengala pegado a un interruptor, el botón derecho sigue tirándola.
+        .on("e", () => { if (!flipSwitch()) fireFlare(); })
         .on("q", () => fireBurst());
 
     // El ratón: izquierdo sostenido es el fogonazo, derecho dispara una
@@ -1445,6 +1574,17 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         get lamps() { return lamps; },
         set lamps(v) { lamps = !!v; rebuildWorld(windowCell); },
         fireFlare,
+        flipSwitch,
+        switchInReach,
+        // `litCount` ya existe más abajo y significa otra cosa —cuántas luces
+        // muestrea el shader—, y una clave repetida en un objeto no es un
+        // error en JavaScript: gana la última, en silencio. Es la segunda vez
+        // que ese choque me manda a buscar un fallo que no existía.
+        get litRoomCount() { return litRooms.size; },
+        get windowCell() { return windowCell; },
+        rebuildWorld,
+        get goal() { return GOAL; },
+        get won() { return won; },
         fireBurst,
         photons,
         clearBurst() { photons.clear(); pickLights(); resetAccumulation(); },

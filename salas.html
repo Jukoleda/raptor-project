@@ -3608,6 +3608,38 @@ const MATERIAL = { DIFFUSE: 0, MIRROR: 1 };
 // Ceilings for the window the renderer holds. Bigger windows mean more of the
 // building is real at once and a longer rebuild when it moves.
 const MAX_BOXES = 384;
+
+// --- Interruptores --------------------------------------------------------
+//
+// Desde el primer dia este archivo dice que con las luces apagadas el edificio
+// conserva todas sus lamparas: «el plano es el mismo plano, solo que nadie las
+// encendio». Eso era un comentario sobre como esta escrito el codigo. Ahora es
+// el juego: cada sala con lampara tiene su llave, y encenderla es lo unico que
+// hay que hacer aqui dentro.
+const SWITCH_HEIGHT = 1.15;     // a la altura de la mano
+const SWITCH_W = 0.075;         // medio ancho de la placa
+const SWITCH_TALL = 0.11;       // media altura
+const SWITCH_OUT = 0.035;       // cuanto sobresale de la pared
+// Un punto luminoso, como el de un interruptor de pasillo. Lo justo para
+// encontrarlo a oscuras sin que alumbre nada: lo que hace falta en un juego
+// cuya unica pregunta es a donde ir.
+const SWITCH_GLOW = [0.10, 0.17, 0.12];
+const SWITCH_GLOW_ON = [0.16, 0.42, 0.20];
+const SWITCH_PLATE = [0.72, 0.74, 0.70];
+// Hasta donde llega el brazo. Generoso a proposito: pelearse con un radio de
+// interaccion no es la clase de dificultad que este juego quiere tener.
+const SWITCH_REACH = 1.9;
+
+// Lo que da una lampara de techo.
+//
+// Estuvo en 7 desde el principio y nunca se noto, porque el modo con todas las
+// lamparas encendidas sube ADEMAS la luz ambiente cinco veces (ver uSky en la
+// demo), y esa era la que iluminaba las fotos que yo daba por buenas. Con el
+// edificio a oscuras y una sola lampara, 7 deja la sala en 0,0009 — el valor
+// del ambiente, o sea nada. Medido desde la misma camara: 7 da 0,0009 y 60 da
+// 0,0060. Encender una sala es el unico premio que este juego reparte, asi que
+// tiene que verse.
+const LAMP_POWER = 34.0;
 const LIT_ROOMS = 7;
 
 const ROOM_COLORS = [
@@ -3782,6 +3814,11 @@ function wallRun(out, { axis, centre, from, to, height, albedo, material, doorwa
 // seed only, so the same window built twice is identical and two overlapping
 // windows agree about everything they share.
 function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lamps = true, extra = [] } = {}) {
+    // `lamps` acepta true, false o una funcion (roomId) => bool. Lo tercero es
+    // lo que deja que la planta se encienda sala por sala sin que este archivo
+    // tenga que recordar nada: quien sabe que llaves se pulsaron es quien
+    // juega, y aqui solo se pregunta.
+    const lampOn = typeof lamps === "function" ? lamps : () => !!lamps;
     const boxes = [];
     const lights = [];
     const rooms = new Map();
@@ -3878,13 +3915,14 @@ function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lamps = tr
     // `room.lit` still says which rooms have one — but none of them is built.
     // The plan is the same plan; it is just that nobody turned the lights on.
     const roomList = [...rooms.values()];
+    const switches = [];
     for (const info of roomList) {
         const widest = info.anchor.cell;
 
-        if (info.lit && lamps) {
+        if (info.lit && lampOn(info.id)) {
             const w = Math.min(2.2, Math.max(0.9, info.anchor.width * 0.18));
             const d = Math.min(2.2, Math.max(0.9, info.anchor.depth * 0.18));
-            const power = 7.0;
+            const power = LAMP_POWER;
             const panel = {
                 min: { x: info.anchor.x - w, y: info.height - 0.12, z: info.anchor.z - d },
                 max: { x: info.anchor.x + w, y: info.height - 0.02, z: info.anchor.z + d },
@@ -3895,6 +3933,61 @@ function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lamps = tr
             };
             lights.push(panel);
             info.light = panel;
+        }
+
+        // La llave de la luz. Va pegada a una pared DE VERDAD: en una sala
+        // fusionada tres de los cuatro lados de una celda pueden no tener
+        // pared ninguna, y una placa flotando en mitad del aire no se lee
+        // como un interruptor. Se prueban los cuatro lados desde uno elegido
+        // por el hash, y se queda el primero que dé a otra sala.
+        if (info.lit) {
+            const sx0 = colEdge(widest.c, seed);
+            const sx1 = colEdge(widest.c + 1, seed);
+            const sz0 = rowEdge(widest.r, seed);
+            const sz1 = rowEdge(widest.r + 1, seed);
+            // A un cuarto de la pared y no en medio: en medio está la puerta.
+            const lados = [
+                { nx: 1, nz: 0, e: sx0, a: sz0 + (sz1 - sz0) * 0.27, c: widest.c - 1, r: widest.r },
+                { nx: -1, nz: 0, e: sx1, a: sz0 + (sz1 - sz0) * 0.73, c: widest.c + 1, r: widest.r },
+                { nx: 0, nz: 1, e: sz0, a: sx0 + (sx1 - sx0) * 0.73, c: widest.c, r: widest.r - 1 },
+                { nx: 0, nz: -1, e: sz1, a: sx0 + (sx1 - sx0) * 0.27, c: widest.c, r: widest.r + 1 },
+            ];
+            const desde = Math.floor(hash(widest.c, widest.r, 71, seed) * 4) % 4;
+            for (let k = 0; k < 4; k++) {
+                const lado = lados[(desde + k) % 4];
+                if (roomIdOf(lado.c, lado.r, seed) === info.id) continue;   // ahí no hay pared
+                const encendida = lampOn(info.id);
+                // La cara interior de la pared, y la placa saliendo de ella.
+                const cara = lado.e + (lado.nx + lado.nz) * (WALL / 2);
+                const fuera = cara + (lado.nx + lado.nz) * SWITCH_OUT;
+                const ejeMin = Math.min(cara, fuera);
+                const ejeMax = Math.max(cara, fuera);
+                const min = lado.nx !== 0
+                    ? { x: ejeMin, y: SWITCH_HEIGHT - SWITCH_TALL, z: lado.a - SWITCH_W }
+                    : { x: lado.a - SWITCH_W, y: SWITCH_HEIGHT - SWITCH_TALL, z: ejeMin };
+                const max = lado.nx !== 0
+                    ? { x: ejeMax, y: SWITCH_HEIGHT + SWITCH_TALL, z: lado.a + SWITCH_W }
+                    : { x: lado.a + SWITCH_W, y: SWITCH_HEIGHT + SWITCH_TALL, z: ejeMax };
+                boxes.push(box(min, max, {
+                    albedo: SWITCH_PLATE,
+                    emissive: encendida ? SWITCH_GLOW_ON : SWITCH_GLOW,
+                    passable: true,
+                }));
+                switches.push({
+                    id: info.id,
+                    on: encendida,
+                    // Hacia dónde mira la placa, que es el lado por el que se
+                    // la puede tocar. Sin esto, «acercarse a la llave» incluye
+                    // acercarse por detrás de la pared.
+                    nx: lado.nx,
+                    nz: lado.nz,
+                    // El punto al que hay que acercarse: la cara de fuera.
+                    x: lado.nx !== 0 ? fuera : lado.a,
+                    y: SWITCH_HEIGHT,
+                    z: lado.nz !== 0 ? fuera : lado.a,
+                });
+                break;
+            }
         }
 
         if (info.prop > 0.55) {
@@ -3958,6 +4051,10 @@ function buildWindow({ seed = 1, centre = { c: 0, r: 0 }, radius = 3, lamps = tr
         // Every lamp in the window. The renderer picks the nearest few to the
         // player each frame; see `nearestLights`.
         lights,
+        // Las llaves que hay en esta ventana, con la sala de cada una. Quien
+        // juega lleva la cuenta de cuáles pulsó; aquí sólo están las que se
+        // ven desde donde está parado.
+        switches,
         rooms: roomList,
         centre,
         radius,
@@ -4870,7 +4967,91 @@ vec3 sampleLights(vec3 p, vec3 n, vec3 torchPos, vec3 torchDir, bool clearLine) 
 
 // --- The path -------------------------------------------------------------
 
-vec3 trace(vec3 ro, vec3 rd) {
+// --- Detalle de superficie ---
+//
+// Una pared pintada de un color plano se lee como una caja de ese color, no
+// como una pared. Lo que la vuelve pared es lo pequeno: la junta entre dos
+// paneles, el zocalo, la mancha de humedad.
+//
+// Nada de esto es una textura cargada. Son cajas alineadas a los ejes, asi que
+// las dos coordenadas de la cara SON dos de las coordenadas del mundo, y el
+// patron sale de ellas con unas pocas cuentas. Un edificio infinito no puede
+// permitirse un atlas; esto no ocupa un solo byte y vale para cualquier sala
+// que el hash invente manana.
+//
+// Y se aplica DESPUES de quitar el ruido, no dentro del trazador. El filtro se
+// guia por normales y profundidad: delante de una pared lisa todos los pixeles
+// son el mismo pixel para el, asi que repartiria las juntas por la pared entera
+// hasta dejarlas en un gris. El detalle no tiene ruido que quitar — es una
+// formula, no una muestra — asi que no pasa por el filtro. Es la misma razon
+// por la que el halo de una chispa se dibuja al final.
+float hash21(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+}
+
+float valueNoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+// 0 justo en la junta, 1 lejos de ella. En metros, para que una junta mida lo
+// mismo en una sala de cuatro metros que en una de dieciseis.
+//
+// px es cuanto mide un pixel sobre esta superficie, en metros. Sin el, una
+// junta de dos centimetros vista desde diez metros es mas fina que un pixel y
+// sale PUNTEADA: cada pixel cae a un lado o al otro de la linea segun el azar
+// del encuadre. Es el aliasing de siempre, y la cura es la de siempre: la
+// junta nunca se dibuja mas fina que un pixel, y cuando el patron entero ya no
+// cabe en varios pixeles se desvanece en vez de centellear. Un mipmap hace
+// esto mismo; aqui no hay textura que mipmapear, asi que se hace a mano.
+float joint(float x, float period, float width, float px) {
+    float w = max(width, px * 1.2);
+    float f = fract(x / period);
+    float d = min(f, 1.0 - f) * period;
+    float line = smoothstep(0.0, w, d);
+    float fade = smoothstep(1.5 * px, 5.0 * px, period);
+    return mix(1.0, line, fade);
+}
+
+float surfaceDetail(vec3 p, vec3 n, float px) {
+    // El techo no lleva nada, y eso no es pereza: ahi viven los paneles de luz,
+    // y una junta cruzando una lampara se lee como una grieta en la lampara.
+    if (n.y < -0.5) return 1.0;
+
+    if (n.y > 0.5) {
+        // Suelo: baldosa grande y algo de roce.
+        float g = min(joint(p.x, 1.6, 0.03, px), joint(p.z, 1.6, 0.03, px));
+        float d = mix(0.55, 1.0, g);
+        return d * mix(0.94, 1.06, valueNoise(p.xz * 1.1));
+    }
+
+    // Pared. Las dos coordenadas de la cara, segun a que eje mira.
+    vec2 t = abs(n.x) > 0.5 ? p.zy : p.xy;
+
+    // El zocalo. Treinta centimetros de algo mas oscuro al pie de la pared es
+    // la pista mas barata que hay de que esto es una habitacion y no una caja:
+    // dice donde esta el suelo aunque no lo veas.
+    float d = mix(0.52, 1.0, smoothstep(0.28, 0.32, p.y));
+
+    // Paneles de 1,2 m.
+    float g = min(joint(t.x, 1.2, 0.022, px), joint(t.y, 1.2, 0.022, px));
+    d *= mix(0.72, 1.0, g);
+
+    // Y manchas grandes: la pintura de un edificio que nadie cuida no es plana.
+    // Centradas en 1: un detalle que de media oscurece es un cambio de
+    // exposicion disfrazado de textura.
+    d *= mix(0.88, 1.12, valueNoise(t * 0.5));
+    return d;
+}
+
+vec3 trace(vec3 ro, vec3 rd, out float detail) {
+    detail = 1.0;
     vec3 radiance = vec3(0.0);
     vec3 throughput = vec3(1.0);
     bool specular = true;   // the camera ray counts as one: it "saw" directly
@@ -4903,6 +5084,22 @@ vec3 trace(vec3 ro, vec3 rd) {
         }
 
         vec3 p = ro + rd * t;
+
+        // Solo en el primer choque, y solo en lo que no emite ni refleja: una
+        // junta sobre una lampara es una grieta en la lampara, y sobre la
+        // figura que te caza son azulejos sobre el monstruo.
+        if (bounce == 0 && material < 0.5 && dot(emissive, emissive) <= 0.0) {
+            // Cuanto mide un pixel SOBRE ESTA SUPERFICIE: el angulo que
+            // abarca un pixel por lo lejos que esta, dividido por lo de canto
+            // que se vea. Lo segundo no es un adorno — es donde estaban todas
+            // las juntas punteadas que quedaban: un suelo visto casi de perfil
+            // reparte un pixel por medio metro de baldosa, y con el pixel
+            // medido de frente la junta se dibuja mucho mas fina de lo que le
+            // toca. El tope de 0,12 evita que al rozar el plano salga infinito.
+            float grazing = max(abs(dot(n, rd)), 0.12);
+            float px = t * 2.0 * uTanHalfFov / (uResolution.y * grazing);
+            detail = surfaceDetail(p, n, px);
+        }
 
         // Emission counts only when the surface was reached by a straight line
         // of sight or a mirror. After a diffuse bounce the lamps were already
@@ -5041,7 +5238,8 @@ void main() {
         + uCamRight * (ndc.x * uTanHalfFov * uAspect)
         + uCamUp * (ndc.y * uTanHalfFov));
 
-    vec3 colour = trace(uCamPos, rd);
+    float detail;
+    vec3 colour = trace(uCamPos, rd, detail);
 
 
     // Mode 6: what the pixel cost, as box tests over the whole path — primary
@@ -5059,7 +5257,7 @@ void main() {
     // the one thing that separates "the tracer is wrong" from "the accumulation
     // is wrong", and those two look identical on screen.
     if (uDebug > 4.5) {
-        gl_FragColor = vec4(colour, 1.0);
+        gl_FragColor = vec4(colour, detail);
         return;
     }
 
@@ -5067,7 +5265,10 @@ void main() {
     // yet: squashing the range before averaging would bias the result towards
     // whatever the bright samples happened to be.
     vec3 previous = texture2D(uHistory, vUv).rgb;
-    gl_FragColor = vec4(mix(previous, colour, uBlend), 1.0);
+    // El detalle no se promedia: es el mismo en cada muestra del mismo pixel
+    // —la camara no se movio, si se hubiera movido esto se habria reiniciado—
+    // y promediarlo solo le sumaria aritmetica a un numero que no cambia.
+    gl_FragColor = vec4(mix(previous, colour, uBlend), detail);
 }
 `;
 
@@ -5142,7 +5343,15 @@ vec3 aces(vec3 x) {
 }
 
 void main() {
-    vec3 colour = texture2D(uImage, vUv).rgb * uExposure;
+    vec4 img = texture2D(uImage, vUv);
+    // El alfa trae el detalle de la superficie del primer choque: juntas,
+    // zocalo, manchas. Llega hasta aqui sin pasar por el filtro, asi que esta
+    // nitido aunque el resto de la imagen venga suavizada.
+    //
+    // Se multiplica aqui y no dentro del trazador: ahi dentro oscureceria
+    // tambien la luz que rebota de esta pared a la de al lado, que es una
+    // diferencia que no se ve, a cambio de un detalle que el filtro si borra.
+    vec3 colour = img.rgb * img.a * uExposure;
 
     if (uSparkCount > 0) {
         vec2 ndc = vUv * 2.0 - 1.0;
@@ -5226,7 +5435,7 @@ void main() {
     // Nothing was hit here: this is the void past the window's edge, and it has
     // no normal to compare against. Leave it exactly as it is.
     if (guide.a < 0.0 || uStrength <= 0.0) {
-        gl_FragColor = vec4(centre, 1.0);
+        gl_FragColor = vec4(centre, texture2D(uImage, vUv).a);
         return;
     }
 
@@ -5279,7 +5488,10 @@ void main() {
     }
 
     vec3 filtered = weightSum > 1.0e-5 ? sum / weightSum : centre;
-    gl_FragColor = vec4(mix(centre, filtered, uStrength), 1.0);
+    // El alfa pasa SIN filtrar: lleva el detalle de la superficie, que es una
+    // formula y no una muestra. Filtrarlo seria repartir las juntas por la
+    // pared entera, que es justo lo que este canal existe para evitar.
+    gl_FragColor = vec4(mix(centre, filtered, uStrength), texture2D(uImage, vUv).a);
 }
 `;
 
@@ -6079,6 +6291,23 @@ const STYLES = `
         .curtain .touch { display: block; }
         .curtain .go { display: none; }
     }
+    /* El aviso de interacción. Bajo el centro y no encima: ahí es donde se
+       mira cuando te acercás a una pared, y no tapa lo que estás alumbrando. */
+    .hint { position: absolute; left: 50%; bottom: 17%; transform: translateX(-50%);
+        display: none; align-items: center; gap: 8px; padding: 8px 14px;
+        border-radius: 999px; background: rgba(12,16,24,.72);
+        border: 1px solid rgba(255,255,255,.16); color: #e8eefc;
+        font: 500 15px/1 system-ui, sans-serif; letter-spacing: .01em;
+        pointer-events: none; z-index: 4; }
+    .hint.show { display: flex; }
+    .hint b { display: inline-block; min-width: 20px; padding: 3px 6px; border-radius: 5px;
+        background: rgba(255,255,255,.16); font-weight: 700; text-align: center; }
+    /* Con el dedo no hay tecla que apretar: el aviso es el botón. */
+    @media (pointer: coarse) {
+        .hint b { display: none; }
+        .hint.show { pointer-events: auto; padding: 12px 20px; }
+    }
+
     .over { position: absolute; inset: 0; display: none; flex-direction: column; gap: 10px;
         align-items: center; justify-content: center; text-align: center; z-index: 7;
         background: rgba(6, 5, 7, .88); backdrop-filter: blur(3px); }
@@ -6173,6 +6402,13 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // siguen existiendo en el plano —`room.lit` dice cuáles— pero no se
     // construyen, así que encenderlas es volver a armar la ventana.
     let lamps = false;
+    // Las salas cuya llave ya pulsaste. Es lo único de este edificio que no
+    // sale del hash: todo lo demás se deduce de dónde estás, y esto de lo que
+    // hiciste. Por eso vive aquí y no en el generador, y por eso sobrevive a
+    // que la ventana se reconstruya debajo tuyo.
+    const litRooms = new Set();
+    const GOAL = 6;
+    let won = false;
     let torchOn = true;
     let torchPower = 14;
     // La linterna es un fogonazo: dura lo que la tengas apretada. Soltás y
@@ -6251,7 +6487,13 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     function rebuildWorld(cell) {
         const started = performance.now();
         world = buildWindow({
-            seed: WORLD_SEED, centre: cell, radius: WINDOW_RADIUS, lamps, extra: flares,
+            seed: WORLD_SEED,
+            centre: cell,
+            radius: WINDOW_RADIUS,
+            // El ajuste «lámparas del techo» sigue mandando sobre todo: es el
+            // modo de mirar el edificio. Con él apagado, manda lo que pulsaste.
+            lamps: lamps ? true : (id) => litRooms.has(id),
+            extra: flares,
         });
         packed = packScene(world.boxes);
         grid = buildGrid(world.boxes, { cells: gridCells });
@@ -6560,6 +6802,78 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // sabe es de qué color sale un píxel, y dónde cayó un disparo no es una
     // pregunta sobre un píxel. Es el mismo test de rebanadas, en la CPU, sobre
     // las mismas cajas.
+    // Un chasquido seco. Dos milisegundos de ruido y una campana corta: es lo
+    // que suena un interruptor de pared, y es la única recompensa inmediata
+    // que el juego da por hacer lo que hay que hacer.
+    let clack = null;
+    function clickSound() {
+        if (clack) return clack;
+        const ctx = app.audio.context;
+        if (!ctx) return null;
+        const n = Math.floor(ctx.sampleRate * 0.12);
+        clack = ctx.createBuffer(1, n, ctx.sampleRate);
+        const d = clack.getChannelData(0);
+        for (let i = 0; i < n; i++) {
+            const t = i / n;
+            const golpe = (Math.random() * 2 - 1) * Math.exp(-t * 180);
+            const resorte = Math.sin((2 * Math.PI * 1900 * i) / ctx.sampleRate) * Math.exp(-t * 55);
+            d[i] = golpe * 0.9 + resorte * 0.25;
+        }
+        return clack;
+    }
+
+    // La llave que tenés a mano, o null. Tiene que estar cerca Y más o menos
+    // delante: pulsar una que quedó a tu espalda se lee como que el botón hace
+    // magia, y este juego vive de que creas lo que ves.
+    function switchInReach() {
+        if (!world.switches) return null;
+        const f = player.forward;
+        let best = null;
+        let bestD = SWITCH_REACH;
+        for (const sw of world.switches) {
+            if (litRooms.has(sw.id)) continue;
+            const dx = sw.x - player.position.x;
+            const dz = sw.z - player.position.z;
+            const d = Math.hypot(dx, dz);
+            if (d >= bestD) continue;
+            if ((dx * f.x + dz * f.z) / Math.max(d, 1e-4) < 0.25) continue;
+            // Y del lado bueno de la pared: una placa se toca por su cara, no
+            // desde la sala de al lado con el tabique en medio.
+            if (dx * sw.nx + dz * sw.nz > 0) continue;
+            best = sw;
+            bestD = d;
+        }
+        return best;
+    }
+
+    function flipSwitch() {
+        const sw = switchInReach();
+        if (!sw || won || caught) return false;
+        litRooms.add(sw.id);
+        const buf = clickSound();
+        if (buf) {
+            app.audio.play(buf, {
+                volume: 1.3, position: { x: sw.x, y: sw.y, z: sw.z }, refDistance: 2,
+            });
+        }
+        // Y lo oye. Encender una luz es el ruido más grande que podés hacer
+        // acá dentro, y tiene que costarte algo: el juego entero es esa
+        // moneda, y una llave gratis lo dejaría sin cara ni cruz.
+        makeNoise({ x: sw.x, y: sw.y, z: sw.z });
+        rebuildWorld(windowCell);
+        if (litRooms.size >= GOAL) {
+            won = true;
+            hunter.forget();
+            overTitle.textContent = "La planta está encendida";
+            overLine.textContent = `Encendiste ${GOAL} salas en ${survived.toFixed(0)} s. `
+                + `La oíste ${hunter.timesHeard} ${hunter.timesHeard === 1 ? "vez" : "veces"} `
+                + `y lo más cerca que estuvo fue ${nearest.toFixed(1)} m.`;
+            overlay.classList.add("show");
+        }
+        refreshHud();
+        return true;
+    }
+
     function fireFlare() {
         if (!player) return false;
         const eye = {
@@ -6644,6 +6958,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     // --- Overlay ----------------------------------------------------------
     const fpsLabel = el("span", { textContent: "—" });
     const sampleLabel = el("span", { textContent: "0" });
+    const lightsLabel = el("span", { textContent: "0 / 6" });
     const roomLabel = el("span", { textContent: "—" });
     const huntLabel = el("span", { textContent: "—" });
     // La chapa de la cacería no dice dónde está: decir dónde está sería quitar
@@ -6653,6 +6968,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     ]);
     huntChip.style.display = "none";
     app.addOverlay(el("div", { className: "hud" }, [
+        el("div", { className: "chip" }, [el("small", { textContent: "LUCES" }), lightsLabel]),
         el("div", { className: "chip" }, [el("small", { textContent: "MUESTRAS" }), sampleLabel]),
         el("div", { className: "chip" }, [el("small", { textContent: "FPS" }), fpsLabel]),
         el("div", { className: "chip" }, [el("small", { textContent: "SALA" }), roomLabel]),
@@ -6660,6 +6976,8 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     ]));
 
     function refreshHud() {
+        lightsLabel.textContent = `${litRooms.size} / ${GOAL}`;
+        reachHint.classList.toggle("show", !won && !caught && switchInReach() !== null);
         huntChip.style.display = hunting ? "" : "none";
         if (hunting) {
             huntLabel.textContent = caught ? "—"
@@ -6837,6 +7155,24 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
     // El cartel de fin. Reusa la cortina en todo salvo que no explica nada:
     // lo único que querés saber cuando te alcanzan es cuánto aguantaste.
+    // El aviso de que tenés una llave a mano. Sin él, un interruptor pegado a
+    // la pared en una sala a oscuras es un rectángulo más: el jugador tiene
+    // que saber que eso se toca antes de que sirva de nada que esté ahí.
+    const reachHint = el("div", { className: "hint" }, [
+        el("b", { textContent: "E" }),
+        el("span", { textContent: "encender la sala" }),
+    ]);
+    // En el teléfono el propio aviso es el botón. Un cuarto botón en la
+    // esquina estaría ahí siempre para algo que casi nunca se puede hacer, y
+    // además taparía más de la mitad que mira.
+    reachHint.addEventListener("pointerdown", (e) => {
+        if (e.pointerType === "mouse") return;
+        e.preventDefault();
+        e.stopPropagation();
+        flipSwitch();
+    });
+    app.addOverlay(reachHint);
+
     const overTitle = el("h2", { textContent: "Te alcanzó" });
     const overLine = el("div", { className: "line" });
     const overlay = el("div", { className: "over" }, [
@@ -6898,7 +7234,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         .on("Tab", () => toggleSettings())
         .on("f", () => app.toggleFullscreen())
         .on("r", () => resetAccumulation())
-        .on("e", () => fireFlare())
+        // E es contextual: con una llave a mano la pulsa, y si no, tira una
+        // bengala. No es ambiguo en la práctica porque el aviso en pantalla
+        // dice cuál de las dos cosas va a pasar — y si de verdad querés una
+        // bengala pegado a un interruptor, el botón derecho sigue tirándola.
+        .on("e", () => { if (!flipSwitch()) fireFlare(); })
         .on("q", () => fireBurst());
 
     // El ratón: izquierdo sostenido es el fogonazo, derecho dispara una
@@ -7408,6 +7748,17 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         get lamps() { return lamps; },
         set lamps(v) { lamps = !!v; rebuildWorld(windowCell); },
         fireFlare,
+        flipSwitch,
+        switchInReach,
+        // `litCount` ya existe más abajo y significa otra cosa —cuántas luces
+        // muestrea el shader—, y una clave repetida en un objeto no es un
+        // error en JavaScript: gana la última, en silencio. Es la segunda vez
+        // que ese choque me manda a buscar un fallo que no existía.
+        get litRoomCount() { return litRooms.size; },
+        get windowCell() { return windowCell; },
+        rebuildWorld,
+        get goal() { return GOAL; },
+        get won() { return won; },
         fireBurst,
         photons,
         clearBurst() { photons.clear(); pickLights(); resetAccumulation(); },
