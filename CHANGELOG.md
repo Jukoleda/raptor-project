@@ -4,6 +4,56 @@ Todos los cambios notables de este proyecto se documentan en este archivo.
 
 El formato está basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/).
 
+## [0.24.0] - 2026-12-30
+
+### Cambiado
+- **Moverse baja la resolución, no los rebotes.** Hasta ahora era al revés: dos
+  rebotes en movimiento y tres quieto. Suena razonable —la imagen se tira al
+  fotograma siguiente igual— y es el peor de los dos cambios posibles.
+
+  Medido a la misma fluidez, contra una referencia convergida de cuatro rebotes
+  a 600p:
+
+  | configuración | error |
+  |---|---|
+  | 1 rebote a 480p | 0,0889 |
+  | 2 rebotes a 360p | 0,0415 |
+  | **3 rebotes a 288p** | **0,0160** |
+  | 4 rebotes a 288p | 0,0135 |
+
+  Tres rebotes a menos resolución está **2,6× más cerca de la verdad** que dos
+  a más resolución, pagando lo mismo. Y el orden no cambia con el tiempo: sale
+  igual con cinco muestras que con noventa.
+
+  La razón es que los dos errores son de distinta especie. Lo que falta por
+  cortar rebotes es **sesgo**: luz que nunca llega, que no se va con más
+  muestras y que deja negro lo que debería estar iluminado. Lo que falta por
+  bajar resolución es **detalle**, y el ojo lo perdona — sobre todo en
+  movimiento, que es justo cuando se baja.
+
+  Resultado medido andando, a 480p fijos y tres rebotes: **2,04× más fluido que
+  antes, y con un rebote más**. Quieto no cambia nada.
+
+  La resolución vuelve 0,3 s después de parar. Se cambia en la transición y no
+  cada fotograma: son cinco texturas que reasignar, y hacerlo al empezar a
+  andar cuesta un fotograma en el único momento en que nadie lo mira.
+- La resolución automática **no mide mientras te movés**. Con la resolución ya
+  bajada a mano los fotogramas suben solos, y dejársela leer sería enseñarle
+  que el nivel alto va fluido, subirlo, y descubrir al parar que no.
+
+### Arreglado
+- La página arrancaba **dos escalones por debajo** de la resolución pedida
+  durante los primeros 0,3 s, porque el contador de quietud empezaba en cero y
+  no en «lleva un rato quieto», que es la verdad al abrir.
+- Dos pruebas que comparan dos configuraciones (**la ruleta rusa** y **una
+  lámpara por importancia contra cuatro**) tomaban la primera lectura nada más
+  montar la escena y la comparaban con la segunda: arranque en frío contra
+  régimen. Medido, repetir la MISMA lectura dos veces difiere un 0,01 %, pero la
+  primera tras montar la escena se desvía hasta un 3 %. Con una lectura de
+  calentamiento descartada, la ruleta pasa de un 6,07 % de diferencia a un
+  **0,03 %** y la importancia de un 2,47 % a un **0,05 %**: los dos estimadores
+  estaban bien desde el principio, lo que estaba mal era la comparación.
+
 ## [0.23.0] - 2026-12-30
 
 ### Arreglado
