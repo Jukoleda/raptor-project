@@ -1786,6 +1786,35 @@ repartida la del último rebote, no donde habría ido. En un interior difuso se
 nota poco; en una sala con un espejo enorme o una fuente muy direccional se
 notaría.
 
+### Lo que el filtro tiene que dejar en pie
+
+Un quitarruidos guiado decide a qué píxeles vecinos hacer caso comparando su
+color, y la constante que gobierna eso tiene que **cambiar con las muestras**,
+porque mide cosas distintas en cada extremo: con una muestra, la diferencia de
+color entre dos vecinos ES ruido, y respetarla es proteger bordes que no
+existen; con sesenta es relieve de la pared, y pasarle por encima lo aplana.
+
+Era `1,6 + 8/(n+1)`, que acierta el primer caso y falla el segundo. Medido contra
+una imagen convergida, el valor que menos error da:
+
+| muestras | conviene | antes daba | ahora da |
+|---|---|---|---|
+| 1-2 | ≥ 5,6 | 5,6 | 5,6 |
+| 8 | ~0,5 | 2,49 | 0,60 |
+| 24 | ~0,35 | 1,92 | 0,37 |
+| 60 | ~0,35 | 1,73 | 0,35 |
+
+Eso no es una recta en `1/(n+1)`: acertar en 8 deja el de 1 muestra cinco veces
+demasiado firme. El término cae con el **cuadrado**: `0,34 + 21/(n+1)²`. Con
+esto la textura real de una pared que sobrevive al filtro pasa del 22 % al 48 %
+a nueve muestras, y del 69 % al 82 % a sesenta, con **menos** error en los dos
+casos — y exactamente lo mismo mientras caminás, que es donde el filtro flojo
+hace falta.
+
+El caso de 1-2 muestras no es una curiosidad: es el estado en que está la imagen
+mientras andás, porque el contador vuelve a cero cada fotograma que la cámara se
+mueve.
+
 ### Qué recortar cuando no llega: resolución, nunca rebotes
 
 Cuando el fotograma no entra en el presupuesto hay dos cosas que soltar, y no

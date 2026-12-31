@@ -4,6 +4,61 @@ Todos los cambios notables de este proyecto se documentan en este archivo.
 
 El formato está basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/).
 
+## [0.25.0] - 2026-12-31
+
+### Cambiado
+- **El quitarruidos conserva la textura de las paredes.** El deslizador ya
+  estaba al 100 % por defecto, así que no había nada que subir; lo que había
+  era un ajuste mal puesto detrás.
+
+  El filtro decide a qué píxeles vecinos hacer caso comparando su color, y la
+  constante que gobierna eso tiene que ser floja cuando hay ruido y firme cuando
+  no: con una muestra, la diferencia de color entre dos vecinos ES ruido, y
+  respetarla es proteger bordes que no existen; con sesenta es relieve de la
+  pared, y pasarle por encima lo aplana.
+
+  Era `1,6 + 8/(n+1)`, y eso acierta el primer caso y falla el segundo: el suelo
+  quedaba cinco veces más alto de la cuenta. Medido contra una imagen convergida,
+  el valor que menos error da:
+
+  | muestras | conviene | antes daba | ahora da |
+  |---|---|---|---|
+  | 1-2 | ≥ 5,6 | 5,6 | 5,6 |
+  | 8 | ~0,5 | 2,49 | 0,60 |
+  | 24 | ~0,35 | 1,92 | 0,37 |
+  | 60 | ~0,35 | 1,73 | 0,35 |
+
+  No es una recta en `1/(n+1)`: acertar en 8 deja el de 1 muestra cinco veces
+  demasiado firme. Ahora el término cae con el **cuadrado**:
+  `0,34 + 21/(n+1)²`.
+
+  Resultado, contra una referencia sin filtrar de 160 muestras:
+
+  | muestras | error antes → ahora | textura real conservada |
+  |---|---|---|
+  | 2 (caminando) | 0,0274 → 0,0274 | 26 % → 26 % |
+  | 9 | 0,0245 → **0,0190** | 22 % → **48 %** |
+  | 25 | 0,0218 → **0,0183** | 32 % → **62 %** |
+  | 60 | 0,0189 → **0,0175** | 69 % → **82 %** |
+
+  Igual mientras caminás y mejor en todo lo demás, en las dos métricas a la vez.
+  No había que elegir entre limpio y nítido: el filtro estaba pasando por encima
+  de bordes de verdad, y eso también es error.
+
+### Arreglado
+- La prueba de que el filtro quita ruido medía con `smoothing = 0` para sostener
+  la imagen en una muestra, y eso **no es ningún estado del juego**: el contador
+  de muestras sigue subiendo, así que medía la fuerza de filtro de nueve
+  muestras aplicada a una imagen de una — cuatro veces más firme de lo que sale
+  al caminar de verdad. Ahora mide el primer fotograma tras un reinicio, que es
+  el estado real, y la relación pasa de un 1,5× a un **40,6×**.
+- Nueva comprobación: el filtro conserva la textura **dentro** de una misma
+  pared, y no sólo los saltos entre caras distintas. Sin ella, aplanar el
+  relieve no hacía fallar nada: la prueba de bordes sólo mira entre superficies,
+  y la de quitar ruido premia precisamente aplanar.
+- Un comentario que había quedado huérfano sobre `get tail()`, describiendo algo
+  que ya no estaba ahí.
+
 ## [0.24.0] - 2026-12-30
 
 ### Cambiado
