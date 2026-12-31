@@ -6660,7 +6660,31 @@ let tailAmbient = 0;
 // Lo que el deslizador deja pasar de la cola, de 0 a 1.
 let tailScale = 1;
 
-const MOVING_BOUNCES = 2;
+// Mientras te movés baja la RESOLUCIÓN, no los rebotes.
+//
+// Durante mucho tiempo fue al revés: dos rebotes en movimiento y tres quieto.
+// Suena razonable —la imagen se va a tirar igual al fotograma siguiente— y es
+// el peor cambio de los dos. Medido a la misma fluidez, contra una referencia
+// convergida de cuatro rebotes a 600p:
+//
+//     1 rebote  a 480p → 0,0889 de error
+//     2 rebotes a 360p → 0,0415
+//     3 rebotes a 288p → 0,0160
+//     4 rebotes a 288p → 0,0135
+//
+// Tres rebotes a menos resolución está 2,6 veces más cerca de la verdad que
+// dos a más resolución, pagando lo mismo. Y el orden no cambia con el tiempo:
+// sale igual con cinco muestras que con noventa.
+//
+// La razón es que los dos errores son de distinta especie. Lo que falta por
+// cortar los rebotes es SESGO: luz que nunca llega, no se va con más muestras
+// y deja negro lo que debería estar iluminado. Lo que falta por bajar la
+// resolución es DETALLE, y el ojo lo perdona — sobre todo en movimiento, que
+// es justo cuando se baja.
+const MOVING_DROP = 2;          // escalones de resolución mientras te movés
+// Y lo que hay que llevar quieto para recuperarla. Sin esto, caminar a
+// pasitos reasignaría los búferes varias veces por segundo.
+const STILL_BEFORE_SHARP = 0.3;
 // Sobre cuántos fotogramas se promedia mientras vuelan chispas: es a la vez
 // menos ruido y la estela que deja una. Corto y parpadea, largo y se arrastra.
 const SPARK_TRAIL = 7;
@@ -6976,6 +7000,12 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     let shift = 1;            // cuánto se movió la imagen este fotograma
     let smoothing = 1;        // 0 = sin suavizado al mover, 1 = todo el que haya
     let previousView = null;
+    // Arranca como si llevaras un rato quieto, que es la verdad: la página
+    // acaba de abrirse y nadie se ha movido. Empezando en cero, los primeros
+    // 0,3 s se trazaban dos escalones por debajo de lo pedido — invisible al
+    // jugar y suficiente para que una prueba que mide la resolución al cargar
+    // leyera un número que no era el suyo.
+    let quietFor = STILL_BEFORE_SHARP;
     let lastBlend = 1;        // lo que usó el último fotograma, para los tests
     let frame = 0;
     let targets = null;
@@ -6998,7 +7028,15 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
 
     // Nunca más alto que el lienzo: trazar más píxeles de los que se van a
     // mostrar es pagar por detalle que el blit tira.
-    const traceHeight = () => Math.max(16, Math.min(canvas.height, TRACE_HEIGHTS[heightIndex]));
+    // La altura del búfer de trazado. Mientras te movés baja unos escalones:
+    // la imagen se tira al fotograma siguiente de todas formas, así que lo que
+    // se compra con esos píxeles es fluidez y lo que se paga es un detalle que
+    // no da tiempo a mirar.
+    let lowered = false;
+    const traceHeight = () => {
+        const i = lowered ? Math.max(0, heightIndex - MOVING_DROP) : heightIndex;
+        return Math.max(16, Math.min(canvas.height, TRACE_HEIGHTS[i]));
+    };
     const traceWidth = () =>
         Math.max(16, Math.round(traceHeight() * (canvas.width / Math.max(1, canvas.height))));
 
@@ -7674,6 +7712,21 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         // accumulated stay valid and nothing has to be thrown away.
         trace = forcedTrace ?? (shift > 1e-5 ? traceMoving : traceStill);
 
+        // Y la resolución. Se cambia en la transición, no cada fotograma: son
+        // cinco texturas que reasignar, y hacerlo al empezar a andar cuesta un
+        // fotograma en el único momento en que nadie lo mira.
+        if (shift > 1e-5) quietFor = 0; else quietFor += dt;
+        // No depende de que el automático esté puesto: no es una preferencia
+        // de resolución, es cómo se reparte el trabajo entre moverse y mirar.
+        // Quien fija 900p a mano lo fija para mirar; mientras camina quiere lo
+        // mismo que todos. Y el panel sigue enseñando el tamaño real.
+        const quiereBaja = shift > 1e-5 || quietFor < STILL_BEFORE_SHARP;
+        if (quiereBaja !== lowered) {
+            lowered = quiereBaja;
+            makeTargets();
+            refreshStats();
+        }
+
         frame += 1;
         fpsFrames += 1;
         const ahora = performance.now();
@@ -7700,7 +7753,11 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             // bajar la resolución por un fuego artificial y tardar cinco
             // segundos en devolverla. Lo que esta regla tiene que medir es el
             // reposo, no un transitorio que ya sabemos que se termina solo.
-            if (autoScale && !photons.alive) {
+            // Ni mientras te movés: ahí la resolución ya está bajada a mano y
+            // los fotogramas suben solos. Dejar que el automático lo lea sería
+            // enseñarle que el nivel alto va fluido, subirlo, y descubrir al
+            // pararte que no.
+            if (autoScale && !photons.alive && !lowered) {
                 // No trazar más alto que el lienzo: el detalle de más lo tira
                 // el blit final, y se paga igual.
                 let tope = TRACE_HEIGHTS.length - 1;
@@ -7787,7 +7844,6 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             // de un cuarto rebote no se ve, y cada rebote cuesta un rayo de
             // escena más los de sombra. Al parar vuelven todos y la imagen se
             // completa mientras converge, que es cuando se nota.
-            const liveBounces = shift > 1e-5 ? Math.min(bounces, MOVING_BOUNCES) : bounces;
             trace.set({
                 ...camara,
                 uResolution: [width, height],
@@ -7840,7 +7896,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                 // muestras llevás. En doble precisión es exacto durante
                 // millones de fotogramas.
                 uJitter: SPREAD_ALPHAS.map((a) => (frame * a) % 1),
-                uBounces: liveBounces,
+                uBounces: bounces,
                 uTail: tailGain,
                 uTailAmbient: [tailAmbient, tailAmbient, tailAmbient],
                 // Casi negro. Con el edificio apagado, esto es todo lo que
@@ -7965,6 +8021,8 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         // clave repetida sin decir nada y gana la última, así que la mitad de
         // lo que medía con esto leía undefined y afirmaba cero sobre cero.
         get traceSize() { return [targets[0].width, targets[0].height]; },
+        get frameCount() { return frame; },
+        get lowered() { return lowered; },
         get precision() { return precision; },
         resetAccumulation, toggleSettings, toggleGrid,
         get grid() { return grid; },

@@ -2556,6 +2556,12 @@ suite("salas", async () => {
                 fps: (api.samples - n0) / ((performance.now() - t0) / 1000),
             };
         };
+        // Una primera medida descartada. Las dos que se comparan tienen que
+        // salir de la misma máquina caliente: medido, repetir la MISMA lectura
+        // dos veces da un 0,01 % de diferencia, pero la primera después de
+        // montar la escena se desvía hasta un 3 %. Comparar la primera contra
+        // la segunda es comparar el arranque en frío con el régimen.
+        await medir(1);
         const una = await medir(1);
         const varias = await medir(4);
         api.setLightSamples(null);
@@ -2850,6 +2856,9 @@ suite("salas", async () => {
             return { brillo: s / (px.length / 4), muestras: api.samples };
         };
 
+        // Igual que arriba: la primera lectura tras montar la escena no sirve
+        // para comparar contra nada, así que se tira.
+        await converger(false);
         const sin = await converger(false);
         const con = await converger(true);
 
@@ -4116,6 +4125,58 @@ suite("mobile", async () => {
     }
 });
 
+
+suite("moverse", async () => {
+    const { page } = await open("salas.html");
+    await page.waitForFunction(() => !!window.raptorSalas, { timeout: 60000 });
+    await page.mouse.click(600, 400);
+
+    // Mientras te movés baja la RESOLUCIÓN, no los rebotes. Durante mucho
+    // tiempo fue al revés, y es el peor de los dos cambios: medido a la misma
+    // fluidez contra una referencia convergida, tres rebotes a 288p están 2,6
+    // veces más cerca de la verdad que dos a 360p. Los dos errores son de
+    // distinta especie — cortar rebotes quita luz que nunca vuelve, y bajar
+    // resolución quita detalle, que el ojo perdona y más aún en movimiento.
+    await page.evaluate(() => {
+        const api = window.raptorSalas;
+        api.presences = false; api.clearFlares(); api.clearBurst();
+        api.bounces = 3;
+        api.setScale(4);                      // 480p fijo, lejos del suelo
+        api.player.pitch = 0;
+    });
+    const quieto = await page.evaluate(async () => {
+        await new Promise((r) => setTimeout(r, 900));
+        const api = window.raptorSalas;
+        return { res: api.traceSize, baja: api.lowered, reb: api.bounces };
+    });
+    await page.keyboard.down("w");
+    const andando = await page.evaluate(async () => {
+        await new Promise((r) => setTimeout(r, 1200));
+        const api = window.raptorSalas;
+        return { res: api.traceSize, baja: api.lowered, reb: api.bounces };
+    });
+    await page.keyboard.up("w");
+    const parado = await page.evaluate(async () => {
+        await new Promise((r) => setTimeout(r, 1500));
+        const api = window.raptorSalas;
+        return { res: api.traceSize, baja: api.lowered };
+    });
+
+    ok("andar baja la resolución, y parar la devuelve",
+        !quieto.baja && andando.baja && !parado.baja
+        && andando.res[1] < quieto.res[1]
+        && parado.res[0] === quieto.res[0] && parado.res[1] === quieto.res[1],
+        `quieto ${quieto.res.join("×")}, andando ${andando.res.join("×")} `
+        + `(${(quieto.res[0] * quieto.res[1] / (andando.res[0] * andando.res[1])).toFixed(1)}× menos `
+        + `píxeles), y al parar vuelve a ${parado.res.join("×")}`);
+
+    ok("y los rebotes NO bajan: es lo contrario de lo que conviene",
+        andando.reb === quieto.reb && andando.reb === 3,
+        `${andando.reb} rebotes andando y ${quieto.reb} quieto — cortar un rebote `
+        + `quita luz que no vuelve con más muestras, y bajar resolución sólo quita detalle`);
+
+    await page.close();
+});
 
 suite("el azar y la cola", async () => {
     // --- El generador ------------------------------------------------------

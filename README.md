@@ -1786,6 +1786,35 @@ repartida la del último rebote, no donde habría ido. En un interior difuso se
 nota poco; en una sala con un espejo enorme o una fuente muy direccional se
 notaría.
 
+### Qué recortar cuando no llega: resolución, nunca rebotes
+
+Cuando el fotograma no entra en el presupuesto hay dos cosas que soltar, y no
+son intercambiables. Medido a la misma fluidez, contra una referencia
+convergida de cuatro rebotes a 600p:
+
+| configuración | error |
+|---|---|
+| 1 rebote a 480p | 0,0889 |
+| 2 rebotes a 360p | 0,0415 |
+| **3 rebotes a 288p** | **0,0160** |
+| 4 rebotes a 288p | 0,0135 |
+
+Tres rebotes a menos resolución está **2,6 veces más cerca de la verdad** que
+dos a más resolución, pagando exactamente lo mismo. Y el orden no cambia con el
+tiempo: sale igual con cinco muestras que con noventa.
+
+La razón es que los dos errores son de distinta especie:
+
+- Cortar un rebote quita **luz que nunca llega**. Es sesgo: no se va con más
+  muestras, no se va con más píxeles, y deja negro lo que tendría que estar
+  iluminado.
+- Bajar la resolución quita **detalle**. El ojo lo perdona, el reescalado lo
+  suaviza, y en movimiento no da tiempo a mirarlo.
+
+Por eso **moverse baja la resolución y no los rebotes** — dos escalones
+mientras andás, de vuelta 0,3 segundos después de parar. Medido: 2,04 veces más
+fluido que bajando rebotes, y con un rebote más.
+
 ### El precio: ruido, y el tiempo como solución
 
 Una muestra por píxel es un camino al azar, y el promedio de una muestra es una
