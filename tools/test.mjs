@@ -3388,16 +3388,24 @@ suite("salas", async () => {
         api.lamps = true;
         api.player.yaw = 40;
         api.player.pitch = -4;
-        // Con el suavizado temporal a cero el acumulado se reemplaza entero
-        // cada fotograma, así que la imagen se queda en una muestra para
-        // siempre: justo lo que se ve al caminar, sostenido para poder medirlo.
-        api.smoothing = 0;
-
+        // El PRIMER fotograma tras un reinicio, que es el estado en que está
+        // la imagen mientras caminás: el contador vuelve a cero cada fotograma
+        // que la cámara se mueve.
+        //
+        // Antes esto usaba `api.smoothing = 0` para sostener la imagen en una
+        // muestra, y eso no es ningún estado del juego: el contador SIGUE
+        // subiendo, así que medía la fuerza de filtro de nueve muestras
+        // aplicada a una imagen de una. La fuerza depende del contador, así que
+        // la diferencia no es cosmética: en ese estado inventado el filtro sale
+        // cuatro veces más firme de lo que sale al caminar de verdad.
         const mirar = async (fuerza) => {
             api.denoiseStrength = fuerza;
             api.denoise = fuerza > 0;
             api.resetAccumulation();
-            await new Promise((r) => setTimeout(r, 2500));
+            const hasta = Date.now() + 60000;
+            while (api.samples < 1 && Date.now() < hasta) {
+                await new Promise((r) => setTimeout(r, 30));
+            }
             const px = api.readShown();
             const guia = api.readGuide();
             const [w, h] = api.traceSize;
@@ -3442,10 +3450,20 @@ suite("salas", async () => {
 
         const sin = await mirar(0);
         const con = await mirar(1);
+        // Esperar a que la resolución esté asentada antes de empezar a contar.
+        // Al moverse la cámara el búfer baja de tamaño y vuelve 0,3 s después de
+        // parar, y ese cambio de tamaño OBLIGA a redibujar la guía: es otro
+        // búfer. Contar a través de la transición es contar un redibujado que
+        // sí hacía falta. (Antes esto no se veía porque `mirar` esperaba 2,5 s y
+        // la transición pasaba dentro de esa espera.)
+        {
+            const hasta = Date.now() + 20000;
+            while (api.lowered && Date.now() < hasta) await new Promise((r) => setTimeout(r, 50));
+            await new Promise((r) => setTimeout(r, 1200));
+        }
         const guiaAntes = api.guideDraws;
         await new Promise((r) => setTimeout(r, 1800));
         const guiaDespues = api.guideDraws;
-        api.smoothing = 1;
         api.denoiseStrength = 1;
         api.denoise = true;
         api.lamps = false;
@@ -3464,6 +3482,73 @@ suite("salas", async () => {
         filtro.sin.bordes > 100 && filtro.con.borde > filtro.sin.borde * 0.5,
         `salto de color en bordes geométricos iluminados: ${filtro.sin.borde.toFixed(4)} sin filtrar `
         + `contra ${filtro.con.borde.toFixed(4)} filtrado, sobre ${filtro.sin.bordes} pares`);
+    // Y lo que el filtro tiene que conservar además de los bordes: la textura
+    // DENTRO de una misma pared. El relieve de una pared no es ruido, y sin
+    // esta prueba el filtro puede aplanarlo sin que nada se queje: la prueba de
+    // arriba sólo mira saltos entre caras distintas, y la de quitar el ruido
+    // premia precisamente aplanar. Medido, las dos constantes del término de
+    // color eran cinco veces más altas de lo que convenía y dejaban pasar un
+    // 36 % de la textura real; ahora pasa entre un 48 y un 56 %, que es lo que
+    // varía la medida de una corrida a otra. El listón va en el 42 %: entre las
+    // dos y a más de una variación de cada una.
+    const textura = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        const e = (ms) => new Promise((r) => setTimeout(r, ms));
+        const antes = { lamps: api.lamps, den: api.denoise, auto: api.autoScale,
+            reb: api.bounces, pres: api.presences, hold: api.torchHold };
+        api.clearFlares(); api.clearBurst(); api.presences = false;
+        api.lamps = true; api.torchHold = false; api.bounces = 3;
+        api.autoScale = false; api.setScale(1);
+        api.player.pitch = -3;
+        const tomar = async (n) => {
+            api.resetAccumulation();
+            const h = Date.now() + 120000;
+            while (api.samples < n && Date.now() < h) await e(150);
+            return { px: Array.from(api.readShown()), n: api.samples };
+        };
+        const [W, H] = api.traceSize;
+        const g = Array.from(api.readGuide());
+        // Sólo pares de píxeles que la guía dice que son la MISMA superficie:
+        // entre dos paredes distintas el salto de color es dibujo, no textura,
+        // y el filtro tiene razón en no tocarlo (eso lo mide la prueba de
+        // bordes). Aquí interesa justo lo de dentro.
+        const medir = (px) => {
+            let s = 0, n = 0;
+            for (let y = 0; y < H; y++) {
+                for (let x = 0; x < W - 1; x++) {
+                    const i = (y * W + x) * 4, j = (y * W + x + 1) * 4;
+                    const misma = Math.abs(g[i] - g[j]) + Math.abs(g[i + 1] - g[j + 1])
+                        + Math.abs(g[i + 2] - g[j + 2]) < 0.1 && Math.abs(g[i + 3] - g[j + 3]) < 0.05;
+                    if (!misma) continue;
+                    s += Math.abs(px[i] - px[j]) + Math.abs(px[i + 1] - px[j + 1])
+                        + Math.abs(px[i + 2] - px[j + 2]);
+                    n += 3;
+                }
+            }
+            return { v: s / Math.max(1, n), pares: n / 3 };
+        };
+        api.denoise = false;
+        const ref = await tomar(140);
+        const mRef = medir(ref.px);
+        api.denoise = true;
+        const cand = await tomar(20);
+        const mCand = medir(cand.px);
+        api.lamps = antes.lamps; api.denoise = antes.den; api.bounces = antes.reb;
+        api.presences = antes.pres; api.torchHold = antes.hold;
+        // setScale(-1) es lo que devuelve la automática. No hay `scaleIndex`:
+        // leerlo daba undefined, y devolvérselo a setScale dejaba el búfer en
+        // NaN y reventaba la prueba siguiente con "ningún formato de textura
+        // sirve como destino de render".
+        api.setScale(antes.auto ? -1 : 3);
+        api.resetAccumulation();
+        return { ref: mRef.v, cand: mCand.v, pares: mRef.pares, nRef: ref.n, nCand: cand.n };
+    });
+    ok("y conserva la textura dentro de una pared, no sólo los bordes",
+        textura.pares > 1000 && textura.nRef >= 100 && textura.cand > textura.ref * 0.42,
+        `variación dentro de la misma cara: ${textura.ref.toFixed(5)} en una referencia sin `
+        + `filtrar de ${textura.nRef} muestras contra ${textura.cand.toFixed(5)} filtrada a `
+        + `${textura.nCand} (${(100 * textura.cand / textura.ref).toFixed(0)} % de la textura real), `
+        + `sobre ${textura.pares} pares`);
     ok("la guía no se redibuja con la cámara quieta",
         filtro.guiaDespues === filtro.guiaAntes,
         `${filtro.guiaDespues - filtro.guiaAntes} redibujados en 1,8 s parado`);

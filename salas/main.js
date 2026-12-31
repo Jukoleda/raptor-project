@@ -597,6 +597,16 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
     let fresh = true;
     let denoise = true;
     let denoiseStrength = 1;
+    // Cuánto aguanta el filtro antes de apagarse solo. La fuerza efectiva es
+    // denoiseStrength * min(1, fade/(muestras+4)): a muestras bajas va a tope,
+    // y según converge la imagen se retira, porque filtrar algo que ya no tiene
+    // ruido sólo le quita detalle.
+    let denoiseFade = 20;
+    // Multiplicador de lo tolerante que es el filtro con las diferencias de
+    // color. Más alto = pasa por encima de bordes de verdad; más bajo = los
+    // respeta y deja pasar más ruido. Perilla de medida: el valor bueno se
+    // busca contra una imagen convergida, no a ojo.
+    let denoiseEdge = 1;
     let lastShown = null;       // lo último que fue a pantalla: filtrado o no
     let guideDraws = 0;
     let read = 0;                       // which target holds the history
@@ -1505,7 +1515,7 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             // rebotó dos o tres veces, y eso sigue granulado mucho después de
             // que la pared iluminada esté limpia.
             const strength = denoise && debug === 0
-                ? denoiseStrength * Math.min(1, 20 / (samples + 4))
+                ? denoiseStrength * Math.min(1, denoiseFade / (samples + 4))
                 : 0;
             if (strength > 0.01) {
                 for (let pass = 0; pass < ATROUS_PASSES; pass++) {
@@ -1517,11 +1527,46 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
                         uStride: 2 ** pass,
                         uPhiNormal: 48,
                         uPhiDepth: 0.12,
-                        // Loose while the image is noisy and tight once it is
-                        // not: at one sample the colour difference between two
-                        // neighbours is mostly noise, and trusting it would
-                        // make the filter protect edges that are not there.
-                        uPhiColor: 1.6 + 8 / (samples + 1),
+                        // Lo tolerante que es el filtro con las diferencias
+                        // de color, y la constante que más decide si la imagen
+                        // se ve sucia o emborronada.
+                        //
+                        // Tiene que ser flojo cuando hay ruido y firme cuando
+                        // no, y la razón es que mide lo mismo en los dos casos:
+                        // con una muestra, la diferencia de color entre dos
+                        // vecinos ES ruido, y respetarla es proteger bordes que
+                        // no existen y no limpiar nada; con sesenta es textura
+                        // de la pared, y pasarle por encima la aplana.
+                        //
+                        // Medido contra una imagen convergida, barriendo un
+                        // multiplicador sobre esta expresión, el valor que menos
+                        // error da en cada caso:
+                        //
+                        //    muestras   conviene   esta expresión da
+                        //      1-2        >= 5,6        5,6
+                        //      8          ~0,5          0,60
+                        //     24          ~0,35         0,37
+                        //     60          ~0,35         0,35
+                        //
+                        // Eso no es una recta en 1/(n+1): con esa forma, acertar
+                        // en 8 deja el de 1 muestra cinco veces demasiado firme,
+                        // y ahí un filtro firme no limpia nada —medido, 0,187 de
+                        // error contra 0,189 sin filtro ninguno— porque lo único
+                        // que hay entre dos vecinos es ruido.
+                        //
+                        // El caso de 1-2 muestras no es una curiosidad: es
+                        // exactamente en el que está la imagen mientras caminás,
+                        // porque el contador vuelve a cero cada fotograma que la
+                        // cámara se mueve. Medido contra la forma anterior, en
+                        // ese estado las dos dan lo mismo (0,02738 contra
+                        // 0,02739) y ésta gana en todos los demás.
+                        // Por eso el término cae con el CUADRADO. Con la forma
+                        // anterior —1,6 + 8/(n+1)— el suelo era cinco veces más
+                        // alto de la cuenta y a partir de unas pocas muestras
+                        // dejaba pasar sólo el 30-40 % de la textura real de una
+                        // pared; con ésta pasa el 56 % a 20 muestras, y a una
+                        // muestra limpia igual que antes.
+                        uPhiColor: (0.34 + 21 / ((samples + 1) * (samples + 1))) * denoiseEdge,
                         uStrength: strength,
                     });
                     atrous.draw(into);
@@ -1574,9 +1619,6 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         get bounces() { return bounces; },
         set bounces(v) { bounces = v; resetAccumulation(); },
         get traceHeight() { return TRACE_HEIGHTS[heightIndex]; },
-        // El tamaño real del búfer que se traza, que no es la altura pedida:
-        // se recorta al lienzo. Sin esto, leer un píxel concreto del búfer es
-        // adivinar, y adivinar mal devuelve undefined en vez de fallar.
         get tail() { return tailGain; },
         set tail(v) { tailGain = Math.max(0, v); resetAccumulation(); },
         get tailAmbient() { return tailAmbient; },
@@ -1661,6 +1703,10 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
         set denoise(v) { denoise = !!v; },
         get denoiseStrength() { return denoiseStrength; },
         set denoiseStrength(v) { denoiseStrength = Math.max(0, Math.min(1, v)); },
+        get denoiseFade() { return denoiseFade; },
+        set denoiseFade(v) { denoiseFade = Math.max(0, v); },
+        get denoiseEdge() { return denoiseEdge; },
+        set denoiseEdge(v) { denoiseEdge = Math.max(0.01, v); },
         get guide() { return guideTarget; },
         get guideDraws() { return guideDraws; },
         // Lo que fue a pantalla, ya filtrado. `readTarget` da el acumulado, que
