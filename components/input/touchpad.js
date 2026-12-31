@@ -201,6 +201,7 @@ export default class TouchPad {
         radius = 70,
         doubleTap = false,
         tapWindow = 300,     // ms entre el primer toque y el segundo
+        tapHold = 260,       // ms que puede durar un toque y seguir siendo toque
         tapSlack = 26,       // px que puede moverse un toque y seguir contando
     } = {}) {
         const knob = el("div", { className: "knob" });
@@ -209,9 +210,31 @@ export default class TouchPad {
         if (label) node.setAttribute("aria-label", label);
         this.mount.append(node);
 
+        // Las dos ventanas de tiempo del doble toque, pero en fotogramas y no
+        // sólo en milisegundos.
+        //
+        // Un toque se mide con los sellos de tiempo de pointerdown y pointerup,
+        // y esos eventos los entrega el hilo principal: mientras dura un
+        // fotograma, el hilo está ocupado y los eventos esperan. Con 300 ms de
+        // ventana sobre un fotograma de 16 ms sobra sitio; sobre uno de 140 ms
+        // la ventana son dos fotogramas, y el gesto se vuelve imposible de
+        // hacer. Medido en esta misma página: a 7 fps un toque de 70 ms se
+        // entrega como uno de 478, y a 0,2 fps como uno de 17.600.
+        //
+        // Así que el mínimo sube con el fotograma. `pace` lo pone al día desde
+        // fuera, porque quien sabe lo que cuesta un fotograma es la aplicación,
+        // no el panel táctil.
+        let frameMs = 16;
+        const ventana = () => Math.max(tapWindow, 6 * frameMs);
+        const aguante = () => Math.max(tapHold, 5 * frameMs);
+
         const handle = {
             node, x: 0, y: 0, active: false, boosted: false,
             get magnitude() { return Math.hypot(this.x, this.y); },
+            // Cuánto está costando un fotograma, en milisegundos.
+            pace(ms) { if (ms > 0 && Number.isFinite(ms)) frameMs = ms; },
+            get tapWindow() { return ventana(); },
+            get tapHold() { return aguante(); },
         };
         let pointerId = null;
         let originX = 0;
@@ -260,7 +283,7 @@ export default class TouchPad {
             downY = event.clientY;
 
             if (doubleTap
-                && event.timeStamp - lastTapAt < tapWindow
+                && event.timeStamp - lastTapAt < ventana()
                 && Math.hypot(event.clientX - lastTapX, event.clientY - lastTapY) < tapSlack * 3) {
                 handle.boosted = true;
                 node.classList.add("boost");
@@ -288,7 +311,7 @@ export default class TouchPad {
                 // Un toque corto y quieto cuenta como el primero de un doble.
                 // Uno que arrastró no: arrastrar es moverse, y el segundo toque
                 // de un doble tiene que ser una intención aparte.
-                const corto = event.timeStamp - downAt < 260;
+                const corto = event.timeStamp - downAt < aguante();
                 const quieto = Math.hypot(event.clientX - downX, event.clientY - downY) < tapSlack;
                 if (doubleTap && corto && quieto && !handle.boosted) {
                     lastTapAt = event.timeStamp;

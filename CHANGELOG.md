@@ -4,6 +4,49 @@ Todos los cambios notables de este proyecto se documentan en este archivo.
 
 El formato está basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/).
 
+## [0.26.0] - 2026-12-31
+
+### Arreglado
+- **Correr dejaba de funcionar en cuanto el teléfono se ponía lento.** Las dos
+  ventanas de tiempo del doble toque —cuánto puede durar un toque y cuánto
+  puede pasar entre dos— se miden con los sellos de tiempo de `pointerdown` y
+  `pointerup`, y esos eventos los entrega el hilo principal: mientras dura un
+  fotograma, el hilo está ocupado y los eventos esperan.
+
+  Con 300 ms de ventana sobre un fotograma de 16 ms sobra sitio. Sobre uno de
+  140 ms la ventana son dos fotogramas. Medido en un Galaxy A55 emulado, un
+  toque de 70 ms se entrega como uno de **478 ms a 7 fps** y como uno de
+  **17.600 ms a 0,2 fps** — el umbral de «toque corto» son 260, así que el
+  primer toque no contaba nunca y el gesto era imposible de hacer.
+
+  Ahora los dos mínimos suben con lo que cuesta un fotograma, que la aplicación
+  le pasa al stick cada medio segundo junto con los fps que ya medía para la
+  resolución automática. Comprobado en el teléfono emulado: 2,73 m caminando
+  contra **6,24 m corriendo** en cuatro segundos, con 17 m libres delante.
+- La prueba que ya existía no podía ver esto: fabrica sus propios
+  `PointerEvent`, que llevan el sello de tiempo del momento en que se
+  construyen, así que el retraso del hilo nunca aparece. La nueva impone los
+  tiempos a mano y afirma el par que importa — el mismo gesto no corre con
+  fotogramas cortos y sí con fotogramas largos.
+- Dos comprobaciones más, de lo que se revisó a mano en el teléfono: que el dedo
+  alcance los tres botones (que viven **dentro** de la mitad de mirar) y que
+  arrastrarlo encima de uno no gire la cámara.
+- `a.scaleIndex = 0` en la suite de los sticks era una línea que no hacía nada:
+  esa propiedad no existe, y lo que reasigna los búferes es `setScale`.
+- La prueba de que la rejilla da una imagen idéntica bit a bit leía a los 1800
+  ms de teletransportar al jugador, y teletransportarlo cuenta como movimiento:
+  la resolución baja y vuelve 0,3 s después de parar, reasignando los búferes.
+  La PRIMERA lectura tras un salto caía sobre un búfer recién reasignado y la
+  segunda no, así que dos imágenes que tienen que ser idénticas no lo eran — y
+  lo que fallaba no era la rejilla, era el momento de mirar.
+
+  Esperar a que la resolución esté asentada no basta, y cuesta ver por qué:
+  justo después del salto el bucle de dibujo todavía no ha corrido, así que la
+  bandera sigue en falso y la espera sale enseguida. Lo que no se puede
+  confundir es el contador de muestras — cualquier cosa que reasigne los
+  búferes lo pone a cero — así que ahora exige tres muestras, que es exigir tres
+  fotogramas con este tamaño y estos ajustes.
+
 ## [0.25.0] - 2026-12-31
 
 ### Cambiado
