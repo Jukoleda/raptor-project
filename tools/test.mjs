@@ -3561,7 +3561,26 @@ suite("salas", async () => {
         const grab = async (useGrid, mode) => {
             api.useGrid = useGrid;
             api.debug = mode;
-            await new Promise((r) => setTimeout(r, 1800));
+            // Teletransportar al jugador cuenta como movimiento: la resolución
+            // baja mientras la cámara se mueve y vuelve 0,3 s después de parar,
+            // y volver reasigna los búferes y los deja en negro. Con una espera
+            // fija, la PRIMERA lectura tras un salto cae sobre un búfer recién
+            // reasignado y la segunda no, así que dos imágenes que tienen que
+            // ser idénticas bit a bit no lo son — y lo que falla no es la
+            // rejilla, es el momento de mirar.
+            //
+            // Esperar a que `lowered` sea falso no basta, y por una razón que
+            // cuesta ver: justo después del salto el bucle de dibujo todavía no
+            // ha corrido, así que `lowered` sigue siendo falso y la espera sale
+            // enseguida — la transición pasa DENTRO de los 1800 ms. Lo que no
+            // se puede confundir es el contador de muestras: cualquier cosa que
+            // reasigne los búferes lo pone a cero, así que exigir tres muestras
+            // es exigir tres fotogramas con este tamaño y estos ajustes.
+            api.resetAccumulation();
+            const hasta = Date.now() + 40000;
+            while ((api.samples < 3 || api.lowered) && Date.now() < hasta) {
+                await new Promise((r) => setTimeout(r, 50));
+            }
             return Array.from(api.readTarget());
         };
         const vistas = [[0, 0, 35], [6, 6, -120], [-7, 7, 90], [0, -6, 180]];
@@ -4047,7 +4066,9 @@ suite("sticks de media pantalla", async () => {
     await page.waitForFunction(() => window.raptorSalas, null, { timeout: 60000 });
     await page.evaluate(() => {
         const a = window.raptorSalas;
-        a.autoScale = false; a.scaleIndex = 0; a.bounces = 1; a.denoise = 0; a.presences = false;
+        // setScale(0) es lo que de verdad reasigna los búferes. `scaleIndex`
+        // no existe: asignarlo era una línea que no hacía nada.
+        a.autoScale = false; a.setScale(0); a.bounces = 1; a.denoise = 0; a.presences = false;
     });
     const vp = page.viewportSize();
 
@@ -4261,6 +4282,126 @@ suite("moverse", async () => {
         + `quita luz que no vuelve con más muestras, y bajar resolución sólo quita detalle`);
 
     await page.close();
+});
+
+suite("el doble toque sobrevive a un fotograma lento", async () => {
+    const { page, context } = await open("salas.html", devices["Galaxy A55 landscape"]);
+    await page.waitForFunction(() => window.raptorSalas, null, { timeout: 60000 });
+    await page.evaluate(() => {
+        const a = window.raptorSalas;
+        a.autoScale = false; a.setScale(0); a.bounces = 1; a.denoise = 0; a.presences = false;
+    });
+    const vp = page.viewportSize();
+
+    // Las ventanas del doble toque se miden con los sellos de tiempo de
+    // pointerdown y pointerup, y esos eventos los entrega el hilo principal:
+    // mientras dura un fotograma el hilo está ocupado y los eventos esperan.
+    // Con 300 ms de ventana sobre un fotograma de 16 ms sobra sitio; sobre uno
+    // de 140 ms la ventana son dos fotogramas, y el gesto es imposible de
+    // hacer. Medido en un teléfono emulado: a 7 fps un toque de 70 ms se
+    // entrega como uno de 478, y a 0,2 fps como uno de 17.600.
+    const ventanas = await page.evaluate(() => {
+        const s = window.raptorSalas.sticks.move;
+        s.pace(16);
+        const rapido = { ventana: s.tapWindow, aguante: s.tapHold };
+        s.pace(140);
+        const lento = { ventana: s.tapWindow, aguante: s.tapHold };
+        s.pace(16);
+        return { rapido, lento };
+    });
+    ok("las ventanas del doble toque crecen con lo que cuesta un fotograma",
+        ventanas.rapido.ventana === 300 && ventanas.rapido.aguante === 260
+        && ventanas.lento.ventana >= 840 && ventanas.lento.aguante >= 700,
+        `a 16 ms por fotograma la ventana son ${ventanas.rapido.ventana} ms y el aguante `
+        + `${ventanas.rapido.aguante}; a 140 ms pasan a ${ventanas.lento.ventana} y `
+        + `${ventanas.lento.aguante}`);
+
+    // Y el mismo gesto, con los mismos tiempos, contado dos veces: una con
+    // fotogramas cortos y otra con fotogramas largos. El primer toque dura 400
+    // ms, que es lo que dura un toque de verdad de 70 ms cuando el hilo está
+    // ocupado. Con fotogramas cortos eso NO es un toque —y está bien que no lo
+    // sea, 400 ms quieto es apoyar el dedo— y con fotogramas largos sí.
+    //
+    // La prueba de más arriba no puede ver esto: fabrica sus propios
+    // PointerEvent, que llevan el sello de tiempo del momento en que se
+    // construyen, así que el retraso del hilo nunca aparece. Aquí los tiempos
+    // se imponen a mano, que es la única forma de reproducirlo sin tener que
+    // poner la página de rodillas.
+    const gesto = async (frameMs) => await page.evaluate(async ({ ms, w, h }) => {
+        const api = window.raptorSalas;
+        const s = api.sticks.move;
+        const zona = document.querySelector(".zone.left");
+        const x = Math.round(w * 0.25);
+        const y = Math.round(h * 0.45);
+        s.pace(ms);
+        const espera = (t) => new Promise((r) => setTimeout(r, t));
+        const ev = (type, dx, dy) => zona.dispatchEvent(new PointerEvent(type, {
+            pointerId: 21, clientX: x + dx, clientY: y + dy, bubbles: true, cancelable: true }));
+        // Primer toque: baja, y sube 400 ms después sin haberse movido.
+        ev("pointerdown", 0, 0);
+        await espera(400);
+        ev("pointerup", 0, 0);
+        await espera(120);
+        // Segundo: baja y arrastra.
+        ev("pointerdown", 0, 0);
+        ev("pointermove", 0, -70);
+        await espera(60);
+        const corre = s.boosted;
+        ev("pointerup", 0, -70);
+        s.pace(16);
+        return corre;
+    }, { ms: frameMs, w: vp.width, h: vp.height });
+
+    const conFotogramaCorto = await gesto(16);
+    const conFotogramaLargo = await gesto(140);
+    ok("y un toque que el hilo bloqueado alarga sigue contando como toque",
+        conFotogramaLargo && !conFotogramaCorto,
+        `el mismo gesto, con el primer toque entregado 400 ms después: a 16 ms por `
+        + `fotograma no corre (${conFotogramaCorto}) y a 140 ms sí (${conFotogramaLargo})`);
+
+    // Los tres botones del teléfono viven DENTRO de la mitad derecha, que es la
+    // zona de mirar. Que se dibujen encima no basta: el dedo tiene que llegar
+    // al botón y no a la zona, y arrastrarlo un poco —cosa que un pulgar hace
+    // siempre— no puede girar la cámara.
+    const pulgar = await page.evaluate(async () => {
+        const api = window.raptorSalas;
+        const espera = (t) => new Promise((r) => setTimeout(r, t));
+        const out = [];
+        let id = 40;
+        for (const el of document.querySelectorAll(".tbtn")) {
+            const r = el.getBoundingClientRect();
+            const cx = Math.round(r.x + r.width / 2);
+            const cy = Math.round(r.y + r.height / 2);
+            const encima = document.elementFromPoint(cx, cy);
+            const antes = { yaw: api.player.yaw, pitch: api.player.pitch };
+            id += 1;
+            const ev = (type, dx, dy) => (encima || el).dispatchEvent(new PointerEvent(type, {
+                pointerId: id, clientX: cx + dx, clientY: cy + dy, bubbles: true, cancelable: true }));
+            ev("pointerdown", 0, 0);
+            for (let i = 1; i <= 5; i++) ev("pointermove", i * 4, i * 3);
+            await espera(140);
+            ev("pointerup", 20, 15);
+            await espera(140);
+            out.push({
+                t: (el.textContent || "").trim(),
+                w: Math.round(r.width), h: Math.round(r.height),
+                loAlcanza: el.contains(encima) || encima === el,
+                giro: Math.abs(api.player.yaw - antes.yaw) + Math.abs(api.player.pitch - antes.pitch),
+            });
+        }
+        return out;
+    });
+    ok("el dedo alcanza los botones, que están dentro de la zona de mirar",
+        pulgar.length >= 3 && pulgar.every((x) => x.loAlcanza && x.w >= 44 && x.h >= 44),
+        pulgar.map((x) => `${x.t} ${x.w}×${x.h}`).join(" · ")
+        + ` — los ${pulgar.length} reciben el toque ellos`);
+    ok("y apretarlos no gira la cámara, aunque el pulgar se arrastre encima",
+        pulgar.every((x) => x.giro < 0.01),
+        `arrastrando 20×15 px sobre cada botón, la cámara se movió como mucho `
+        + `${Math.max(...pulgar.map((x) => x.giro)).toFixed(3)}°`);
+
+    await page.close();
+    await context.close();
 });
 
 suite("el azar y la cola", async () => {

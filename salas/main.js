@@ -1322,6 +1322,14 @@ App.boot({ title: "Las Salas", styles: STYLES, panel: false }, (app) => {
             fpsSince = ahora;
             fpsFrames = 0;
 
+            // Lo que cuesta un fotograma, al stick de mover. Las ventanas del
+            // doble toque se miden con sellos de tiempo de eventos que entrega
+            // el hilo principal, y mientras dura un fotograma el hilo está
+            // ocupado: con fotogramas largos, un toque de 70 ms llega como uno
+            // de 478 y el gesto se vuelve imposible. Quien sabe lo que cuesta
+            // un fotograma es esto, no el panel táctil.
+            moveStick.pace(1000 / Math.max(fps, 0.05));
+
             // Resolución automática. Mide y se acomoda, en vez de que haya que
             // adivinar qué GPU hay debajo: el mismo número de píxeles es fluido
             // en una tarjeta dedicada y diapositivas en un rasterizador por
